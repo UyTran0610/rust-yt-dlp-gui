@@ -1,12 +1,14 @@
 # Rust yt-dlp GUI
 
-Ứng dụng desktop native (Rust + [egui](https://github.com/emilk/egui)) tải video/audio từ 1000+ nguồn
-(Youtube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Vimeo, Twitch…) — chuyển thể hoàn toàn từ
+Ứng dụng desktop native viết bằng Rust và [egui](https://github.com/emilk/egui), dùng để tải video và âm thanh
+từ hơn 1000 nguồn (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Vimeo, Twitch và nhiều trang khác)
+thông qua [yt-dlp](https://github.com/yt-dlp/yt-dlp). Dự án được chuyển thể từ
 [ReClip](https://github.com/averygan/reclip) (Python/Flask) sang Rust.
 
-Không cần Docker, không cần Python. Một file `.exe`, cài xong là chạy.
+Ứng dụng không cần Docker hay Python và chạy ở chế độ portable: giải nén là dùng được, không cần cài đặt
+hay quyền quản trị.
 
-![Rust](https://img.shields.io/badge/rust-1.80%2B-orange)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ![Giao diện chính](assets/screenshot-main.png)
@@ -17,127 +19,141 @@ Không cần Docker, không cần Python. Một file `.exe`, cài xong là chạ
 
 ## Tính năng
 
-- Tải video từ mọi trang mà yt-dlp hỗ trợ
-- Xuất **MP4** (ghép video + audio) hoặc **MP3** (trích audio)
-- Chọn chất lượng theo độ phân giải (2160p / 1440p / 1080p / 720p …)
-- Dán nhiều URL cùng lúc, tự bỏ trùng lặp
-- Ô nhập URL hỗ trợ **dán / chép / cắt**: chuột phải → menu ngữ cảnh, hoặc phím tắt
-  `Ctrl+V` / `Ctrl+C` / `Ctrl+X` / `Ctrl+A`
-- Tự động mở rộng **playlist YouTube** (URL có `list=`)
-- Thanh tiến trình, tốc độ, ETA theo thời gian thực; huỷ tải giữa chừng
-- Lưu file tự động vào thư mục Downloads (đổi được trong phần Cài đặt)
-- App **tự tải và cập nhật yt-dlp** — có nút bấm cập nhật, không cần cài Python/pip
-- Tải kèm ffmpeg khi cần (để ghép video và chuyển MP3), cũng có nút **Cập nhật ffmpeg**
+**Tải xuống**
+
+- Tải video từ mọi trang mà yt-dlp hỗ trợ.
+- Xuất **MP4** (ghép video và âm thanh) hoặc **MP3** (trích âm thanh). Chất lượng MP3 chọn được: tốt nhất, 320, 192 hoặc 128 kbps.
+- Chọn chất lượng theo độ phân giải (2160p, 1440p, 1080p, 720p...). Mỗi mức hiển thị kèm dung lượng ước tính, và hậu tố fps khi video từ 50 fps trở lên (ví dụ `1080p60`).
+- Dán nhiều URL cùng lúc, tự loại bỏ URL trùng.
+- Tự mở rộng **playlist** khi URL có tham số `list=`. Có thể chọn từng video, chọn tất cả hoặc tải theo phạm vi (ví dụ `2-5`).
+- Tải đồng thời tối đa 3 video, các video còn lại xếp hàng chờ và vẫn hủy được.
+- Hiển thị tiến trình, tốc độ và thời gian còn lại theo thời gian thực. Có thể hủy, thử lại hoặc tải lại từng video.
+- Sau khi tải xong, mở thư mục chứa file hoặc lưu bản sao sang vị trí khác.
+
+**Tùy chọn nâng cao (trong Cài đặt)**
+
+- Dùng cookie từ Firefox, Chrome hoặc Edge để xem các video yêu cầu đăng nhập.
+- Mẫu tên file theo cú pháp yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
+- Proxy (ví dụ `socks5://127.0.0.1:1080`) và giới hạn tốc độ tải (ví dụ `2M`).
+- Nhúng phụ đề và ảnh thumbnail vào file (cần ffmpeg).
+- Giao diện sáng hoặc tối.
+
+**Công cụ đi kèm**
+
+- Tự tải và cập nhật yt-dlp, có nút cập nhật trong Cài đặt.
+- Tự tải ffmpeg khi cần (để ghép video, chuyển MP3, nhúng phụ đề và thumbnail), có nút **Cập nhật ffmpeg**.
+
+**Thao tác ô nhập URL**
+
+- Dán, chép, cắt, chọn tất cả và xóa hết bằng menu chuột phải hoặc nút **Dán** / **Xoá**.
+- Phím tắt: `Ctrl+V`, `Ctrl+C`, `Ctrl+X`, `Ctrl+A`.
+- Dán link sẽ tự lấy thông tin. Có thể bấm `Ctrl+Enter` để lấy thông tin thủ công.
 
 ## Yêu cầu
 
-- Windows 10/11, 64-bit
-- Không cần cài sẵn `yt-dlp`, `ffmpeg` hay Python — app tải về giúp bạn
+- Windows 10/11, 64-bit.
+- Không cần cài sẵn yt-dlp, ffmpeg hay Python: ứng dụng tự tải về khi cần.
+- Kết nối Internet để tải công cụ và truy cập GitHub Releases.
+
+Mã nguồn có nhánh xử lý cho macOS và Linux (tên file binary, mở trình quản lý file), nhưng bản dựng chính thức
+và việc tự tải ffmpeg hiện chỉ hỗ trợ Windows. Trên hệ điều hành khác, hãy cài ffmpeg thủ công.
 
 ## Cài đặt
 
-Tải `RustYtDlpGui-0.1.0-win64.zip` trong thư mục `dist/`, giải nén ra bất kỳ đâu rồi chạy
-`rust-yt-dlp-gui.exe` (không cài đặt, không cần quyền admin).
+Tải `RustYtDlpGui-0.1.0-win64.zip` trong thư mục `dist/`, giải nén vào bất kỳ thư mục nào rồi chạy
+`rust-yt-dlp-gui.exe`.
 
-Trong gói zip có:
+Gói zip gồm:
 
 | File | Mô tả |
 | --- | --- |
-| `rust-yt-dlp-gui.exe` | ứng dụng chính |
-| `ytdlp-check.exe` | công cụ dòng lệnh kiểm tra yt-dlp/ffmpeg và đọc metadata |
-| `README.md`, `LICENSE` | tài liệu |
+| `rust-yt-dlp-gui.exe` | Ứng dụng chính |
+| `ytdlp-check.exe` | Công cụ dòng lệnh kiểm tra yt-dlp, ffmpeg và đọc metadata |
+| `README.md`, `LICENSE` | Tài liệu và giấy phép |
 
-Muốn có shortcut trên Desktop và gỡ cài đặt từ *Settings › Apps* thì dùng bản installer
-(.exe) — xem mục *Đóng gói installer NSIS* bên dưới.
+Nếu cần shortcut trên Desktop và muốn gỡ cài đặt từ *Settings > Apps*, hãy dùng bản installer
+(xem mục *Đóng gói installer NSIS*).
 
-Lần chạy đầu tiên, app sẽ tự tải `yt-dlp.exe` bản mới nhất từ GitHub Releases vào
-thư mục `tools\` ngay cạnh file `.exe` — app chạy hoàn toàn portable, copy nguyên
-thư mục sang máy khác là dùng được ngay (xem mục *Chế độ portable* bên dưới).
+Khi khởi động, ứng dụng tìm yt-dlp theo thứ tự sau: đường dẫn bạn chỉ định trong Cài đặt, thư mục `tools\` cạnh
+file `.exe`, rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải bản mới nhất từ GitHub Releases vào
+`tools\`. ffmpeg được tìm theo cùng thứ tự nhưng không tự tải; bạn chủ động tải bằng nút **Tải ffmpeg** trong Cài đặt.
 
 ## Sử dụng
 
-1. Dán một hoặc nhiều URL vào ô nhập (ngăn cách bằng dấu phẩy hoặc xuống dòng)
-2. Chọn **MP4** (video) hoặc **MP3** (audio)
-3. Bấm **Lấy thông tin**
-4. Chọn chất lượng nếu muốn, bấm **Tải** trên từng thẻ hoặc **Tải tất cả**
-5. Khi xong, bấm **Mở thư mục** để mở vị trí file, hoặc **Lưu as…** để chọn nơi khác
+1. Dán một hoặc nhiều URL vào ô nhập (ngăn cách bằng dấu phẩy hoặc xuống dòng).
+2. Chọn **Video MP4** hoặc **Âm thanh MP3**.
+3. Bấm **Lấy thông tin** (hoặc dán link để ứng dụng tự lấy).
+4. Chọn chất lượng nếu cần, rồi bấm nút tải trên từng thẻ hoặc **Tải tất cả**.
+5. Khi hoàn tất, bấm **Mở thư mục** để xem file hoặc **Lưu thành...** để lưu sang nơi khác.
+
+Có thể xóa từng video khỏi danh sách bằng nút X ở góc phải thẻ, hoặc dùng **Xoá danh sách** để dọn các video
+không còn đang tải.
 
 ## Cập nhật yt-dlp
 
-Mở **⚙ Cài đặt** → **Cập nhật yt-dlp**. App tải bản release mới nhất từ
-`github.com/yt-dlp/yt-dlp` và thay thế bản cũ (hiển thị tiến trình tải).
+Vào **Cài đặt** và bấm **Cập nhật yt-dlp**. Ứng dụng tải bản release mới nhất từ
+`github.com/yt-dlp/yt-dlp` vào thư mục `tools\`, hiển thị tiến trình và thay thế bản cũ.
 
-App cũng tự cập nhật ở lần chạy đầu tiên nếu máy chưa có `yt-dlp`. Nếu bạn muốn dùng bản
-`yt-dlp` cài sẵn của hệ thống (ví dụ bản cài bằng `pip`), bấm **Chọn file…** trong phần Cài đặt.
+Nếu muốn dùng bản yt-dlp có sẵn trên máy (ví dụ bản cài bằng `pip`), bấm **Chọn file...** trong phần Cài đặt.
 
-> Vì sao cần cập nhật thường xuyên? yt-dlp phải theo kịp thay đổi của từng nền tảng; nhiều
-> lỗi "không tải được" chỉ được giải quyết bằng cách cập nhật extractor.
+> yt-dlp cần được cập nhật thường xuyên để theo kịp thay đổi của từng nền tảng. Nhiều lỗi "không tải được"
+> chỉ được khắc phục bằng cách cập nhật extractor.
 
 ## Cập nhật ffmpeg
 
-Cùng trong **⚙ Cài đặt**, mục **ffmpeg** có nút **Cập nhật ffmpeg** (hiển thị là
-**Tải ffmpeg** nếu máy chưa có). App tải bản Windows essentials (~114 MB) từ gyan.dev rồi
-giải nén `ffmpeg.exe` vào thư mục `tools\` cạnh file `.exe`.
+Trong **Cài đặt**, mục **ffmpeg** có nút **Tải ffmpeg** (hiển thị là **Cập nhật ffmpeg** nếu đã cài).
+Ứng dụng tải bản Windows "essentials" (khoảng 114 MB) từ gyan.dev, rồi giải nén `ffmpeg.exe` vào `tools\`.
 
-ffmpeg chỉ cần khi ghép video+audio (MP4) hoặc chuyển sang MP3 — nên nếu bạn chỉ tải MP4
-một luồng sẵn có thì không cần cài.
-
-## Ô nhập URL: dán / chép / cắt
-
-| Thao tác | Cách dùng |
-| --- | --- |
-| Dán | `Ctrl+V` hoặc chuột phải → **Dán** |
-| Chép | `Ctrl+C` (chép phần đang bôi đen) hoặc chuột phải → **Chép** (chép cả nội dung nếu chưa bôi đen) |
-| Cắt | `Ctrl+X` hoặc chuột phải → **Cắt** |
-| Chọn tất cả | `Ctrl+A` hoặc chuột phải → **Chọn tất cả** |
-| Xoá hết | chuột phải → **Xoá hết** |
-
-Mọi chữ hiển thị trong app (tên video, thông báo lỗi, đường dẫn…) cũng bôi đen
-bằng chuột rồi copy bằng `Ctrl+C` được.
+ffmpeg cần cho các tác vụ sau: ghép luồng video và âm thanh thành MP4, chuyển sang MP3, nhúng phụ đề và nhúng
+thumbnail. Nếu thiếu ffmpeg, các tác vụ này sẽ báo lỗi kèm hướng dẫn cài đặt.
 
 ## Chế độ portable
 
-App không cài gì vào hệ thống: mọi dữ liệu nằm cạnh file `.exe`.
+Ứng dụng không ghi gì vào hệ thống. Mọi dữ liệu nằm cạnh file `.exe`:
 
 ```
 RustYtDlpGui-0.1.0-win64\
 ├─ rust-yt-dlp-gui.exe
 ├─ ytdlp-check.exe
-├─ tools\          ← yt-dlp.exe + ffmpeg.exe do app tải về
-├─ tmp\            ← file tải dở, tự xoá sau khi chuyển sang thư mục lưu
-└─ settings.json   ← tuỳ chọn của bạn
+├─ tools\            yt-dlp.exe và ffmpeg.exe do ứng dụng tải về
+├─ tmp\              file đang tải dở, tự xóa sau khi chuyển sang thư mục lưu
+└─ settings.json     tùy chọn của bạn
 ```
 
-Chép nguyên thư mục này sang máy khác là chạy được ngay. Nếu thư mục chứa file
-`.exe` không ghi được (ví dụ đặt trong `Program Files`), app tự chuyển sang dùng
-`%APPDATA%\rust-yt-dlp-gui` — đường dẫn đang dùng luôn hiện ở mục
-**⚙ Cài đặt**.
+Có thể sao chép nguyên thư mục này sang máy khác để dùng ngay. Nếu thư mục chứa file `.exe` không ghi được
+(ví dụ đặt trong `Program Files`), ứng dụng chuyển sang dùng `%APPDATA%\rust-yt-dlp-gui`. Đường dẫn đang dùng
+được hiển thị trong **Cài đặt > Thông tin kỹ thuật**. Nếu có sẵn cấu hình cũ trong `%APPDATA%`, ứng dụng tự
+chép sang thư mục portable ở lần chạy đầu.
+
+Thư mục lưu video mặc định là Downloads (nếu không có thì dùng Desktop) và có thể đổi trong Cài đặt.
 
 ## Build từ mã nguồn
+
+Yêu cầu Rust 1.95 trở lên (theo yêu cầu của egui/eframe 0.38).
 
 ```bash
 git clone <repo>
 cd rust-yt-dlp-gui
-cargo build --release          # -> target\release\rust-yt-dlp-gui.exe
-pwsh -File build-release.ps1   # -> dist\RustYtDlpGui-0.1.0-win64.zip
+cargo build --release          # tạo target\release\rust-yt-dlp-gui.exe
+pwsh -File build-release.ps1   # tạo dist\RustYtDlpGui-0.1.0-win64.zip
 ```
 
-### Đóng gói installer NSIS (tuỳ chọn)
+### Đóng gói installer NSIS (tùy chọn)
 
 Cần cài [NSIS](https://nsis.sourceforge.io/) trước:
 
 ```bash
 winget install --id NSIS.NSIS -e
-pwsh -File build-installer.ps1     # -> dist\RustYtDlpGui-0.1.0-setup.exe
+pwsh -File build-installer.ps1     # tạo dist\RustYtDlpGui-0.1.0-setup.exe
 ```
 
-Installer cài theo user vào `%LOCALAPPDATA%\Programs\RustYtDlpGui`, có shortcut Desktop +
-Start Menu và gỡ cài đặt được từ *Settings › Apps*.
+Installer cài theo từng người dùng vào `%LOCALAPPDATA%\Programs\RustYtDlpGui`, tạo shortcut trên Desktop và
+Start Menu, và có thể gỡ từ *Settings > Apps*.
 
 ### Kiểm tra phần lõi
 
 ```bash
-ytdlp-check.exe              # kiểm tra yt-dlp + ffmpeg
+ytdlp-check.exe              # kiểm tra yt-dlp và ffmpeg
 ytdlp-check.exe <url>        # đọc metadata của một video
 ```
 
@@ -145,36 +161,49 @@ ytdlp-check.exe <url>        # đọc metadata của một video
 
 ```
 src/
-  lib.rs       khai báo module dùng chung cho app GUI và công cụ dòng lệnh
-  main.rs      điểm vào app GUI (egui + tokio runtime)
+  lib.rs        khai báo module dùng chung cho ứng dụng GUI và công cụ dòng lệnh
+  main.rs       điểm vào của ứng dụng GUI (egui và tokio runtime)
   bin/
-    ytdlp-check.rs  công cụ dòng lệnh kiểm tra yt-dlp/ffmpeg, đọc metadata, tải thử
-  app.rs       toàn bộ giao diện (egui): URL, thẻ video, tiến trình, phần Cài đặt
-  download.rs  quản lý phiên tải: chạy yt-dlp, đọc tiến trình, huỷ, đổi tên file
-  info.rs      lấy metadata (title/thumbnail/danh sách chất lượng) + mở rộng playlist
-  ytdlp.rs     tìm/tải/cập nhật binary yt-dlp từ GitHub Releases
-  ffmpeg.rs    phát hiện, tải & cập nhật ffmpeg
-  clipboard.rs đọc/ghi clipboard hệ thống + thao tác vùng bôi đen trong ô nhập
-  paths.rs     thư mục dữ liệu, tên file an toàn, mở Explorer
-  settings.rs  lưu cấu hình (thư mục lưu, đường dẫn yt-dlp/ffmpeg tuỳ chỉnh)
+    ytdlp-check.rs   công cụ dòng lệnh: kiểm tra yt-dlp/ffmpeg, đọc metadata, tải thử
+  app.rs        toàn bộ giao diện (egui): ô nhập URL, thẻ video, tiến trình, Cài đặt
+  download.rs   quản lý phiên tải: chạy yt-dlp, đọc tiến trình, hàng chờ, hủy, đổi tên file
+  info.rs       lấy metadata (tiêu đề, thumbnail, danh sách chất lượng), mở rộng playlist, dịch thông báo lỗi
+  ytdlp.rs      tìm, tải và cập nhật binary yt-dlp từ GitHub Releases
+  ffmpeg.rs     phát hiện, tải và cập nhật ffmpeg
+  clipboard.rs  đọc/ghi clipboard và thao tác vùng bôi đen trong ô nhập
+  paths.rs      thư mục dữ liệu, tên file an toàn, mở trình quản lý file
+  proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
+  settings.rs   lưu và đọc cấu hình người dùng (settings.json)
+  selftest.rs   logic tự kiểm tra phần lõi, dùng cho công cụ dòng lệnh
 assets/
-  fonts/       DejaVu Sans (+Bold, Mono) nhúng sẵn để hiển thị đúng dấu tiếng Việt
-  icon.ico     icon của app (sinh bằng assets/make-icon.ps1)
-installer/     script NSIS cho bản cài Windows (tuỳ chọn)
+  fonts/        Inter (Regular, Bold) và DejaVu Sans (Regular, Bold, Mono), nhúng sẵn
+                để hiển thị đúng dấu tiếng Việt và các ký hiệu
+  icon.ico      icon của ứng dụng (sinh bằng assets/make-icon.ps1)
+installer/      script NSIS cho bản cài Windows (tùy chọn)
 ```
 
 ## Bản Android
 
-Chưa phát hành. Kiến trúc hiện tại đã tách phần lõi (`info`, `download`, `ytdlp`) khỏi lớp giao
-diện, nên khi làm bản Android sẽ dùng lại nguyên phần lõi và chỉ thay lớp UI.
-Lưu ý kỹ thuật: `yt-dlp` là Python, trên Android cần binary `yt-dlp` tương thích
-(termux/proot hoặc bản đóng gói riêng) — phần này sẽ xử lý ở giai đoạn sau.
+Chưa phát hành. Kiến trúc hiện tại đã tách phần lõi (`info`, `download`, `ytdlp`) khỏi lớp giao diện, nên khi
+làm bản Android có thể dùng lại phần lõi và chỉ thay lớp UI. Cần lưu ý yt-dlp là chương trình Python, nên trên
+Android phải có binary yt-dlp tương thích (Termux/proot hoặc bản đóng gói riêng). Phần này sẽ được xử lý ở
+giai đoạn sau.
 
-## Disclaimer
+## Giấy phép và thành phần bên thứ ba
 
-Công cụ này dành cho mục đích cá nhân. Vui lòng tôn trọng bản quyền và điều khoản dịch vụ của
-các nền tảng mà bạn tải nội dung. Người phát triển không chịu trách nhiệm cho việc sử dụng sai mục đích.
+Mã nguồn của dự án được phát hành theo giấy phép [MIT](LICENSE).
 
-## License
+| Thành phần | Giấy phép | Ghi chú |
+| --- | --- | --- |
+| Inter | SIL Open Font License 1.1 | Nhúng trong ứng dụng |
+| DejaVu Sans | Giấy phép DejaVu (dòng Bitstream Vera) | Nhúng trong ứng dụng |
+| yt-dlp | Unlicense | Tải về khi chạy |
+| ffmpeg (bản gyan.dev) | GPLv3 | Tải về khi chạy, được gọi như một chương trình riêng, không nhúng vào ứng dụng |
 
-[MIT](LICENSE)
+Các thư viện Rust được dùng đều theo giấy phép mở (MIT, Apache-2.0 và tương đương). Nếu phân phối kèm
+ffmpeg trong gói cài đặt, hãy đính kèm giấy phép GPL và thông tin nguồn của ffmpeg.
+
+## Lưu ý sử dụng
+
+Công cụ này dành cho mục đích cá nhân. Vui lòng tôn trọng bản quyền và điều khoản dịch vụ của các nền tảng mà
+bạn tải nội dung. Tác giả không chịu trách nhiệm đối với việc sử dụng sai mục đích.
