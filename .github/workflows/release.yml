@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Phiên bản (vd: 0.2.0)'
+        required: true
+      release_note:
+        description: 'Release note (Markdown, dùng \n để xuống dòng)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Kiểm tra phiên bản
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Phiên bản không hợp lệ: $env:VERSION (cần dạng 0.2.0)"
+          }
+
+      - name: Cập nhật phiên bản
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Cargo.toml cho metadata exe (build.rs), build-release.ps1 cho tên file zip.
+          'Cargo.toml', 'build-release.ps1' | ForEach-Object {
+            (Get-Content $_ -Raw) -replace '0\.1\.0', $env:VERSION | Set-Content $_ -NoNewline
+          }
+
+      - name: Build zip portable
+        shell: pwsh
+        run: ./build-release.ps1
+
+      - name: Tạo GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_NOTE: ${{ inputs.release_note }}
+        run: |
+          $body = $env:RELEASE_NOTE -replace '\\n', "`n"
+          gh release create "v$env:VERSION" "dist/RustYtDlpGui-$env:VERSION-win64.zip" --target "$env:GITHUB_SHA" --title "v$env:VERSION" --notes "$body"
