@@ -7,8 +7,8 @@ on:
         description: 'Phiên bản (vd: 0.2.0)'
         required: true
       release_note:
-        description: 'Release note (Markdown, dùng \n để xuống dòng)'
-        required: true
+        description: 'Release note (Markdown, dùng \n để xuống dòng; có thể để trống)'
+        required: false
         type: string
 
 permissions:
