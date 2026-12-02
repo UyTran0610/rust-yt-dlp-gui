@@ -1,0 +1,12 @@
+//! Thư viện dùng chung cho app GUI (`rust-yt-dlp-gui`) và công cụ kiểm tra (`ytdlp-check`).
+
+pub mod app;
+pub mod clipboard;
+pub mod download;
+pub mod ffmpeg;
+pub mod info;
+pub mod paths;
+pub mod proc;
+pub mod selftest;
+pub mod settings;
+pub mod ytdlp;

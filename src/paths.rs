@@ -1,0 +1,240 @@
+//! Đường dẫn thư mục, tên file và tiện ích mở file explorer.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const APP_NAME: &str = "rust-yt-dlp-gui";
+pub const APP_TITLE: &str = "Rust yt-dlp GUI";
+
+/// Thư mục chứa file .exe của app — nền tảng của chế độ portable.
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Thư mục dữ liệu của app.
+///
+/// Mặc định là thư mục cạnh file .exe: copy nguyên thư mục app sang máy khác
+/// là chạy được ngay, không cần cài đặt (portable hoàn toàn). Chỉ khi thư mục đó
+/// không ghi được — ví dụ app nằm trong `Program Files` — mới lùi về
+/// `%APPDATA%\rust-yt-dlp-gui`.
+pub fn app_data_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = exe_dir() {
+            if is_writable(&dir) {
+                return dir;
+            }
+        }
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(APP_NAME)
+    })
+    .clone()
+}
+
+/// Nơi chứa các binary do app quản lý (yt-dlp.exe, ffmpeg.exe).
+pub fn tools_dir() -> PathBuf {
+    app_data_dir().join("tools")
+}
+
+/// Thư mục làm việc tạm cho các file đang tải.
+pub fn tmp_dir() -> PathBuf {
+    app_data_dir().join("tmp")
+}
+
+pub fn settings_file() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+/// Thư mục lưu mặc định (Downloads → Desktop → thư mục dữ liệu).
+pub fn default_output_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::desktop_dir)
+        .unwrap_or_else(app_data_dir)
+}
+
+pub fn ensure_dirs() -> std::io::Result<()> {
+    std::fs::create_dir_all(tools_dir())?;
+    std::fs::create_dir_all(tmp_dir())?;
+    migrate_legacy_settings();
+    Ok(())
+}
+
+/// Thử ghi một file tạm để biết thư mục có dùng được không.
+fn is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".yt-dlp-gui-write-test");
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Mang cấu hình cũ trong %APPDATA% sang thư mục portable (nếu chưa có).
+fn migrate_legacy_settings() {
+    let Some(data_dir) = dirs::data_dir() else {
+        return;
+    };
+    let legacy = data_dir.join(APP_NAME).join("settings.json");
+    let current = settings_file();
+    if current == legacy || current.exists() || !legacy.is_file() {
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(&legacy) {
+        let _ = std::fs::write(&current, text);
+    }
+}
+
+/// Rút gọn đường dẫn cho hiển thị trên UI.
+///
+/// Giữ phần đầu (ổ đĩa) và hai thành phần cuối, phần giữa thay bằng "…".
+/// Đường dẫn đầy đủ vẫn hiện khi rê chuột.
+pub fn shorten_path(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    let parts: Vec<&str> = text
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if parts.len() <= 3 {
+        return text;
+    }
+
+    let root = if text.starts_with("\\\\") {
+        "\\\\".to_string()
+    } else if text.starts_with('/') {
+        "/".to_string()
+    } else {
+        String::new()
+    };
+
+    let head = parts[0];
+    let tail = parts[parts.len() - 2..].join(&sep.to_string());
+    format!("{root}{head}{sep}…{sep}{tail}")
+}
+
+/// Loại bỏ ký tự không hợp lệ trong tên file của Windows.
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if (c as u32) < 0x20 => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let mut out: String = trimmed.chars().take(100).collect();
+    while out.ends_with(' ') || out.ends_with('.') {
+        out.pop();
+    }
+    out
+}
+
+/// Trả về đường dẫn chưa tồn tại, tự thêm hậu tố " (1)", " (2)"...
+pub fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !e.is_empty() && e.len() <= 5 => (s.to_string(), format!(".{e}")),
+        _ => (file_name.to_string(), String::new()),
+    };
+    let mut candidate = dir.join(format!("{stem}{ext}"));
+    let mut n = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+/// Mở Windows Explorer và chọn (highlight) file.
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer");
+        // raw_arg: Explorer cần /select,"<path>". Để Command tự quote cả cụm
+        // "/select,<path>" thì Explorer mở nhầm thư mục Documents.
+        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        crate::proc::hide_console(&mut cmd);
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
+/// Mở thư mục trong trình quản lý file.
+pub fn open_dir(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg(path);
+        crate::proc::hide_console(&mut cmd);
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_path_keeps_head_and_tail() {
+        let p = PathBuf::from(r"C:\Users\Uy\Downloads\Videos");
+        let short = shorten_path(&p);
+        assert!(short.starts_with("C:"));
+        assert!(short.contains("…"));
+        // Giữ hai thành phần cuối.
+        assert!(short.contains("Downloads"));
+        assert!(short.ends_with("Videos"));
+        // Phần giữa bị rút gọn.
+        assert!(!short.contains("Users"));
+    }
+
+    #[test]
+    fn shorten_path_keeps_short_paths_intact() {
+        let p = PathBuf::from(r"C:\Temp");
+        assert_eq!(shorten_path(&p), r"C:\Temp");
+    }
+
+    #[test]
+    fn sanitize_filename_removes_invalid_chars() {
+        assert_eq!(sanitize_filename(r"a/b\c:d*e?f"), "a_b_c_d_e_f");
+        assert_eq!(sanitize_filename("  "), "");
+    }
+
+    #[test]
+    fn unique_path_adds_counter() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let first = unique_path(&dir, "video.mp4");
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_path(&dir, "video.mp4");
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with("video (1).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,62 @@
+[package]
+name = "rust-yt-dlp-gui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Native GUI downloader for 1000+ sites, powered by yt-dlp"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+dirs = "7"
+eframe = { version = "0.37", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+    "persistence",
+] }
+egui = "0.37"
+egui_extras = { version = "0.37", features = ["image", "webp"] }
+futures-util = "0.3"
+# Bật codec giải mã ảnh (egui_extras tắt default-features nên không có JPEG/PNG).
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "webpki-roots",
+    "json",
+    "stream",
+    "charset",
+    "gzip",
+    "brotli",
+    "http2",
+] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+] }
+zip = "9"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
