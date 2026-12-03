@@ -11,11 +11,9 @@ hay quyền quản trị.
 ![Rust](https://img.shields.io/badge/rust-1.95%2B-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-![Giao diện chính](assets/screenshot-main.png)
+![Phần Cài đặt](assets/screenshot-settings.png)
 
 ![Thẻ video sau khi lấy thông tin](assets/screenshot-ui.png)
-
-![Phần Cài đặt](assets/screenshot-settings.png)
 
 ## Tính năng
 
