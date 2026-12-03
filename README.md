@@ -60,7 +60,7 @@ và việc tự tải ffmpeg hiện chỉ hỗ trợ Windows. Trên hệ điều
 
 ## Cài đặt
 
-Tải `RustYtDlpGui-0.1.0-win64.zip` trong thư mục `dist/`, giải nén vào bất kỳ thư mục nào rồi chạy
+Tải `RustYtDlpGui-win64.zip` trong phần `Releases`, giải nén vào bất kỳ thư mục nào rồi chạy
 `rust-yt-dlp-gui.exe`.
 
 Gói zip gồm:
@@ -70,9 +70,6 @@ Gói zip gồm:
 | `rust-yt-dlp-gui.exe` | Ứng dụng chính |
 | `ytdlp-check.exe` | Công cụ dòng lệnh kiểm tra yt-dlp, ffmpeg và đọc metadata |
 | `README.md`, `LICENSE` | Tài liệu và giấy phép |
-
-Nếu cần shortcut trên Desktop và muốn gỡ cài đặt từ *Settings > Apps*, hãy dùng bản installer
-(xem mục *Đóng gói installer NSIS*).
 
 Khi khởi động, ứng dụng tìm yt-dlp theo thứ tự sau: đường dẫn bạn chỉ định trong Cài đặt, thư mục `tools\` cạnh
 file `.exe`, rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải bản mới nhất từ GitHub Releases vào
