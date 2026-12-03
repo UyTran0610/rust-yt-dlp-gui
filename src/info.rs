@@ -123,6 +123,10 @@ fn apply_cookies(cmd: &mut Command, cookies: CookieSource) {
 pub async fn fetch(ytdlp: &Path, url: &str, cookies: CookieSource) -> Result<MediaInfo> {
     let mut cmd = Command::new(ytdlp);
     cmd.args(["--no-playlist", "-j", "--no-warnings"]);
+    // Ép UTF-8: mặc định Python ghi ra theo code page Windows, JSON sẽ có
+    // byte không hợp lệ và tiêu đề bị méo.
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUTF8", "1");
     apply_cookies(&mut cmd, cookies);
     cmd.arg(url);
     // yt-dlp.exe là chương trình console: không cấm thì nó mở cửa sổ console

@@ -2126,12 +2126,12 @@ impl App {
                     .settings
                     .filename_template
                     .clone()
-                    .unwrap_or_else(|| "%(title)s.%(ext)s".to_string());
+                    .unwrap_or_else(|| crate::download::DEFAULT_FILENAME_TEMPLATE.to_string());
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut template)
                             .desired_width(f32::INFINITY)
-                            .hint_text("%(title)s.%(ext)s"),
+                            .hint_text(crate::download::DEFAULT_FILENAME_TEMPLATE),
                     )
                     .changed()
                 {
@@ -2139,9 +2139,12 @@ impl App {
                     changed = true;
                 }
                 ui.label(
-                    RichText::new("Có thể dùng: %(title)s, %(uploader)s, %(id)s, %(ext)s")
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    RichText::new(
+                        "Có thể dùng: %(title)s, %(uploader)s, %(id)s, %(ext)s — \
+                         mặc định cắt tiêu đề 100 byte và thêm id để không trùng tên",
+                    )
+                    .color(pal.muted)
+                    .size(SIZE_SECONDARY),
                 );
 
                 ui.add_space(6.0);

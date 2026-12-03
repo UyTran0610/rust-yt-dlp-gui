@@ -15,6 +15,12 @@ use crate::settings::{CookieSource, Mp3Quality};
 /// "Đang chờ" và vẫn huỷ được.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
+/// Mẫu tên file mặc định của yt-dlp.
+///
+/// Tiêu đề bị cắt còn 100 byte để không vượt giới hạn đường dẫn của Windows,
+/// kèm `id` của video để tên file không trùng nhau giữa các video cùng tiêu đề.
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "%(title).100B [%(id)s].%(ext)s";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FormatMode {
     Video,
@@ -417,6 +423,12 @@ async fn run_job(
         .arg("--progress-template")
         .arg("postprocess:__PP__|%(progress.status)s");
 
+    // yt-dlp là chương trình Python: mặc định nó ghi stdout/stderr theo code page
+    // của Windows (cp1252/cp437) chứ không phải UTF-8, nên tiêu đề có dấu sẽ ra
+    // byte không hợp lệ. Ép UTF-8 để app đọc được mọi tiêu đề.
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUTF8", "1");
+
     // Mẫu tên file: mặc định yt-dlp đặt tên theo tiêu đề trong thư mục tạm,
     // sau đó app sẽ đổi tên khi chuyển file ra thư mục lưu.
     let template = options
@@ -424,10 +436,7 @@ async fn run_job(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let out_name = match template {
-        Some(t) => t.to_string(),
-        None => "%(title)s.%(ext)s".to_string(),
-    };
+    let out_name = template.unwrap_or(DEFAULT_FILENAME_TEMPLATE);
     cmd.arg("-o").arg(tmp_dir.join(out_name));
 
     match mode {
@@ -510,16 +519,25 @@ async fn run_job(
     });
 
     // Đọc stderr song song để không bị nghẽn buffer.
+    //
+    // Đọc theo byte rồi giải mã "lossy" (thay ký tự hỏng), không dùng `lines()`:
+    // `lines()` đòi UTF-8 hợp lệ và sẽ dừng đọc khi gặp byte lỗi — lúc đó ống
+    // pipe bị đóng và yt-dlp chết với "OSError: [Errno 22] Invalid argument".
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_task = {
         let buf = Arc::clone(&stderr_buf);
         tokio::spawn(async move {
             if let Some(stderr) = stderr {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                let mut chunk: Vec<u8> = Vec::new();
+                loop {
+                    chunk.clear();
+                    let read = reader.read_until(b'\n', &mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
                     if let Ok(mut b) = buf.lock() {
-                        b.push_str(&line);
-                        b.push('\n');
+                        b.push_str(&String::from_utf8_lossy(&chunk));
                         if b.len() > 64_000 {
                             let cut = b.len() - 32_000;
                             b.drain(..cut);
@@ -530,10 +548,18 @@ async fn run_job(
         })
     };
 
-    // Đọc stdout: tiến trình + trạng thái.
+    // Đọc stdout: tiến trình + trạng thái (xem chú thích ở phần đọc stderr).
     if let Some(stdout) = stdout {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        let mut chunk: Vec<u8> = Vec::new();
+        loop {
+            chunk.clear();
+            let read = reader.read_until(b'\n', &mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk);
+            let line = text.trim_end();
             if let Some(rest) = line.strip_prefix("__DL__|") {
                 let parts: Vec<&str> = rest.split('|').collect();
                 if parts.len() >= 6 {
@@ -599,14 +625,27 @@ async fn run_job(
     }
 
     // Tìm file kết quả trong thư mục làm việc.
-    let produced = find_produced_file(&tmp_dir, mode).await;
-    let Some(produced) = produced else {
-        ctx.patch(&id, |j| {
-            j.status = JobStatus::Error;
-            j.error = Some("Tải xong nhưng không tìm thấy file kết quả".into());
-        });
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        return;
+    let produced = match find_produced_file(&tmp_dir, mode).await {
+        Produced::File(p) => p,
+        Produced::OnlyFragments => {
+            ctx.patch(&id, |j| {
+                j.status = JobStatus::Error;
+                j.error = Some(
+                    "Video và âm thanh chưa được ghép — cần ffmpeg. Hãy cài ffmpeg trong phần Cài đặt."
+                        .to_string(),
+                );
+            });
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return;
+        }
+        Produced::Empty => {
+            ctx.patch(&id, |j| {
+                j.status = JobStatus::Error;
+                j.error = Some("Tải xong nhưng không tìm thấy file kết quả".into());
+            });
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return;
+        }
     };
 
     let ext = produced
@@ -614,24 +653,22 @@ async fn run_job(
         .map(|e| e.to_string_lossy().to_string())
         .unwrap_or_else(|| "mp4".into());
 
-    // Có mẫu tên riêng thì giữ đúng tên yt-dlp đã tạo, ngược lại dùng tiêu đề.
-    let file_name = if template.is_some() {
-        let stem = produced
-            .file_stem()
-            .map(|s| paths::sanitize_filename(&s.to_string_lossy()))
-            .unwrap_or_default();
-        if stem.is_empty() {
+    // Tên file cuối cùng: giữ đúng tên yt-dlp đã tạo (mẫu tên kèm `[id]` của
+    // video), chỉ làm sạch ký tự không hợp lệ cho Windows. Giới hạn 150 ký tự
+    // để phần `[id]` ở cuối không bị cắt mất.
+    let stem = produced
+        .file_stem()
+        .map(|s| paths::sanitize_filename_limit(&s.to_string_lossy(), 150))
+        .unwrap_or_default();
+    let file_name = if stem.is_empty() {
+        let title_stem = paths::sanitize_filename(&title);
+        if title_stem.is_empty() {
             format!("video.{ext}")
         } else {
-            format!("{stem}.{ext}")
+            format!("{title_stem}.{ext}")
         }
     } else {
-        let stem = paths::sanitize_filename(&title);
-        if stem.is_empty() {
-            format!("video.{ext}")
-        } else {
-            format!("{stem}.{ext}")
-        }
+        format!("{stem}.{ext}")
     };
 
     let output_dir = config.output_dir;
@@ -666,7 +703,18 @@ async fn run_job(
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 }
 
-async fn find_produced_file(dir: &Path, mode: FormatMode) -> Option<PathBuf> {
+/// Kết quả tìm file sau khi tải xong.
+#[derive(Debug)]
+enum Produced {
+    /// File kết quả cuối cùng (đã ghép nếu có).
+    File(PathBuf),
+    /// Chỉ còn các file mảnh (video/âm thanh riêng) — cần ffmpeg để ghép.
+    OnlyFragments,
+    /// Không tìm thấy file nào.
+    Empty,
+}
+
+async fn find_produced_file(dir: &Path, mode: FormatMode) -> Produced {
     let preferred: &[&str] = match mode {
         FormatMode::Audio => &["mp3", "m4a", "opus", "weba", "ogg"],
         FormatMode::Video => &["mp4", "mkv", "webm", "mov", "avi"],
@@ -674,7 +722,7 @@ async fn find_produced_file(dir: &Path, mode: FormatMode) -> Option<PathBuf> {
 
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(e) => e,
-        Err(_) => return None,
+        Err(_) => return Produced::Empty,
     };
 
     let mut files: Vec<PathBuf> = Vec::new();
@@ -689,17 +737,6 @@ async fn find_produced_file(dir: &Path, mode: FormatMode) -> Option<PathBuf> {
         }
     }
 
-    // File trung gian của yt-dlp (dạng "ten.f140.mp4") không phải kết quả cuối.
-    let is_fragment = |p: &Path| {
-        p.file_stem()
-            .map(|s| s.to_string_lossy().split('.').any(|part| {
-                part.len() > 1
-                    && part.starts_with('f')
-                    && part[1..].chars().all(|c| c.is_ascii_digit())
-            }))
-            .unwrap_or(false)
-    };
-
     let final_files: Vec<&PathBuf> = files.iter().filter(|p| !is_fragment(p)).collect();
 
     for ext in preferred {
@@ -708,15 +745,45 @@ async fn find_produced_file(dir: &Path, mode: FormatMode) -> Option<PathBuf> {
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
                 .unwrap_or(false)
         }) {
-            return Some((*found).clone());
+            return Produced::File((*found).clone());
         }
     }
 
     if let Some(found) = final_files.first() {
-        return Some((*found).clone());
+        return Produced::File((*found).clone());
     }
 
-    files.into_iter().next()
+    // Chỉ còn file mảnh (video và âm thanh tách rời): cần ffmpeg để ghép.
+    if !files.is_empty() {
+        Produced::OnlyFragments
+    } else {
+        Produced::Empty
+    }
+}
+
+/// File trung gian của yt-dlp không phải kết quả cuối.
+///
+/// yt-dlp đặt tên file mảnh theo dạng "ten.f140.mp4" (YouTube) hoặc
+/// "ten.f1600692025428656v.mp4" (Facebook, id có chữ cái ở cuối).
+fn is_fragment(path: &Path) -> bool {
+    path.file_stem()
+        .map(|s| {
+            s.to_string_lossy().split('.').any(|part| {
+                let Some(rest) = part.strip_prefix('f') else {
+                    return false;
+                };
+                if rest.is_empty() {
+                    return false;
+                }
+                // "f140" hoặc "f1600692025428656v": phần số, có thể thêm chữ cái cuối.
+                let digits = match rest.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+                    Some(d) => d,
+                    None => rest,
+                };
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Áp dụng một dòng tiến trình (`__DL__|...`) vào job.
@@ -841,6 +908,48 @@ mod tests {
         eta: &'static str,
     ) -> Vec<&'static str> {
         vec![status, done, total, "NA", speed, eta]
+    }
+
+    #[test]
+    fn default_template_caps_title_and_adds_id() {
+        // Mẫu mặc định phải cắt tiêu đề và kèm id để tên file không trùng.
+        assert_eq!(DEFAULT_FILENAME_TEMPLATE, "%(title).100B [%(id)s].%(ext)s");
+    }
+
+    #[test]
+    fn fragment_files_are_recognized() {
+        // YouTube: "ten.f140.mp4"
+        assert!(is_fragment(Path::new("ten.f140.mp4")));
+        // Facebook: id có chữ cái ở cuối.
+        assert!(is_fragment(Path::new(
+            "3.1M views _ GTA 6.f1600692025428656v.mp4"
+        )));
+        // File kết quả cuối cùng không phải mảnh.
+        assert!(!is_fragment(Path::new(
+            "3.1M views _ GTA 6 [2333040114038920].mp4"
+        )));
+        assert!(!is_fragment(Path::new("video.mp4")));
+    }
+
+    #[tokio::test]
+    async fn produced_file_ignores_fragments() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-produced-test");
+        let _ = std::fs::create_dir_all(&dir);
+        // Chỉ có file mảnh → cần ffmpeg để ghép.
+        std::fs::write(dir.join("video.f1600692025428656v.mp4"), b"x").unwrap();
+        assert!(matches!(
+            find_produced_file(&dir, FormatMode::Video).await,
+            Produced::OnlyFragments
+        ));
+
+        // Có file ghép → dùng file đó.
+        std::fs::write(dir.join("video [123].mp4"), b"y").unwrap();
+        match find_produced_file(&dir, FormatMode::Video).await {
+            Produced::File(p) => assert!(p.ends_with("video [123].mp4")),
+            other => panic!("kỳ vọng file kết quả, có {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

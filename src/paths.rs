@@ -123,6 +123,14 @@ pub fn shorten_path(path: &Path) -> String {
 
 /// Loại bỏ ký tự không hợp lệ trong tên file của Windows.
 pub fn sanitize_filename(name: &str) -> String {
+    sanitize_filename_limit(name, 100)
+}
+
+/// Loại bỏ ký tự không hợp lệ trong tên file của Windows, giới hạn độ dài.
+///
+/// `max_chars` là số ký tự tối đa (không tính phần mở rộng). Dùng giá trị lớn
+/// hơn mặc định khi cần giữ lại phần hậu tố như `[id]` của video.
+pub fn sanitize_filename_limit(name: &str, max_chars: usize) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -132,7 +140,7 @@ pub fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
-    let mut out: String = trimmed.chars().take(100).collect();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
     while out.ends_with(' ') || out.ends_with('.') {
         out.pop();
     }
@@ -224,6 +232,27 @@ mod tests {
     fn sanitize_filename_removes_invalid_chars() {
         assert_eq!(sanitize_filename(r"a/b\c:d*e?f"), "a_b_c_d_e_f");
         assert_eq!(sanitize_filename("  "), "");
+    }
+
+    #[test]
+    fn sanitize_filename_limit_keeps_id_suffix() {
+        // Tên do yt-dlp tạo với mẫu mặc định: tiêu đề ≤ 100 byte + " [id]".
+        let name = format!("{} [2333040114038920]", "a".repeat(100));
+        let out = sanitize_filename_limit(&name, 150);
+        assert!(out.ends_with("[2333040114038920]"), "{out}");
+        assert_eq!(out.chars().count(), 119);
+    }
+
+    #[test]
+    fn sanitize_filename_limit_caps_long_names() {
+        let out = sanitize_filename_limit(&"x".repeat(300), 150);
+        assert_eq!(out.chars().count(), 150);
+    }
+
+    #[test]
+    fn sanitize_filename_limit_defaults_to_100() {
+        let out = sanitize_filename(&"x".repeat(300));
+        assert_eq!(out.chars().count(), 100);
     }
 
     #[test]

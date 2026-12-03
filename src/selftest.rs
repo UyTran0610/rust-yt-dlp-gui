@@ -86,7 +86,10 @@ async fn run_download(ytdlp: &std::path::Path, url: &str) -> Result<()> {
     let _ = rt;
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
-        ffmpeg: ffmpeg::find_in_path(),
+        ffmpeg: ffmpeg::find_in_path().or_else(|| {
+            let managed = ffmpeg::managed_path();
+            managed.is_file().then_some(managed)
+        }),
         output_dir: output_dir.clone(),
     }));
 

@@ -33,7 +33,7 @@ hay quyền quản trị.
 **Tùy chọn nâng cao (trong Cài đặt)**
 
 - Dùng cookie từ Firefox, Chrome hoặc Edge để xem các video yêu cầu đăng nhập.
-- Mẫu tên file theo cú pháp yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
+- Mẫu tên file theo cú pháp yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`. Mặc định là `%(title).100B [%(id)s].%(ext)s`: tiêu đề cắt còn 100 byte và kèm id của video để tên file không quá dài và không trùng nhau.
 - Proxy (ví dụ `socks5://127.0.0.1:1080`) và giới hạn tốc độ tải (ví dụ `2M`).
 - Nhúng phụ đề và ảnh thumbnail vào file (cần ffmpeg).
 - Giao diện sáng hoặc tối.
