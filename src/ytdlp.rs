@@ -135,6 +135,15 @@ pub async fn latest_release() -> Result<Release> {
     })
 }
 
+/// Phiên bản mới nhất trên GitHub (tag release, ví dụ "2026.11.20").
+pub async fn latest_version() -> Result<String> {
+    let release = latest_release().await?;
+    if release.tag.trim().is_empty() {
+        bail!("GitHub không trả về số phiên bản");
+    }
+    Ok(release.tag.trim().to_string())
+}
+
 /// Tải một URL về file, báo cáo tiến trình (bytes đã tải / tổng).
 pub async fn download_file(
     url: &str,

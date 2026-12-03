@@ -10,6 +10,9 @@ use crate::paths;
 #[cfg(target_os = "windows")]
 const WINDOWS_BUILD_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 
+/// Trang trả về số phiên bản của bản dựng release mới nhất (văn bản thuần, ví dụ "7.1.1").
+const RELEASE_VERSION_URL: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
+
 /// Kích thước tải xuống (dùng để hiển thị cho người dùng).
 pub const WINDOWS_BUILD_SIZE_MB: u64 = 114;
 
@@ -64,6 +67,28 @@ pub async fn version(path: &Path) -> Result<String> {
         bail!("ffmpeg không trả về phiên bản");
     }
     Ok(ver)
+}
+
+/// Phiên bản ffmpeg mới nhất của bản dựng dùng để cài (ví dụ "7.1.1").
+pub async fn latest_version() -> Result<String> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let text = client
+        .get(RELEASE_VERSION_URL)
+        .send()
+        .await
+        .context("Không kết nối được máy chủ ffmpeg")?
+        .error_for_status()
+        .context("Máy chủ ffmpeg trả về lỗi")?
+        .text()
+        .await
+        .context("Dữ liệu phiên bản ffmpeg không hợp lệ")?;
+    let ver = text.trim();
+    if ver.is_empty() || ver.len() > 40 {
+        bail!("Không đọc được phiên bản ffmpeg mới nhất");
+    }
+    Ok(ver.to_string())
 }
 
 /// Rút gọn chuỗi phiên bản ffmpeg cho dễ đọc.

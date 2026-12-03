@@ -48,6 +48,11 @@ struct Palette {
     /// Nền nhạt cho trạng thái thành công / lỗi.
     success_soft: Color32,
     error_soft: Color32,
+    /// Nền/chữ của nút "đậm" (nút Tải, mục đang chọn của MP4/MP3).
+    strong_bg: Color32,
+    strong_fg: Color32,
+    /// Chữ gợi ý (placeholder) trong ô nhập — mờ hơn hẳn chữ thật.
+    placeholder: Color32,
 }
 
 /// Họ font đậm (đã đăng ký trong `App::new`).
@@ -90,6 +95,9 @@ impl Palette {
             input_bg: Color32::from_rgb(255, 255, 255),
             success_soft: Color32::from_rgb(228, 244, 234),
             error_soft: Color32::from_rgb(252, 233, 233),
+            strong_bg: Color32::from_rgb(58, 58, 56),
+            strong_fg: Color32::WHITE,
+            placeholder: Color32::from_rgb(180, 176, 168),
         }
     }
 
@@ -115,6 +123,9 @@ impl Palette {
             input_bg: Color32::from_rgb(31, 31, 34),
             success_soft: Color32::from_rgb(30, 56, 40),
             error_soft: Color32::from_rgb(66, 36, 36),
+            strong_bg: Color32::from_rgb(232, 232, 236),
+            strong_fg: Color32::from_rgb(28, 28, 31),
+            placeholder: Color32::from_rgb(104, 104, 112),
         }
     }
 }
@@ -205,13 +216,34 @@ enum ToolStatus {
     Failed(String),
 }
 
+/// Kết quả bấm "Kiểm tra cập nhật".
+#[derive(Clone, PartialEq)]
+enum UpdateCheck {
+    /// Chưa kiểm tra.
+    Idle,
+    Checking,
+    UpToDate,
+    /// Có bản mới (số phiên bản).
+    Available(String),
+    Failed(String),
+}
+
+/// Công cụ nào (dùng khi chuyển tiếp tiến trình tải).
+#[derive(Clone, Copy)]
+enum Tool {
+    Ytdlp,
+    Ffmpeg,
+}
+
 struct ToolState {
     ytdlp_path: Option<PathBuf>,
     ytdlp_version: Option<String>,
     ytdlp_status: ToolStatus,
+    ytdlp_update: UpdateCheck,
     ffmpeg_path: Option<PathBuf>,
     ffmpeg_version: Option<String>,
     ffmpeg_status: ToolStatus,
+    ffmpeg_update: UpdateCheck,
 }
 
 impl Default for ToolState {
@@ -220,9 +252,11 @@ impl Default for ToolState {
             ytdlp_path: None,
             ytdlp_version: None,
             ytdlp_status: ToolStatus::Unknown,
+            ytdlp_update: UpdateCheck::Idle,
             ffmpeg_path: None,
             ffmpeg_version: None,
             ffmpeg_status: ToolStatus::Unknown,
+            ffmpeg_update: UpdateCheck::Idle,
         }
     }
 }
@@ -415,173 +449,138 @@ impl App {
     // Công cụ: yt-dlp / ffmpeg
     // ------------------------------------------------------------------
 
+    /// Tìm yt-dlp và ffmpeg khi mở app.
+    ///
+    /// ffmpeg được dò trong một tác vụ riêng (chỉ mất vài chục mili giây), không
+    /// phải chờ yt-dlp tải xong mới biết đã có ffmpeg hay chưa.
     fn resolve_tools(&self) {
-        let rt = self.rt.clone();
+        // --- ffmpeg: tuỳ chọn trong settings.json → bản app quản lý → PATH ---
+        {
+            let tools = Arc::clone(&self.tools);
+            let manager = Arc::clone(&self.manager);
+            let custom = self.settings.ffmpeg_path.clone();
+            self.rt.spawn(async move {
+                let ffmpeg = custom
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .or_else(ffmpeg::find_existing)
+                    .or_else(ffmpeg::find_in_path);
+                let version = match ffmpeg.as_ref() {
+                    Some(p) => ffmpeg::version(p).await.ok(),
+                    None => None,
+                };
+                if let Ok(mut t) = tools.lock() {
+                    t.ffmpeg_status = if ffmpeg.is_some() {
+                        ToolStatus::Ready
+                    } else {
+                        ToolStatus::Missing
+                    };
+                    t.ffmpeg_path = ffmpeg;
+                    t.ffmpeg_version = version;
+                }
+                sync_manager_tools(&tools, &manager);
+            });
+        }
+
+        // --- yt-dlp: bản app quản lý (hoặc đặt cạnh .exe) → PATH → tải mới ---
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
-        let settings = self.settings.clone();
-        let output_dir = self.output_dir.clone();
-
-        rt.spawn(async move {
-            // 1. Tìm yt-dlp: tuỳ chọn của người dùng → bản app quản lý → PATH.
-            let mut chosen: Option<PathBuf> = None;
-            if let Some(p) = settings.ytdlp_path.as_ref().map(PathBuf::from) {
-                if p.is_file() {
-                    chosen = Some(p);
-                }
-            }
-            if chosen.is_none() {
-                chosen = ytdlp::find_existing();
-            }
-            if chosen.is_none() {
-                chosen = ytdlp::find_in_path();
-            }
-
-            // 2. Chưa có thì tải bản mới nhất về.
-            if chosen.is_none() {
-                set_ytdlp_status(&tools, ToolStatus::Working(0, 0));
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
-                let tools2 = Arc::clone(&tools);
-                let forwarder = tokio::spawn(async move {
-                    while let Some((done, total)) = rx.recv().await {
-                        set_ytdlp_status(&tools2, ToolStatus::Working(done, total));
-                    }
-                });
-                match ytdlp::install_latest(Some(&tx)).await {
-                    Ok(_) => set_ytdlp_status(&tools, ToolStatus::Ready),
-                    Err(e) => set_ytdlp_status(&tools, ToolStatus::Failed(e.to_string())),
-                }
-                let _ = forwarder.await;
-                chosen = Some(ytdlp::managed_path());
-            }
-
-            if let Some(path) = chosen.clone() {
-                let version = ytdlp::version(&path).await.ok();
-                if let Ok(mut t) = tools.lock() {
-                    t.ytdlp_path = Some(path.clone());
-                    t.ytdlp_version = version;
-                    if !matches!(t.ytdlp_status, ToolStatus::Failed(_)) {
+        self.rt.spawn(async move {
+            match ytdlp::find_existing().or_else(ytdlp::find_in_path) {
+                Some(path) => {
+                    let version = ytdlp::version(&path).await.ok();
+                    if let Ok(mut t) = tools.lock() {
+                        t.ytdlp_path = Some(path);
+                        t.ytdlp_version = version;
                         t.ytdlp_status = ToolStatus::Ready;
                     }
                 }
-            } else if let Ok(mut t) = tools.lock() {
-                t.ytdlp_status = ToolStatus::Missing;
+                None => {
+                    set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
+                    let result = install_with_progress(&tools, Tool::Ytdlp).await;
+                    finish_ytdlp_install(&tools, result);
+                }
             }
+            sync_manager_tools(&tools, &manager);
+        });
+    }
 
-            // 3. ffmpeg.
-            let mut ffmpeg = settings.ffmpeg_path.as_ref().map(PathBuf::from);
-            if ffmpeg.as_ref().map(|p| p.is_file()) != Some(true) {
-                ffmpeg = None;
-            }
-            if ffmpeg.is_none() {
-                ffmpeg = ffmpeg::find_existing();
-            }
-            if ffmpeg.is_none() {
-                ffmpeg = ffmpeg::find_in_path();
-            }
-            let ffmpeg_version = match ffmpeg.as_ref() {
-                Some(p) => ffmpeg::version(p).await.ok(),
-                None => None,
+    /// Tải (hoặc cập nhật lên) bản yt-dlp mới nhất.
+    fn update_ytdlp(&mut self) {
+        let tools = Arc::clone(&self.tools);
+        let manager = Arc::clone(&self.manager);
+        set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
+        self.rt.spawn(async move {
+            let result = install_with_progress(&tools, Tool::Ytdlp).await;
+            finish_ytdlp_install(&tools, result);
+            sync_manager_tools(&tools, &manager);
+        });
+    }
+
+    /// Tải (hoặc cập nhật lên) bản ffmpeg mới nhất.
+    fn install_ffmpeg(&mut self) {
+        let tools = Arc::clone(&self.tools);
+        let manager = Arc::clone(&self.manager);
+        // Đặt trạng thái ngay để nút đổi sang "Đang tải…" (trước đây phải chờ
+        // gói dữ liệu đầu tiên mới đổi, người dùng dễ bấm nhiều lần).
+        set_status(&tools, Tool::Ffmpeg, ToolStatus::Working(0, 0));
+        self.rt.spawn(async move {
+            let result = install_with_progress(&tools, Tool::Ffmpeg).await;
+            let path = ffmpeg::managed_path();
+            let version = match result {
+                Ok(_) => ffmpeg::version(&path).await.ok(),
+                Err(_) => None,
             };
             if let Ok(mut t) = tools.lock() {
-                t.ffmpeg_path = ffmpeg.clone();
-                t.ffmpeg_version = ffmpeg_version;
-                t.ffmpeg_status = if ffmpeg.is_some() {
-                    ToolStatus::Ready
-                } else {
-                    ToolStatus::Missing
-                };
-            }
-
-            // 4. Đồng bộ cấu hình cho bộ quản lý tải về.
-            manager.set_config(ToolConfig {
-                ytdlp: chosen.unwrap_or_else(ytdlp::managed_path),
-                ffmpeg,
-                output_dir,
-            });
-        });
-    }
-
-    fn update_ytdlp(&mut self) {
-        let rt = self.rt.clone();
-        let tools = Arc::clone(&self.tools);
-        let manager = Arc::clone(&self.manager);
-        let output_dir = self.output_dir.clone();
-
-        set_ytdlp_status(&tools, ToolStatus::Working(0, 0));
-        rt.spawn(async move {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
-            let tools2 = Arc::clone(&tools);
-            let forwarder = tokio::spawn(async move {
-                while let Some((done, total)) = rx.recv().await {
-                    set_ytdlp_status(&tools2, ToolStatus::Working(done, total));
-                }
-            });
-
-            match ytdlp::install_latest(Some(&tx)).await {
-                Ok(version) => {
-                    set_ytdlp_status(&tools, ToolStatus::Ready);
-                    if let Ok(mut t) = tools.lock() {
-                        t.ytdlp_path = Some(ytdlp::managed_path());
-                        t.ytdlp_version = Some(version);
-                    }
-                }
-                Err(e) => set_ytdlp_status(&tools, ToolStatus::Failed(e.to_string())),
-            }
-            let _ = forwarder.await;
-
-            let ytdlp_path = tools.lock().ok().and_then(|t| t.ytdlp_path.clone());
-            let ffmpeg_path = tools.lock().ok().and_then(|t| t.ffmpeg_path.clone());
-            manager.set_config(ToolConfig {
-                ytdlp: ytdlp_path.unwrap_or_else(ytdlp::managed_path),
-                ffmpeg: ffmpeg_path,
-                output_dir,
-            });
-        });
-    }
-
-    fn install_ffmpeg(&mut self) {
-        let rt = self.rt.clone();
-        let tools = Arc::clone(&self.tools);
-        let manager = Arc::clone(&self.manager);
-        let output_dir = self.output_dir.clone();
-
-        rt.spawn(async move {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
-            let tools2 = Arc::clone(&tools);
-            let forwarder = tokio::spawn(async move {
-                while let Some((done, total)) = rx.recv().await {
-                    if let Ok(mut t) = tools2.lock() {
-                        t.ffmpeg_status = ToolStatus::Working(done, total);
-                    }
-                }
-            });
-
-            match ffmpeg::install_latest(Some(&tx)).await {
-                Ok(_) => {
-                    let path = ffmpeg::managed_path();
-                    let version = ffmpeg::version(&path).await.ok();
-                    if let Ok(mut t) = tools.lock() {
+                match result {
+                    Ok(_) => {
                         t.ffmpeg_path = Some(path);
                         t.ffmpeg_version = version;
                         t.ffmpeg_status = ToolStatus::Ready;
+                        t.ffmpeg_update = UpdateCheck::UpToDate;
                     }
-                }
-                Err(e) => {
-                    if let Ok(mut t) = tools.lock() {
-                        t.ffmpeg_status = ToolStatus::Failed(e.to_string());
-                    }
+                    Err(e) => t.ffmpeg_status = ToolStatus::Failed(e.to_string()),
                 }
             }
-            let _ = forwarder.await;
+            sync_manager_tools(&tools, &manager);
+        });
+    }
 
-            let ytdlp_path = tools.lock().ok().and_then(|t| t.ytdlp_path.clone());
-            let ffmpeg_path = tools.lock().ok().and_then(|t| t.ffmpeg_path.clone());
-            manager.set_config(ToolConfig {
-                ytdlp: ytdlp_path.unwrap_or_else(ytdlp::managed_path),
-                ffmpeg: ffmpeg_path,
-                output_dir,
-            });
+    /// Hỏi phiên bản mới nhất rồi so với bản đang cài. Chỉ khi có bản mới thì
+    /// panel Cài đặt mới hiện nút cập nhật.
+    fn check_update(&self, tool: Tool) {
+        let tools = Arc::clone(&self.tools);
+        if let Ok(mut t) = tools.lock() {
+            match tool {
+                Tool::Ytdlp => t.ytdlp_update = UpdateCheck::Checking,
+                Tool::Ffmpeg => t.ffmpeg_update = UpdateCheck::Checking,
+            }
+        }
+        self.rt.spawn(async move {
+            let latest = match tool {
+                Tool::Ytdlp => ytdlp::latest_version().await,
+                Tool::Ffmpeg => ffmpeg::latest_version().await,
+            };
+            if let Ok(mut t) = tools.lock() {
+                let current = match tool {
+                    Tool::Ytdlp => t.ytdlp_version.clone(),
+                    Tool::Ffmpeg => t.ffmpeg_version.clone(),
+                };
+                let result = match latest {
+                    Ok(latest) => {
+                        if is_newer_version(&latest, current.as_deref().unwrap_or("")) {
+                            UpdateCheck::Available(latest)
+                        } else {
+                            UpdateCheck::UpToDate
+                        }
+                    }
+                    Err(e) => UpdateCheck::Failed(e.to_string()),
+                };
+                match tool {
+                    Tool::Ytdlp => t.ytdlp_update = result,
+                    Tool::Ffmpeg => t.ffmpeg_update = result,
+                }
+            }
         });
     }
 
@@ -645,8 +644,17 @@ impl App {
 
         let ytdlp = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone());
         let Some(ytdlp) = ytdlp else {
+            let downloading = self
+                .tools
+                .lock()
+                .map(|t| matches!(t.ytdlp_status, ToolStatus::Working(_, _) | ToolStatus::Unknown))
+                .unwrap_or(false);
             self.notice.set(
-                "yt-dlp chưa sẵn sàng — mở Cài đặt và bấm \"Cập nhật yt-dlp\"",
+                if downloading {
+                    "Đang chuẩn bị yt-dlp — vui lòng đợi vài giây rồi thử lại"
+                } else {
+                    "yt-dlp chưa sẵn sàng — mở Cài đặt và bấm \"Tải yt-dlp\""
+                },
                 true,
             );
             return;
@@ -1086,7 +1094,10 @@ impl App {
             let edit_w = (ui.available_width() - btn_w - ui.spacing().item_spacing.x).max(240.0);
             let (edit_out, _) = egui::TextEdit::multiline(&mut self.url_input)
                 .id_salt(URL_EDIT_SALT)
-                .hint_text("Dán một hoặc nhiều URL (ngăn cách bằng dấu phẩy hoặc xuống dòng)")
+                .hint_text(
+                    RichText::new("Dán một hoặc nhiều URL (ngăn cách bằng dấu phẩy hoặc xuống dòng)")
+                        .color(pal.placeholder),
+                )
                 .desired_width(edit_w)
                 .desired_rows(3)
                 .show_returning_text(ui);
@@ -1135,41 +1146,13 @@ impl App {
             }
         }
 
-        // Hàng nút: MP4 / MP3 / Lấy thông tin.
+        // Hàng nút: MP4 | MP3 (nút gạt liền khối) + Lấy thông tin (cam, giãn hết chiều ngang).
         ui.horizontal(|ui| {
-            // Nút chọn định dạng dạng "segmented": hai nút sát nhau.
-            let video = self.mode == FormatMode::Video;
-            let video_btn = egui::Button::new(
-                RichText::new("▶  Video MP4")
-                    .bold_font()
-                    .color(if video { Color32::WHITE } else { pal.muted }),
-            )
-            .fill(if video { pal.accent } else { pal.card_bg })
-            .stroke(Stroke::new(1.0, if video { pal.accent } else { pal.border }))
-            .min_size(Vec2::new(116.0, 34.0));
+            let row_h = 36.0;
+            segmented_toggle(ui, &mut self.mode, Vec2::new(124.0, row_h), &pal);
 
-            let audio = self.mode == FormatMode::Audio;
-            let audio_btn = egui::Button::new(
-                RichText::new("♪  Âm thanh MP3")
-                    .bold_font()
-                    .color(if audio { Color32::WHITE } else { pal.muted }),
-            )
-            .fill(if audio { pal.accent } else { pal.card_bg })
-            .stroke(Stroke::new(1.0, if audio { pal.accent } else { pal.border }))
-            .min_size(Vec2::new(136.0, 34.0));
-
-            let old_spacing = ui.spacing().item_spacing.x;
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui.add(video_btn).clicked() {
-                self.mode = FormatMode::Video;
-            }
-            if ui.add(audio_btn).clicked() {
-                self.mode = FormatMode::Audio;
-            }
-            ui.spacing_mut().item_spacing.x = old_spacing;
-
-            ui.add_space(8.0);
             let fetching = self.fetching.load(Ordering::Relaxed);
+            let spinner_w = if fetching { 24.0 + ui.spacing().item_spacing.x } else { 0.0 };
             // Nhãn "Đang lấy…" để không nhầm với đang tải video.
             let button = egui::Button::new(
                 RichText::new(if fetching { "Đang lấy…" } else { "Lấy thông tin" })
@@ -1177,8 +1160,9 @@ impl App {
                     .bold_font(),
             )
             .fill(if fetching { pal.muted } else { pal.accent })
-            .min_size(Vec2::new(140.0, 34.0));
-            if ui.add(button).clicked() {
+            .stroke(Stroke::new(1.0, if fetching { pal.muted } else { pal.accent }));
+            let fetch_w = (ui.available_width() - spinner_w).max(140.0);
+            if ui.add_sized([fetch_w, row_h], button).clicked() {
                 fetch_clicked = true;
             }
 
@@ -1214,7 +1198,7 @@ impl App {
                         );
                         ui.label(RichText::new(text).color(fg).size(SIZE_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if close_button(ui, 22.0, &pal).on_hover_text("Ẩn thông báo").clicked() {
                                 self.notice.clear();
                             }
                         });
@@ -1362,8 +1346,8 @@ impl App {
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.range_input)
-                                        .desired_width(70.0)
-                                        .hint_text("2-5"),
+                                        .desired_width(96.0)
+                                        .hint_text(example_hint("2-5", &pal)),
                                 );
                                 if ui.button("Tải phạm vi").clicked() {
                                     self.download_range();
@@ -1378,12 +1362,8 @@ impl App {
                     .count();
                 if ready_count > 1 {
                     ui.add_space(6.0);
-                    let button = egui::Button::new(
-                        RichText::new(format!("⬇  Tải tất cả ({ready_count})"))
-                            .color(Color32::WHITE)
-                            .bold_font(),
-                    )
-                    .fill(pal.accent);
+                    let button =
+                        strong_button(&format!("⬇  Tải tất cả ({ready_count})"), &pal);
                     // Độ rộng vô hạn trong min_size làm vỡ bố cục — dùng add_sized.
                     if ui.add_sized([ui.available_width(), 38.0], button).clicked() {
                         self.download_all();
@@ -1625,8 +1605,7 @@ impl App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Min),
                                         |ui| {
-                                            if ui
-                                                .small_button("✕")
+                                            if close_button(ui, 22.0, pal)
                                                 .on_hover_text("Xoá khỏi danh sách")
                                                 .clicked()
                                             {
@@ -1709,16 +1688,13 @@ impl App {
         actions: &mut CardActions,
     ) {
         let Some(job_id) = card.job.clone() else {
-            // Chưa tải: nút hành động chính (màu cam).
+            // Chưa tải: nút Tải nền đậm (như hình mẫu) — màu cam dành cho nút
+            // "Lấy thông tin" ở trên.
             let label = match self.mode {
                 FormatMode::Video => "⬇  Tải video MP4",
                 FormatMode::Audio => "⬇  Tải âm thanh MP3",
             };
-            let button = egui::Button::new(
-                RichText::new(label).color(Color32::WHITE).bold_font(),
-            )
-            .fill(pal.accent)
-            .min_size(Vec2::new(150.0, 32.0));
+            let button = strong_button(label, pal).min_size(Vec2::new(150.0, 32.0));
             if ui.add(button).clicked() {
                 actions.start = Some((
                     card.url.clone(),
@@ -1832,6 +1808,157 @@ impl App {
     // Panel Cài đặt
     // ------------------------------------------------------------------
 
+    /// Một mục công cụ trong panel Cài đặt: trạng thái, đường dẫn và nút
+    /// "Kiểm tra cập nhật" — nút cập nhật chỉ hiện khi thật sự có bản mới.
+    fn tool_section(&mut self, ui: &mut egui::Ui, tool: Tool, pal: &Palette) {
+        let (name, status, version, path, update) = {
+            let Ok(t) = self.tools.lock() else {
+                return;
+            };
+            match tool {
+                Tool::Ytdlp => (
+                    "yt-dlp",
+                    t.ytdlp_status.clone(),
+                    t.ytdlp_version.clone(),
+                    t.ytdlp_path.clone(),
+                    t.ytdlp_update.clone(),
+                ),
+                Tool::Ffmpeg => (
+                    "ffmpeg",
+                    t.ffmpeg_status.clone(),
+                    t.ffmpeg_version.clone(),
+                    t.ffmpeg_path.clone(),
+                    t.ffmpeg_update.clone(),
+                ),
+            }
+        };
+
+        ui.label(RichText::new(name).bold_font().color(pal.fg));
+
+        // Dòng trạng thái.
+        let (text, color) = match &status {
+            ToolStatus::Ready => (
+                match &version {
+                    Some(v) => format!("Đã cài — phiên bản {v}"),
+                    None => "Đã cài".to_string(),
+                },
+                pal.success,
+            ),
+            ToolStatus::Working(done, total) => (
+                if *total > 0 {
+                    format!(
+                        "Đang tải {name}… {} / {}",
+                        format_bytes(*done as f64),
+                        format_bytes(*total as f64)
+                    )
+                } else {
+                    format!("Đang tải {name}…")
+                },
+                pal.accent,
+            ),
+            ToolStatus::Missing => (
+                match tool {
+                    Tool::Ytdlp => "Chưa cài — cần để tải video".to_string(),
+                    Tool::Ffmpeg => "Chưa cài — cần cho ghép video và MP3".to_string(),
+                },
+                pal.error,
+            ),
+            ToolStatus::Failed(e) => (format!("Lỗi: {e}"), pal.error),
+            ToolStatus::Unknown => ("Đang kiểm tra…".to_string(), pal.muted),
+        };
+        ui.horizontal(|ui| {
+            if matches!(status, ToolStatus::Unknown) {
+                ui.spinner();
+            }
+            ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
+        });
+        if let Some(p) = &path {
+            path_line(ui, p, pal);
+        }
+
+        // Nút hành động.
+        let mut install = false;
+        let mut check = false;
+        match &status {
+            ToolStatus::Unknown => {}
+            ToolStatus::Working(done, total) => {
+                let mut bar = egui::ProgressBar::new(if *total > 0 {
+                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                })
+                .fill(pal.accent)
+                .desired_height(8.0);
+                if *total == 0 {
+                    bar = bar.animate(true);
+                }
+                ui.add(bar);
+            }
+            ToolStatus::Missing | ToolStatus::Failed(_) => {
+                let label = if matches!(status, ToolStatus::Failed(_)) {
+                    "Thử tải lại".to_string()
+                } else {
+                    format!("Tải {name}")
+                };
+                if ui.add(primary_button(&label, pal)).clicked() {
+                    install = true;
+                }
+            }
+            ToolStatus::Ready => {
+                ui.horizontal(|ui| match &update {
+                    UpdateCheck::Checking => {
+                        ui.add_enabled(false, secondary_button("Đang kiểm tra…", pal));
+                        ui.spinner();
+                    }
+                    UpdateCheck::Available(v) => {
+                        if ui.add(primary_button(&format!("Cập nhật lên {v}"), pal)).clicked() {
+                            install = true;
+                        }
+                    }
+                    _ => {
+                        if ui.add(secondary_button("Kiểm tra cập nhật", pal)).clicked() {
+                            check = true;
+                        }
+                    }
+                });
+                match &update {
+                    UpdateCheck::UpToDate => {
+                        ui.label(
+                            RichText::new("✓ Đang dùng bản mới nhất")
+                                .color(pal.success)
+                                .size(SIZE_SECONDARY),
+                        );
+                    }
+                    UpdateCheck::Available(_) => {
+                        ui.label(
+                            RichText::new("Có bản mới — bấm để cập nhật")
+                                .color(pal.accent)
+                                .size(SIZE_SECONDARY),
+                        );
+                    }
+                    UpdateCheck::Failed(e) => {
+                        ui.label(
+                            RichText::new(format!("Không kiểm tra được: {e}"))
+                                .color(pal.error)
+                                .size(SIZE_SECONDARY),
+                        );
+                    }
+                    UpdateCheck::Idle | UpdateCheck::Checking => {}
+                }
+            }
+        }
+
+        if install {
+            match tool {
+                Tool::Ytdlp => self.update_ytdlp(),
+                Tool::Ffmpeg => self.install_ffmpeg(),
+            }
+        }
+        if check {
+            self.check_update(tool);
+        }
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.palette();
         // Bọc trong vùng cuộn dọc để nội dung không bị cắt khi cửa sổ thấp.
@@ -1841,7 +1968,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Cài đặt").size(16.0).bold_font().color(pal.fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if close_button(ui, 26.0, &pal).on_hover_text("Đóng (Esc)").clicked() {
                             self.show_settings = false;
                         }
                     });
@@ -1862,20 +1989,7 @@ impl App {
                             self.output_dir = dir;
                             self.settings.set_output_dir(self.output_dir.clone());
                             let _ = self.settings.save();
-                            let manager = Arc::clone(&self.manager);
-                            let output_dir = self.output_dir.clone();
-                            let ytdlp = self
-                                .tools
-                                .lock()
-                                .ok()
-                                .and_then(|t| t.ytdlp_path.clone())
-                                .unwrap_or_else(ytdlp::managed_path);
-                            let ffmpeg = self.tools.lock().ok().and_then(|t| t.ffmpeg_path.clone());
-                            manager.set_config(ToolConfig {
-                                ytdlp,
-                                ffmpeg,
-                                output_dir,
-                            });
+                            self.manager.set_output_dir(self.output_dir.clone());
                         }
                     }
                     if ui.button("Mở").clicked() {
@@ -1888,142 +2002,26 @@ impl App {
                 ui.add_space(8.0);
 
                 // --- yt-dlp ---
-                ui.label(RichText::new("yt-dlp").bold_font().color(pal.fg));
-                let ytdlp_state = {
-                    let tools = self.tools.lock().unwrap();
-                    let (text, color) = match &tools.ytdlp_status {
-                        ToolStatus::Ready => (
-                            format!(
-                                "Đã cài — phiên bản {}",
-                                tools.ytdlp_version.clone().unwrap_or_else(|| "?".into())
-                            ),
-                            pal.success,
-                        ),
-                        ToolStatus::Working(done, total) => (
-                            format!(
-                                "Đang tải bản mới… {} / {}",
-                                format_bytes(*done as f64),
-                                format_bytes(*total as f64)
-                            ),
-                            pal.accent,
-                        ),
-                        ToolStatus::Missing => ("Chưa cài — hãy tải bản mới nhất".into(), pal.error),
-                        ToolStatus::Failed(e) => (format!("Lỗi: {e}"), pal.error),
-                        ToolStatus::Unknown => ("Đang kiểm tra…".into(), pal.muted),
-                    };
-                    ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
-                    if let Some(p) = &tools.ytdlp_path {
-                        path_line(ui, p, &pal);
-                    }
-                    tools.ytdlp_status.clone()
-                };
-                ui.horizontal(|ui| {
-                    let busy = matches!(ytdlp_state, ToolStatus::Working(_, _));
-                    // Cam chỉ dùng khi thật sự cần hành động (thiếu/lỗi).
-                    let primary = matches!(
-                        ytdlp_state,
-                        ToolStatus::Missing | ToolStatus::Failed(_)
+                self.tool_section(ui, Tool::Ytdlp, &pal);
+                // Chỉ hiện nguồn khi đã có yt-dlp (trước đây hiện "custom" cả khi chưa cài).
+                if let Some(source) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Nguồn: {} · cập nhật từ release mới nhất của {}",
+                            ytdlp::source_label(&source),
+                            ytdlp::repo_label()
+                        ))
+                        .color(pal.muted)
+                        .size(SIZE_SECONDARY),
                     );
-                    let button = egui::Button::new(
-                        RichText::new(if busy {
-                            "Đang cập nhật…"
-                        } else {
-                            "Cập nhật yt-dlp"
-                        })
-                        .color(if primary { Color32::WHITE } else { pal.fg }),
-                    )
-                    .fill(if primary { pal.accent } else { pal.card_bg })
-                    .stroke(Stroke::new(1.0, if primary { pal.accent } else { pal.border }));
-                    if ui.add(button).clicked() && !busy {
-                        self.update_ytdlp();
-                    }
-                    if ui.button("Chọn file…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name(ytdlp::binary_name())
-                            .pick_file()
-                        {
-                            self.settings.ytdlp_path = Some(p.to_string_lossy().to_string());
-                            let _ = self.settings.save();
-                            self.resolve_tools();
-                        }
-                    }
-                });
-                let source = self
-                    .tools
-                    .lock()
-                    .ok()
-                    .and_then(|t| t.ytdlp_path.clone())
-                    .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!(
-                        "Nguồn: {} · cập nhật từ release mới nhất của {}",
-                        ytdlp::source_label(&source),
-                        ytdlp::repo_label()
-                    ))
-                    .color(pal.muted)
-                    .size(SIZE_SECONDARY),
-                );
+                }
 
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
 
                 // --- ffmpeg ---
-                ui.label(RichText::new("ffmpeg").bold_font().color(pal.fg));
-                let ffmpeg_state = {
-                    let tools = self.tools.lock().unwrap();
-                    let (text, color) = match &tools.ffmpeg_status {
-                        ToolStatus::Ready => {
-                            let ver = tools
-                                .ffmpeg_version
-                                .clone()
-                                .map(|v| format!("Đã cài — phiên bản {v}"))
-                                .unwrap_or_else(|| "Đã cài".to_string());
-                            (ver, pal.success)
-                        }
-                        ToolStatus::Working(done, total) => (
-                            format!(
-                                "Đang tải… {} / {}",
-                                format_bytes(*done as f64),
-                                format_bytes(*total as f64)
-                            ),
-                            pal.accent,
-                        ),
-                        ToolStatus::Missing => (
-                            "Chưa cài — cần cho ghép video và MP3".into(),
-                            pal.error,
-                        ),
-                        ToolStatus::Failed(e) => (format!("Lỗi: {e}"), pal.error),
-                        ToolStatus::Unknown => ("Đang kiểm tra…".into(), pal.muted),
-                    };
-                    ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
-                    if let Some(p) = &tools.ffmpeg_path {
-                        path_line(ui, p, &pal);
-                    }
-                    tools.ffmpeg_status.clone()
-                };
-                let busy_ffmpeg = matches!(ffmpeg_state, ToolStatus::Working(_, _));
-                let ffmpeg_installed = matches!(ffmpeg_state, ToolStatus::Ready);
-                let ffmpeg_primary = !ffmpeg_installed
-                    || matches!(ffmpeg_state, ToolStatus::Failed(_));
-                let button = egui::Button::new(
-                    RichText::new(if busy_ffmpeg {
-                        "Đang tải…"
-                    } else if ffmpeg_installed {
-                        "Cập nhật ffmpeg"
-                    } else {
-                        "Tải ffmpeg"
-                    })
-                    .color(if ffmpeg_primary { Color32::WHITE } else { pal.fg }),
-                )
-                .fill(if ffmpeg_primary { pal.accent } else { pal.card_bg })
-                .stroke(Stroke::new(
-                    1.0,
-                    if ffmpeg_primary { pal.accent } else { pal.border },
-                ));
-                if ui.add(button).clicked() && !busy_ffmpeg {
-                    self.install_ffmpeg();
-                }
+                self.tool_section(ui, Tool::Ffmpeg, &pal);
                 ui.label(
                     RichText::new(format!(
                         "Bản tải cho Windows khoảng {} MB — chỉ cần khi ghép video hoặc chuyển MP3.",
@@ -2122,16 +2120,17 @@ impl App {
                         .color(pal.fg)
                         .size(SIZE_SECONDARY),
                 );
-                let mut template = self
-                    .settings
-                    .filename_template
-                    .clone()
-                    .unwrap_or_else(|| crate::download::DEFAULT_FILENAME_TEMPLATE.to_string());
+                // Để trống = dùng mẫu mặc định. Trước đây ô luôn điền sẵn mẫu mặc
+                // định nên không phân biệt được với giá trị người dùng nhập.
+                let mut template = self.settings.filename_template.clone().unwrap_or_default();
+                if template.trim() == crate::download::DEFAULT_FILENAME_TEMPLATE {
+                    template.clear();
+                }
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut template)
                             .desired_width(f32::INFINITY)
-                            .hint_text(crate::download::DEFAULT_FILENAME_TEMPLATE),
+                            .hint_text(example_hint(crate::download::DEFAULT_FILENAME_TEMPLATE, &pal)),
                     )
                     .changed()
                 {
@@ -2141,7 +2140,7 @@ impl App {
                 ui.label(
                     RichText::new(
                         "Có thể dùng: %(title)s, %(uploader)s, %(id)s, %(ext)s — \
-                         mặc định cắt tiêu đề 100 byte và thêm id để không trùng tên",
+                         để trống sẽ dùng mẫu mặc định (cắt tiêu đề 100 byte, thêm id để không trùng tên)",
                     )
                     .color(pal.muted)
                     .size(SIZE_SECONDARY),
@@ -2154,7 +2153,7 @@ impl App {
                     .add(
                         egui::TextEdit::singleline(&mut proxy)
                             .desired_width(f32::INFINITY)
-                            .hint_text("socks5://127.0.0.1:1080"),
+                            .hint_text(example_hint("socks5://127.0.0.1:1080", &pal)),
                     )
                     .changed()
                 {
@@ -2171,7 +2170,7 @@ impl App {
                     .add(
                         egui::TextEdit::singleline(&mut rate)
                             .desired_width(f32::INFINITY)
-                            .hint_text("2M"),
+                            .hint_text(example_hint("2M  (2 MB/s)", &pal)),
                     )
                     .changed()
                 {
@@ -2307,6 +2306,142 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.interaction.selectable_labels = true;
 }
 
+/// Nút đóng "✕" dạng biểu tượng: không viền, chỉ hiện nền vuông bo góc nhẹ khi
+/// rê chuột (nút `small_button` mặc định có padding rộng nên viền thành hình
+/// bầu dục trông rất kỳ).
+fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.has_focus();
+        if hot {
+            // Nền bán trong suốt để hợp với mọi nền (thẻ, thông báo, panel).
+            ui.painter()
+                .rect_filled(rect, 6.0, pal.muted.gamma_multiply(0.16));
+        }
+        let color = if hot { pal.fg } else { pal.muted };
+        let c = rect.center();
+        let r = (size * 0.18).round();
+        let stroke = Stroke::new(1.6, color);
+        ui.painter()
+            .line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Nút hành động chính (cam).
+fn primary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE).bold_font())
+        .fill(pal.accent)
+        .stroke(Stroke::new(1.0, pal.accent))
+}
+
+/// Nút đậm (nền tối, chữ sáng) — dùng cho nút Tải như hình mẫu.
+fn strong_button(text: &str, pal: &Palette) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).color(pal.strong_fg).bold_font())
+        .fill(pal.strong_bg)
+        .stroke(Stroke::new(1.0, pal.strong_bg))
+}
+
+/// Nút phụ (nền thẻ, viền nhạt).
+fn secondary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).color(pal.fg))
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0, pal.border))
+}
+
+/// Nút gạt hai lựa chọn liền khối (MP4 | MP3): một khung viền bo góc, mục đang
+/// chọn tô nền đậm. Trả về `true` nếu người dùng đổi lựa chọn.
+fn segmented_toggle(
+    ui: &mut egui::Ui,
+    mode: &mut FormatMode,
+    size: Vec2,
+    pal: &Palette,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let radius = 8u8;
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.rect(
+        rect,
+        radius,
+        pal.card_bg,
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let options = [
+        (FormatMode::Video, "MP4", "Tải video"),
+        (FormatMode::Audio, "MP3", "Chỉ tải âm thanh"),
+    ];
+    let half = rect.width() / 2.0;
+    let mut changed = false;
+    for (i, (value, label, tip)) in options.into_iter().enumerate() {
+        let seg = egui::Rect::from_min_size(
+            rect.min + Vec2::new(half * i as f32, 0.0),
+            Vec2::new(half, rect.height()),
+        );
+        let resp = ui
+            .interact(seg, ui.scope_id().with(("format_toggle", i)), egui::Sense::click())
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() && *mode != value {
+            *mode = value;
+            changed = true;
+        }
+        let selected = *mode == value;
+        if selected {
+            // Chỉ bo góc phía ngoài để hai nửa khớp liền nhau.
+            let corners = if i == 0 {
+                egui::CornerRadius {
+                    nw: radius,
+                    sw: radius,
+                    ne: 0,
+                    se: 0,
+                }
+            } else {
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: radius,
+                    se: radius,
+                }
+            };
+            painter.rect_filled(seg, corners, pal.strong_bg);
+        } else if resp.hovered() {
+            painter.rect_filled(seg.shrink(3.0), 6, pal.chip_bg);
+        }
+        let color = if selected {
+            pal.strong_fg
+        } else if resp.hovered() {
+            pal.fg
+        } else {
+            pal.muted
+        };
+        painter.text(
+            seg.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(13.0, bold_family()),
+            color,
+        );
+        if resp.has_focus() {
+            painter.rect_stroke(
+                seg.shrink(2.0),
+                6,
+                Stroke::new(1.5, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    changed
+}
+
+/// Chữ gợi ý (placeholder) mờ, có "VD:" ở đầu để không nhầm với giá trị đã điền.
+fn example_hint(example: &str, pal: &Palette) -> RichText {
+    RichText::new(format!("VD: {example}")).color(pal.placeholder)
+}
+
 /// Hiển thị một đường dẫn: rút gọn ở giữa, đầy đủ khi rê chuột.
 fn path_line(ui: &mut egui::Ui, path: &Path, pal: &Palette) {
     let full = path.to_string_lossy().to_string();
@@ -2432,10 +2567,84 @@ fn format_eta(seconds: u64) -> String {
     }
 }
 
-fn set_ytdlp_status(tools: &Arc<Mutex<ToolState>>, status: ToolStatus) {
+fn set_status(tools: &Arc<Mutex<ToolState>>, tool: Tool, status: ToolStatus) {
     if let Ok(mut t) = tools.lock() {
-        t.ytdlp_status = status;
+        match tool {
+            Tool::Ytdlp => t.ytdlp_status = status,
+            Tool::Ffmpeg => t.ffmpeg_status = status,
+        }
     }
+}
+
+/// Tải bản mới nhất của một công cụ, chuyển tiến trình tải vào `ToolState`.
+///
+/// Trả về phiên bản sau khi cài (yt-dlp) hoặc chuỗi rỗng (ffmpeg).
+async fn install_with_progress(
+    tools: &Arc<Mutex<ToolState>>,
+    tool: Tool,
+) -> anyhow::Result<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let tools2 = Arc::clone(tools);
+    let forwarder = tokio::spawn(async move {
+        while let Some((done, total)) = rx.recv().await {
+            set_status(&tools2, tool, ToolStatus::Working(done, total));
+        }
+    });
+    let result = match tool {
+        Tool::Ytdlp => ytdlp::install_latest(Some(&tx)).await,
+        Tool::Ffmpeg => ffmpeg::install_latest(Some(&tx)).await.map(|_| String::new()),
+    };
+    // Phải đóng kênh trước khi chờ: còn giữ `tx` thì `rx.recv()` không bao giờ
+    // trả về None, tác vụ treo mãi. Đây là lỗi khiến lần đầu mở app yt-dlp
+    // không hiện phiên bản và ffmpeg đứng "Đang kiểm tra…" mãi.
+    drop(tx);
+    let _ = forwarder.await;
+    result
+}
+
+/// Ghi kết quả cài yt-dlp vào trạng thái.
+fn finish_ytdlp_install(tools: &Arc<Mutex<ToolState>>, result: anyhow::Result<String>) {
+    if let Ok(mut t) = tools.lock() {
+        match result {
+            Ok(version) => {
+                t.ytdlp_path = Some(ytdlp::managed_path());
+                t.ytdlp_version = Some(version);
+                t.ytdlp_status = ToolStatus::Ready;
+                t.ytdlp_update = UpdateCheck::UpToDate;
+            }
+            Err(e) => t.ytdlp_status = ToolStatus::Failed(e.to_string()),
+        }
+    }
+}
+
+/// Báo đường dẫn công cụ hiện tại cho bộ quản lý tải (giữ nguyên thư mục lưu).
+fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
+    // Giữ khoá trong lúc cập nhật để hai tác vụ (yt-dlp, ffmpeg) xong cùng lúc
+    // không ghi đè nhau bằng dữ liệu cũ.
+    if let Ok(t) = tools.lock() {
+        manager.set_tools(
+            t.ytdlp_path.clone().unwrap_or_else(ytdlp::managed_path),
+            t.ffmpeg_path.clone(),
+        );
+    }
+}
+
+/// Các nhóm số trong chuỗi phiên bản: "2025.01.15" → [2025, 1, 15],
+/// "7.1.1 (essentials)" → [7, 1, 1].
+fn version_numbers(text: &str) -> Vec<u64> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// `latest` có mới hơn `current` không. Không đọc được bản hiện tại → coi là có.
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let cur = version_numbers(current);
+    if cur.is_empty() {
+        return true;
+    }
+    version_numbers(latest) > cur
 }
 
 /// Mở rộng playlist (tối đa 3 lệnh cùng lúc).
@@ -2583,5 +2792,20 @@ mod tests {
     fn parse_urls_ignores_empty_input() {
         assert!(parse_urls("").is_empty());
         assert!(parse_urls("   \n ").is_empty());
+    }
+
+    #[test]
+    fn newer_version_is_detected() {
+        // yt-dlp: phiên bản theo ngày.
+        assert!(is_newer_version("2025.02.01", "2025.01.15"));
+        assert!(!is_newer_version("2025.01.15", "2025.01.15"));
+        // Bản nightly đang dùng mới hơn bản stable mới nhất.
+        assert!(!is_newer_version("2025.01.15", "2025.01.15.232817"));
+        // ffmpeg: chuỗi rút gọn có hậu tố bản dựng.
+        assert!(is_newer_version("7.1.2", "7.1.1 (essentials)"));
+        assert!(!is_newer_version("7.1.1", "7.1.1 (essentials)"));
+        assert!(is_newer_version("8.0", "7.1.1 (essentials)"));
+        // Không biết bản đang cài → cho phép cập nhật.
+        assert!(is_newer_version("7.1.1", ""));
     }
 }

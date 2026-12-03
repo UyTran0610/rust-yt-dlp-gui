@@ -191,6 +191,21 @@ impl JobManager {
         }
     }
 
+    /// Chỉ đổi đường dẫn công cụ, giữ nguyên thư mục lưu.
+    pub fn set_tools(&self, ytdlp: PathBuf, ffmpeg: Option<PathBuf>) {
+        if let Ok(mut cur) = self.config.lock() {
+            cur.ytdlp = ytdlp;
+            cur.ffmpeg = ffmpeg;
+        }
+    }
+
+    /// Chỉ đổi thư mục lưu, giữ nguyên đường dẫn công cụ.
+    pub fn set_output_dir(&self, dir: PathBuf) {
+        if let Ok(mut cur) = self.config.lock() {
+            cur.output_dir = dir;
+        }
+    }
+
     /// Cập nhật tuỳ chọn tải xuống (chất lượng MP3, cookie, proxy…).
     pub fn set_options(&self, options: DownloadOptions) {
         if let Ok(mut cur) = self.options.lock() {
