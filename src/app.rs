@@ -2269,6 +2269,7 @@ impl eframe::App for App {
         if self.show_settings {
             egui::Panel::right("settings")
                 .exact_size(320.0)
+                .resizable(false)
                 .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
                 .show(ui, |ui| self.side_panel(ui));
         }
@@ -2323,6 +2324,13 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     // Vùng bấm lớn hơn cho bàn phím và chạm.
     style.spacing.button_padding = Vec2::new(14.0, 8.0);
+    // Thanh cuộn luôn hiện, rộng cố định, không phình ra khi rê chuột.
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll.bar_width = 8.0;
+    // Tay cầm thanh cuộn rõ hơn mặc định (egui lấy màu từ widgets.*.bg_fill).
+    style.visuals.widgets.inactive.bg_fill = pal.placeholder;
+    style.visuals.widgets.hovered.bg_fill = pal.placeholder.gamma_multiply(0.9);
+    style.visuals.widgets.active.bg_fill = pal.placeholder.gamma_multiply(0.75);
     // Cho phép bôi đen rồi copy (Ctrl+C) mọi chữ hiển thị trong app.
     style.interaction.selectable_labels = true;
 }
