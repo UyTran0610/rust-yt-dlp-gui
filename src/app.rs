@@ -451,8 +451,9 @@ impl App {
 
     /// Tìm yt-dlp và ffmpeg khi mở app.
     ///
-    /// ffmpeg được dò trong một tác vụ riêng (chỉ mất vài chục mili giây), không
-    /// phải chờ yt-dlp tải xong mới biết đã có ffmpeg hay chưa.
+    /// yt-dlp đã có thì tự cài bản mới nếu GitHub có. ffmpeg được dò trong một
+    /// tác vụ riêng (chỉ mất vài chục mili giây), không phải chờ yt-dlp tải
+    /// xong mới biết đã có ffmpeg hay chưa.
     fn resolve_tools(&self) {
         // --- ffmpeg: tuỳ chọn trong settings.json → bản app quản lý → PATH ---
         {
@@ -491,9 +492,29 @@ impl App {
                     let version = ytdlp::version(&path).await.ok();
                     if let Ok(mut t) = tools.lock() {
                         t.ytdlp_path = Some(path);
-                        t.ytdlp_version = version;
+                        t.ytdlp_version = version.clone();
                         t.ytdlp_status = ToolStatus::Ready;
                     }
+                    sync_manager_tools(&tools, &manager);
+                    // Tự kiểm tra và cài bản mới mỗi lần mở app.
+                    if let Ok(latest) = ytdlp::latest_version().await {
+                        if is_newer_version(&latest, version.as_deref().unwrap_or("")) {
+                            set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
+                            match install_with_progress(&tools, Tool::Ytdlp).await {
+                                Ok(version) => finish_ytdlp_install(&tools, Ok(version)),
+                                // Giữ bản cũ (vẫn chạy được), chỉ báo lỗi cập nhật.
+                                Err(e) => {
+                                    if let Ok(mut t) = tools.lock() {
+                                        t.ytdlp_status = ToolStatus::Ready;
+                                        t.ytdlp_update = UpdateCheck::Failed(e.to_string());
+                                    }
+                                }
+                            }
+                        } else if let Ok(mut t) = tools.lock() {
+                            t.ytdlp_update = UpdateCheck::UpToDate;
+                        }
+                    }
+                    // Mất mạng: bỏ qua, không báo lỗi khi vừa mở app.
                 }
                 None => {
                     set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
