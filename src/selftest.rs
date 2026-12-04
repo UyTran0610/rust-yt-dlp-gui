@@ -10,10 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
-use crate::settings::CookieSource;
-use crate::{ffmpeg, info, paths, ytdlp};
+use crate::settings::{CookieSource, UpdateChannel};
+use crate::{ffmpeg, info, jsruntime, paths, ytdlp};
 
-pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Result<()> {
+pub async fn run(
+    url: Option<&str>,
+    download: bool,
+    install_ffmpeg: bool,
+    template: Option<String>,
+) -> Result<()> {
     paths::ensure_dirs()?;
     println!("== Rust yt-dlp GUI — self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
@@ -22,7 +27,7 @@ pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Res
     let ytdlp = ytdlp::managed_path();
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
-        let version = ytdlp::install_latest(None).await?;
+        let version = ytdlp::install_latest(UpdateChannel::Stable, None).await?;
         println!("yt-dlp         : đã cài phiên bản {version}");
     } else {
         println!("yt-dlp         : {}", ytdlp.display());
@@ -43,11 +48,28 @@ pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Res
         None => println!("ffmpeg         : chưa cài (cần cho ghép video / MP3)"),
     }
 
-    // 3. Metadata (tuỳ chọn).
+    // 3. JavaScript runtime (Deno/Node) — cần cho YouTube từ yt-dlp 2025.11.12.
+    match jsruntime::resolve(crate::settings::JsRuntimeChoice::Auto) {
+        Some(rt) => println!(
+            "js runtime     : {} ({})",
+            rt.kind.label(),
+            rt.path.display()
+        ),
+        None => println!(
+            "js runtime     : chưa có (YouTube có thể thiếu định dạng chất lượng cao)"
+        ),
+    }
+
+    // 4. Metadata (tuỳ chọn).
     if let Some(url) = url {
         println!("\n-- đọc metadata: {url}");
-        match info::fetch(&ytdlp, url, CookieSource::None).await {
-            Ok(mi) => {
+        let opts = info::FetchOptions {
+            cookie_source: CookieSource::None,
+            ..Default::default()
+        };
+        match info::probe(&ytdlp, url, &opts).await {
+            Ok(info::Probe::Video(mi)) => {
+                println!("loại    : video");
                 println!("title    : {}", mi.title);
                 println!("uploader : {}", mi.uploader);
                 println!("duration : {}", info::format_duration(mi.duration));
@@ -57,6 +79,14 @@ pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Res
                     println!("   {:>6}  ({})", f.label, f.id);
                 }
             }
+            Ok(info::Probe::Playlist(list)) => {
+                println!("loại    : playlist/kênh");
+                println!("title    : {}", list.title);
+                println!("số video : {}", list.entries.len());
+                for entry in list.entries.iter().take(10) {
+                    println!("   {}", entry.url);
+                }
+            }
             Err(e) => {
                 println!("LỖI: {e}");
                 return Err(e);
@@ -64,13 +94,13 @@ pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Res
         }
     }
 
-    // 4. Tải thử thật (tuỳ chọn).
+    // 5. Tải thử thật (tuỳ chọn).
     if download {
         let Some(url) = url else {
             anyhow::bail!("--download cần một URL");
         };
         println!("\n-- tải thử: {url}");
-        run_download(&ytdlp, url).await?;
+        run_download(&ytdlp, url, template).await?;
     }
 
     println!("\nOK");
@@ -78,20 +108,32 @@ pub async fn run(url: Option<&str>, download: bool, install_ffmpeg: bool) -> Res
 }
 
 /// Chạy thử luồng tải đầy đủ: tiến trình → file tạm → đổi tên → chuyển sang thư mục lưu.
-async fn run_download(ytdlp: &std::path::Path, url: &str) -> Result<()> {
+async fn run_download(
+    ytdlp: &std::path::Path,
+    url: &str,
+    template: Option<String>,
+) -> Result<()> {
     let output_dir = paths::tmp_dir().join("selftest-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
 
     let rt = tokio::runtime::Handle::current();
     let _ = rt;
+    let version = ytdlp::version(ytdlp).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
         ffmpeg: ffmpeg::find_in_path().or_else(|| {
             let managed = ffmpeg::managed_path();
             managed.is_file().then_some(managed)
         }),
+        ytdlp_version: version,
         output_dir: output_dir.clone(),
     }));
+    if let Some(tpl) = template {
+        manager.set_options(crate::download::DownloadOptions {
+            filename_template: Some(tpl),
+            ..Default::default()
+        });
+    }
 
     let job_id = manager.start(url.to_string(), "selftest".to_string(), FormatMode::Video, None);
     println!("job id        : {job_id}");

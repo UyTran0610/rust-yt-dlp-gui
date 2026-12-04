@@ -48,6 +48,11 @@ pub fn settings_file() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
+/// File nhớ các video đã tải (dùng cho `--download-archive` của yt-dlp).
+pub fn archive_file() -> PathBuf {
+    app_data_dir().join("download-archive.txt")
+}
+
 /// Thư mục lưu mặc định (Downloads → Desktop → thư mục dữ liệu).
 pub fn default_output_dir() -> PathBuf {
     dirs::download_dir()

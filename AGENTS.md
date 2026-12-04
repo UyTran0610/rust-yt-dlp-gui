@@ -28,7 +28,8 @@ No CI. The repo is not `rustfmt`-clean; avoid a whole-repo `cargo fmt` unless as
 - `src/bin/ytdlp-check.rs` — CLI entry; calls `selftest::run`.
 - `src/app.rs` (~2.6k lines) — **all** egui UI, state, and event wiring. UI changes go here.
 - `src/download.rs` — `JobManager`: queue, max 3 concurrent downloads, progress parsing, cancel, move result.
-- `src/info.rs`, `src/ytdlp.rs`, `src/ffmpeg.rs`, `src/paths.rs`, `src/settings.rs`, `src/proc.rs` — core logic, tool management, paths/settings, console hiding.
+- `src/info.rs`, `src/ytdlp.rs`, `src/ffmpeg.rs`, `src/jsruntime.rs`, `src/paths.rs`, `src/settings.rs`, `src/proc.rs` — core logic, tool management, paths/settings, console hiding.
+- `src/jsruntime.rs` — Deno/Node/QuickJS/Bun lookup + Deno installer. yt-dlp ≥ 2025.11.12 needs a JS runtime for YouTube; `--js-runtimes` is only passed when the detected yt-dlp version is new enough.
 - Keep core modules UI-free; README plans to reuse them for an Android UI.
 
 ## Conventions and gotchas
@@ -39,5 +40,8 @@ No CI. The repo is not `rustfmt`-clean; avoid a whole-repo `cargo fmt` unless as
 - New `Settings` fields need `#[serde(default)]` so existing `settings.json` files keep loading.
 - Portable data dir = directory of the exe if writable, else `%APPDATA%\rust-yt-dlp-gui`. Running via `cargo run` therefore writes `settings.json`, `tools\`, and `tmp\` into `target\debug\`.
 - Tool lookup order: user-configured path → app-managed `tools\` / sidecar → `PATH`. yt-dlp auto-downloads when missing; ffmpeg installs only on explicit action or `--install-ffmpeg`.
+- Playlist/kênh detection must go through `info::probe` (`--flat-playlist -J`), never by matching `list=` in the URL — that misses channels, albums and profiles.
+- Filename templates may contain sub-directories (`%(uploader)s/%(title)s.%(ext)s`), so produced files must be found recursively and keep their relative path when moved to the output folder.
 - Version `0.1.0` is hardcoded in `Cargo.toml`, `build-release.ps1`, `build-installer.ps1`, and `installer\installer.nsi`. Bump all four.
 - ffmpeg auto-install is Windows-only; other platforms must supply ffmpeg themselves.
+- egui 0.37 cỡ khung panel theo vùng nội dung thực dùng: một nhãn dài không xuống dòng sẽ kéo khung panel tràn ra ngoài cửa sổ và cắt mất phần bên trái. Trong panel hẹp (Cài đặt 320px) và panel nội dung phải bật `ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap)`; nhãn cố định (tiêu đề video) dùng `.truncate()`.

@@ -10,6 +10,12 @@ fn main() {
     let url = args.iter().find(|a| a.starts_with("http")).map(|s| s.as_str());
     let download = args.iter().any(|a| a == "--download");
     let install_ffmpeg = args.iter().any(|a| a == "--install-ffmpeg");
+    // Mẫu tên file tuỳ chỉnh, ví dụ --template "%(uploader)s/%(title)s.%(ext)s"
+    let template = args
+        .iter()
+        .position(|a| a == "--template")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
 
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -19,7 +25,12 @@ fn main() {
         }
     };
 
-    if let Err(e) = rt.block_on(rust_yt_dlp_gui::selftest::run(url, download, install_ffmpeg)) {
+    if let Err(e) = rt.block_on(rust_yt_dlp_gui::selftest::run(
+        url,
+        download,
+        install_ffmpeg,
+        template,
+    )) {
         eprintln!("\nself test thất bại: {e:#}");
         std::process::exit(1);
     }

@@ -32,6 +32,19 @@ pub struct RawInfo {
     pub formats: Option<Vec<RawFormat>>,
 }
 
+/// Tuỳ chọn khi gọi yt-dlp để lấy thông tin.
+#[derive(Clone, Default)]
+pub struct FetchOptions {
+    /// Cookie lấy từ trình duyệt.
+    pub cookie_source: CookieSource,
+    /// File `cookies.txt` (dùng thay cho cookie trình duyệt).
+    pub cookies_file: Option<String>,
+    /// Chỉ giữ định dạng video có codec này (ví dụ "avc" cho H.264).
+    pub vcodec_prefix: Option<String>,
+    /// Không bung playlist — lấy đúng một video.
+    pub single: bool,
+}
+
 /// Một lựa chọn chất lượng hiển thị cho người dùng.
 #[derive(Debug, Clone)]
 pub struct FormatOption {
@@ -54,6 +67,29 @@ pub struct MediaInfo {
     pub formats: Vec<FormatOption>,
     /// Dung lượng ước tính của cả video (nếu nguồn có cung cấp).
     pub size_bytes: Option<u64>,
+}
+
+/// Kết quả dò một URL: một video đơn hoặc một playlist/kênh/album.
+#[derive(Debug, Clone)]
+pub enum Probe {
+    /// URL trỏ tới đúng một video.
+    Video(MediaInfo),
+    /// URL trỏ tới playlist, kênh, album hay trang cá nhân.
+    Playlist(PlaylistInfo),
+}
+
+/// Thông tin playlist đã bung phẳng.
+#[derive(Debug, Clone)]
+pub struct PlaylistInfo {
+    pub title: String,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+/// Một video nằm trong playlist.
+#[derive(Debug, Clone)]
+pub struct PlaylistEntry {
+    pub url: String,
+    pub title: String,
 }
 
 /// Chuyển thông báo lỗi của yt-dlp sang thông báo dễ hiểu.
@@ -100,6 +136,9 @@ pub fn friendly_error(raw: &str) -> String {
         return "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn — hãy thử trình duyệt khác trong Cài đặt"
             .into();
     }
+    if lower.contains("unable to download") && lower.contains("javascript") {
+        return "Cần JavaScript runtime (Deno) cho YouTube — mở Cài đặt và cài Deno".into();
+    }
 
     // Chỉ lấy dòng cuối cùng (yt-dlp hay in nhiều dòng log)
     let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(text);
@@ -112,22 +151,41 @@ pub fn friendly_error(raw: &str) -> String {
     }
 }
 
-/// Thêm tham số lấy cookie từ trình duyệt (nếu có).
-fn apply_cookies(cmd: &mut Command, cookies: CookieSource) {
-    if let Some(browser) = cookies.browser() {
+/// Thêm tham số lấy cookie (trình duyệt hoặc file cookies.txt) nếu có.
+fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
+    if let Some(browser) = opts.cookie_source.browser() {
         cmd.arg("--cookies-from-browser").arg(browser);
+    }
+    if let Some(file) = opts
+        .cookies_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+    {
+        cmd.arg("--cookies").arg(file);
     }
 }
 
-/// Lấy thông tin một video (không tải playlist).
-pub async fn fetch(ytdlp: &Path, url: &str, cookies: CookieSource) -> Result<MediaInfo> {
+/// Dò một URL: trả về video đơn hay playlist.
+///
+/// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
+/// `watch?v=…&list=…`.
+pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["--no-playlist", "-j", "--no-warnings"]);
+    // `--flat-playlist` chỉ liệt kê video của playlist mà không trích xuất chi tiết.
+    // Với một video đơn, yt-dlp vẫn trả về đầy đủ danh sách định dạng.
+    cmd.arg("--flat-playlist")
+        .arg("-J")
+        .arg("--no-warnings")
+        .arg("--ignore-config");
+    if opts.single {
+        cmd.arg("--no-playlist");
+    }
     // Ép UTF-8: mặc định Python ghi ra theo code page Windows, JSON sẽ có
     // byte không hợp lệ và tiêu đề bị méo.
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYTHONUTF8", "1");
-    apply_cookies(&mut cmd, cookies);
+    apply_cookies(&mut cmd, opts);
     cmd.arg(url);
     // yt-dlp.exe là chương trình console: không cấm thì nó mở cửa sổ console
     // đè lên cửa sổ app.
@@ -143,21 +201,93 @@ pub async fn fetch(ytdlp: &Path, url: &str, cookies: CookieSource) -> Result<Med
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("yt-dlp không trả về dữ liệu"))?;
-    let raw: RawInfo =
-        serde_json::from_str(line).context("Không đọc được dữ liệu JSON từ yt-dlp")?;
+    let json = parse_json_object(&stdout)?;
 
-    Ok(MediaInfo {
+    // Có "entries" → URL trỏ tới playlist/kênh/album.
+    if let Some(entries) = json.get("entries").and_then(|v| v.as_array()) {
+        let title = json
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let items = entries.iter().filter_map(parse_entry).collect();
+        return Ok(Probe::Playlist(PlaylistInfo {
+            title,
+            entries: items,
+        }));
+    }
+
+    let raw: RawInfo =
+        serde_json::from_value(json).context("Không đọc được dữ liệu JSON từ yt-dlp")?;
+    Ok(Probe::Video(build_media_info(raw, opts)))
+}
+
+/// Lấy thông tin một video (không tải playlist).
+pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<MediaInfo> {
+    match probe(ytdlp, url, opts).await? {
+        Probe::Video(mi) => Ok(mi),
+        Probe::Playlist(info) => {
+            // URL là playlist nhưng người dùng chỉ muốn một video.
+            let first = info
+                .entries
+                .first()
+                .map(|e| e.url.clone())
+                .unwrap_or_else(|| url.to_string());
+            let mut single = opts.clone();
+            single.single = true;
+            match probe(ytdlp, &first, &single).await? {
+                Probe::Video(mi) => Ok(mi),
+                Probe::Playlist(_) => bail!("URL này là playlist, không tải được video đơn"),
+            }
+        }
+    }
+}
+
+/// Bóc tách một mục trong danh sách phẳng của playlist.
+fn parse_entry(entry: &serde_json::Value) -> Option<PlaylistEntry> {
+    let url = entry
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| entry.get("webpage_url").and_then(|v| v.as_str()))?;
+    let title = entry
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Some(PlaylistEntry {
+        url: url.to_string(),
+        title,
+    })
+}
+
+/// Đọc đối tượng JSON đầu tiên trong output của yt-dlp.
+fn parse_json_object(text: &str) -> Result<serde_json::Value> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(t) {
+                return Ok(value);
+            }
+        }
+    }
+    // Dự phòng: toàn bộ nội dung là một đối tượng JSON nhiều dòng.
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .context("Không đọc được dữ liệu JSON từ yt-dlp")
+}
+
+/// Chuyển dữ liệu thô thành thông tin chuẩn hoá.
+fn build_media_info(raw: RawInfo, opts: &FetchOptions) -> MediaInfo {
+    MediaInfo {
         title: raw.title.unwrap_or_default(),
         thumbnail: normalize_thumbnail(raw.thumbnail.unwrap_or_default()),
         duration: raw.duration,
         uploader: raw.uploader.unwrap_or_default(),
-        formats: build_formats(raw.formats.unwrap_or_default()),
+        formats: build_formats(
+            raw.formats.unwrap_or_default(),
+            opts.vcodec_prefix.as_deref(),
+        ),
         size_bytes: raw.filesize.or(raw.filesize_approx),
-    })
+    }
 }
 
 /// YouTube trả về thumbnail dạng .webp; đổi sang .jpg cho phổ biến rộng hơn.
@@ -171,19 +301,25 @@ fn normalize_thumbnail(url: String) -> String {
 }
 
 /// Một ứng viên chất lượng video đã chuẩn hoá.
+#[derive(Clone)]
 struct VideoCandidate {
     id: String,
     height: u64,
     fps: Option<f64>,
     tbr: f64,
     size: Option<u64>,
+    /// Codec video (ví dụ "avc1.640028", "av01.0.08M.08").
+    vcodec: String,
 }
 
 /// Giữ lại format tốt nhất cho mỗi độ phân giải, sắp xếp giảm dần.
 ///
 /// Dung lượng ước tính = dung lượng video + dung lượng luồng âm thanh tốt nhất
 /// (vì video tải về luôn đi kèm một luồng âm thanh riêng).
-fn build_formats(raw: Vec<RawFormat>) -> Vec<FormatOption> {
+///
+/// `vcodec_prefix` lọc theo codec (ví dụ "avc" để chỉ giữ H.264); nếu không
+/// có định dạng nào khớp thì giữ nguyên danh sách để không bị trống.
+fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<FormatOption> {
     // 1. Luồng âm thanh tốt nhất — dùng để cộng thêm dung lượng cho video.
     let audio_size = raw
         .iter()
@@ -214,7 +350,20 @@ fn build_formats(raw: Vec<RawFormat>) -> Vec<FormatOption> {
             fps: f.fps,
             tbr: f.tbr.unwrap_or(0.0),
             size: f.filesize.or(f.filesize_approx),
+            vcodec: f.vcodec.clone().unwrap_or_default(),
         });
+    }
+
+    // 2b. Lọc codec nếu người dùng yêu cầu (ví dụ chỉ H.264).
+    if let Some(prefix) = vcodec_prefix {
+        let filtered: Vec<VideoCandidate> = candidates
+            .iter()
+            .filter(|c| c.vcodec.starts_with(prefix))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            candidates = filtered;
+        }
     }
 
     // 3. Mỗi độ phân giải chỉ giữ một mức tốt nhất.
@@ -259,44 +408,6 @@ fn format_label(height: u64, fps: Option<f64>) -> String {
         }
     }
     label
-}
-
-/// Lấy danh sách URL video trong một playlist.
-pub async fn fetch_playlist(
-    ytdlp: &Path,
-    url: &str,
-    cookies: CookieSource,
-) -> Result<Vec<String>> {
-    let mut cmd = Command::new(ytdlp);
-    cmd.args(["--flat-playlist", "-J", "--no-warnings"]);
-    apply_cookies(&mut cmd, cookies);
-    cmd.arg(url);
-    crate::proc::hide_console_async(&mut cmd);
-    let out = cmd
-        .output()
-        .await
-        .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", friendly_error(&err));
-    }
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let json: serde_json::Value =
-        serde_json::from_str(&stdout).context("Không đọc được dữ liệu playlist từ yt-dlp")?;
-
-    let entries = json
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(entries
-        .iter()
-        .filter_map(|e| e.get("url").and_then(|u| u.as_str()))
-        .map(|s| s.to_string())
-        .collect())
 }
 
 /// Định dạng thời lượng (giây) thành mm:ss.
@@ -365,7 +476,7 @@ mod tests {
             },
         ];
 
-        let formats = build_formats(raw);
+        let formats = build_formats(raw, None);
         assert_eq!(formats.len(), 1);
         let f = &formats[0];
         // Giữ mức tbr cao nhất (137) và cộng thêm luồng âm thanh tốt nhất.
@@ -387,7 +498,7 @@ mod tests {
             filesize: None,
             filesize_approx: None,
         }];
-        let formats = build_formats(raw);
+        let formats = build_formats(raw, None);
         assert_eq!(formats[0].size_bytes, None);
         assert_eq!(formats[0].label, "720p");
     }
@@ -407,5 +518,30 @@ mod tests {
         assert!(msg.contains("cookie"), "{msg}");
         assert!(msg.contains("Cài đặt"), "{msg}");
         assert!(!msg.contains("ERROR"), "{msg}");
+    }
+
+    #[test]
+    fn json_object_is_found_even_with_log_lines_before_it() {
+        let text = "[youtube] Extracting URL\n{\"_type\": \"video\", \"title\": \"x\"}\n";
+        let value = parse_json_object(text).expect("phải đọc được JSON");
+        assert_eq!(value.get("title").and_then(|v| v.as_str()), Some("x"));
+    }
+
+    #[test]
+    fn playlist_entries_are_parsed_from_flat_json() {
+        let json = serde_json::json!({
+            "_type": "playlist",
+            "title": "Kênh của tôi",
+            "entries": [
+                {"_type": "url", "url": "https://www.youtube.com/watch?v=a", "title": "A"},
+                null,
+                {"_type": "url", "url": "https://www.youtube.com/watch?v=b", "title": "B"}
+            ]
+        });
+        let entries = json["entries"].as_array().unwrap();
+        let items: Vec<PlaylistEntry> = entries.iter().filter_map(parse_entry).collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url, "https://www.youtube.com/watch?v=a");
+        assert_eq!(items[1].title, "B");
     }
 }

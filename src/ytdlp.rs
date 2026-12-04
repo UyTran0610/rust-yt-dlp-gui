@@ -7,9 +7,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::paths;
+use crate::settings::UpdateChannel;
 
 const API_LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+const API_NIGHTLY: &str = "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest";
 const REPO_LABEL: &str = "yt-dlp/yt-dlp";
+const REPO_LABEL_NIGHTLY: &str = "yt-dlp/yt-dlp-nightly-builds";
 
 /// Tên file binary theo hệ điều hành.
 pub fn binary_name() -> &'static str {
@@ -75,13 +78,17 @@ pub struct Release {
     pub download_url: String,
 }
 
-/// Lấy release mới nhất từ GitHub API.
-pub async fn latest_release() -> Result<Release> {
+/// Lấy release mới nhất từ GitHub API theo kênh cập nhật.
+pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
+    let api = match channel {
+        UpdateChannel::Stable => API_LATEST,
+        UpdateChannel::Nightly => API_NIGHTLY,
+    };
     let client = reqwest::Client::builder()
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let resp = client
-        .get(API_LATEST)
+        .get(api)
         .send()
         .await
         .context("Không kết nối được GitHub")?
@@ -136,8 +143,8 @@ pub async fn latest_release() -> Result<Release> {
 }
 
 /// Phiên bản mới nhất trên GitHub (tag release, ví dụ "2026.11.20").
-pub async fn latest_version() -> Result<String> {
-    let release = latest_release().await?;
+pub async fn latest_version(channel: UpdateChannel) -> Result<String> {
+    let release = latest_release(channel).await?;
     if release.tag.trim().is_empty() {
         bail!("GitHub không trả về số phiên bản");
     }
@@ -222,10 +229,11 @@ fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
 ///
 /// Trả về phiên bản sau khi cập nhật.
 pub async fn install_latest(
+    channel: UpdateChannel,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<String> {
     paths::ensure_dirs()?;
-    let release = latest_release().await?;
+    let release = latest_release(channel).await?;
     let target = managed_path();
     let tmp = paths::tools_dir().join(format!("{}.new", binary_name()));
 
@@ -248,6 +256,9 @@ pub fn source_label(path: &Path) -> &'static str {
     }
 }
 
-pub fn repo_label() -> &'static str {
-    REPO_LABEL
+pub fn repo_label(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => REPO_LABEL,
+        UpdateChannel::Nightly => REPO_LABEL_NIGHTLY,
+    }
 }

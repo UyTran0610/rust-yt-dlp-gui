@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod download;
 pub mod ffmpeg;
 pub mod info;
+pub mod jsruntime;
 pub mod paths;
 pub mod proc;
 pub mod selftest;

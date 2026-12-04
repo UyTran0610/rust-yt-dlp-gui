@@ -8,12 +8,18 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::info::friendly_error;
+use crate::jsruntime::{self, JsRuntimeKind};
 use crate::paths;
-use crate::settings::{CookieSource, Mp3Quality};
+use crate::settings::{
+    AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, SponsorBlockMode, VideoCodec,
+};
 
 /// Số phiên tải được chạy đồng thời. Các phiên còn lại giữ trạng thái
 /// "Đang chờ" và vẫn huỷ được.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+
+/// yt-dlp hỗ trợ cờ `--js-runtimes` từ bản này trở đi.
+pub const JS_RUNTIMES_MIN_VERSION: &str = "2025.11.12";
 
 /// Mẫu tên file mặc định của yt-dlp.
 ///
@@ -105,6 +111,8 @@ impl Job {
 pub struct ToolConfig {
     pub ytdlp: PathBuf,
     pub ffmpeg: Option<PathBuf>,
+    /// Phiên bản yt-dlp đang dùng — quyết định có truyền cờ mới hay không.
+    pub ytdlp_version: Option<String>,
     pub output_dir: PathBuf,
 }
 
@@ -112,13 +120,246 @@ pub struct ToolConfig {
 #[derive(Clone, Default)]
 pub struct DownloadOptions {
     pub mp3_quality: Mp3Quality,
+    /// Định dạng file âm thanh ở chế độ chỉ tải âm thanh.
+    pub audio_format: AudioFormat,
+    /// Mức ưu tiên codec video.
+    pub video_codec: VideoCodec,
     pub cookie_source: CookieSource,
+    /// File `cookies.txt` (dùng thay cho cookie trình duyệt).
+    pub cookies_file: Option<String>,
     /// Mẫu tên file cho yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
     pub filename_template: Option<String>,
     pub proxy: Option<String>,
     pub rate_limit: Option<String>,
+    /// Nhúng phụ đề vào file.
     pub embed_subtitles: bool,
+    /// Tải phụ đề thành file rời bên cạnh media.
+    pub subtitle_separate: bool,
+    /// Lấy cả phụ đề tự động của YouTube.
+    pub subtitle_auto: bool,
+    /// Ngôn ngữ phụ đề, ví dụ `vi,en.*`.
+    pub subtitle_langs: Option<String>,
+    /// Định dạng chuyển đổi phụ đề, ví dụ `srt`.
+    pub convert_subs: Option<String>,
+    /// Nhúng ảnh thumbnail.
     pub embed_thumbnail: bool,
+    /// Nhúng metadata (tên bài, ca sĩ, album…).
+    pub embed_metadata: bool,
+    /// Giữ danh sách chapter trong file.
+    pub embed_chapters: bool,
+    /// Cắt bỏ / đánh dấu đoạn quảng cáo.
+    pub sponsorblock: SponsorBlockMode,
+    /// Các loại đoạn SponsorBlock, ví dụ `sponsor,intro`.
+    pub sponsorblock_categories: Option<String>,
+    /// Tách video thành nhiều file theo chapter.
+    pub split_chapters: bool,
+    /// Chỉ tải một đoạn, ví dụ `*01:20-03:45`.
+    pub download_sections: Option<String>,
+    /// Số luồng tải song song cho video chia mảnh (0 = mặc định).
+    pub concurrent_fragments: u32,
+    /// Ghi nhớ video đã tải để bỏ qua khi tải lại playlist.
+    pub download_archive: bool,
+    /// Tải livestream từ đầu buổi phát.
+    pub live_from_start: bool,
+    /// Chờ tới khi livestream mở màn.
+    pub wait_for_video: bool,
+    /// Nghỉ giữa các video khi tải playlist, ví dụ `5-10`.
+    pub sleep_interval: Option<String>,
+    /// Bộ lọc video, ví dụ `!is_live`.
+    pub match_filters: Option<String>,
+    /// JS runtime dùng cho yt-dlp (`None` = không dùng).
+    pub js_runtime_choice: JsRuntimeChoice,
+}
+
+impl DownloadOptions {
+    /// Dựng danh sách tham số yt-dlp từ tuỳ chọn của người dùng.
+    fn build_args(
+        &self,
+        mode: FormatMode,
+        format_id: Option<&str>,
+        ytdlp_version: Option<&str>,
+    ) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        match mode {
+            FormatMode::Audio => match self.audio_format.yt_dlp_format() {
+                Some(fmt) => {
+                    args.push("-x".into());
+                    args.push("--audio-format".into());
+                    args.push(fmt.into());
+                    if fmt == "mp3" {
+                        args.push("--audio-quality".into());
+                        args.push(self.mp3_quality.audio_quality().into());
+                    }
+                }
+                None => {
+                    // Giữ nguyên bản gốc: không mã hoá lại nên không cần ffmpeg.
+                    args.push("-f".into());
+                    args.push("bestaudio/best".into());
+                }
+            },
+            FormatMode::Video => {
+                let audio = self.video_codec.audio_selector();
+                let selector = match format_id {
+                    Some(fid) => format!("{fid}+{audio}/best"),
+                    None => format!("bestvideo+{audio}/best"),
+                };
+                args.push("-f".into());
+                args.push(selector);
+                args.push("--merge-output-format".into());
+                args.push("mp4".into());
+            }
+        }
+
+        // Cookie: trình duyệt hoặc file cookies.txt.
+        if let Some(browser) = self.cookie_source.browser() {
+            args.push("--cookies-from-browser".into());
+            args.push(browser.into());
+        }
+        if let Some(file) = trimmed(&self.cookies_file) {
+            args.push("--cookies".into());
+            args.push(file);
+        }
+
+        if let Some(proxy) = trimmed(&self.proxy) {
+            args.push("--proxy".into());
+            args.push(proxy);
+        }
+        if let Some(rate) = trimmed(&self.rate_limit) {
+            args.push("--limit-rate".into());
+            args.push(rate);
+        }
+
+        // Phụ đề.
+        if self.embed_subtitles {
+            args.push("--embed-subs".into());
+        }
+        if self.subtitle_separate {
+            args.push("--write-subs".into());
+        }
+        if self.subtitle_auto {
+            args.push("--write-auto-subs".into());
+        }
+        if let Some(langs) = trimmed(&self.subtitle_langs) {
+            args.push("--sub-langs".into());
+            args.push(langs);
+        }
+        if let Some(fmt) = trimmed(&self.convert_subs) {
+            args.push("--convert-subs".into());
+            args.push(fmt);
+        }
+
+        // Metadata / ảnh / chapter.
+        if self.embed_thumbnail {
+            args.push("--embed-thumbnail".into());
+        }
+        if self.embed_metadata {
+            args.push("--embed-metadata".into());
+        }
+        if self.embed_chapters {
+            args.push("--embed-chapters".into());
+        }
+
+        // SponsorBlock.
+        match self.sponsorblock {
+            SponsorBlockMode::Off => {}
+            SponsorBlockMode::Remove => {
+                let cats = trimmed(&self.sponsorblock_categories)
+                    .unwrap_or_else(|| DEFAULT_SPONSORBLOCK_CATEGORIES.to_string());
+                args.push("--sponsorblock-remove".into());
+                args.push(cats);
+            }
+            SponsorBlockMode::Mark => {
+                let cats = trimmed(&self.sponsorblock_categories)
+                    .unwrap_or_else(|| DEFAULT_SPONSORBLOCK_CATEGORIES.to_string());
+                args.push("--sponsorblock-mark".into());
+                args.push(cats);
+            }
+        }
+
+        // Cắt một đoạn / tách theo chapter.
+        if let Some(section) = trimmed(&self.download_sections) {
+            args.push("--download-sections".into());
+            args.push(section);
+            args.push("--force-keyframes-at-cuts".into());
+        }
+        if self.split_chapters {
+            args.push("--split-chapters".into());
+        }
+
+        // Tải nhanh nhiều luồng cho video chia mảnh.
+        if self.concurrent_fragments > 0 {
+            args.push("-N".into());
+            args.push(self.concurrent_fragments.to_string());
+        }
+
+        // Bộ nhớ các video đã tải.
+        if self.download_archive {
+            args.push("--download-archive".into());
+            args.push(paths::archive_file().to_string_lossy().to_string());
+        }
+
+        // Livestream.
+        if self.live_from_start {
+            args.push("--live-from-start".into());
+        }
+        if self.wait_for_video {
+            args.push("--wait-for-video".into());
+        }
+
+        // Tải playlist lớn: nghỉ giữa các video và lọc video.
+        if let Some(interval) = trimmed(&self.sleep_interval) {
+            args.push("--sleep-interval".into());
+            args.push(interval);
+        }
+        if let Some(filters) = trimmed(&self.match_filters) {
+            args.push("--match-filters".into());
+            args.push(filters);
+        }
+
+        // JS runtime: chỉ bản yt-dlp từ 2025.11.12 mới hiểu cờ này.
+        if self.js_runtime_choice != JsRuntimeChoice::None
+            && version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION)
+        {
+            if let Some(runtime) = jsruntime::resolve(self.js_runtime_choice) {
+                if runtime.kind != JsRuntimeKind::Deno {
+                    // yt-dlp bật sẵn deno; phải tắt trước khi bật runtime khác.
+                    args.push("--no-js-runtimes".into());
+                }
+                args.push("--js-runtimes".into());
+                args.push(runtime.js_runtimes_arg());
+            }
+        }
+
+        args
+    }
+}
+
+/// Danh sách loại SponsorBlock mặc định.
+const DEFAULT_SPONSORBLOCK_CATEGORIES: &str = "sponsor";
+
+/// Chuỗi đã cắt khoảng trắng, `None` nếu rỗng.
+fn trimmed(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
+}
+
+/// Các nhóm số trong chuỗi phiên bản: "2025.11.12" → [2025, 11, 12].
+fn version_numbers(text: &str) -> Vec<u64> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// Phiên bản yt-dlp đang dùng có đủ mới để dùng cờ `min` không.
+///
+/// Không rõ phiên bản → coi như không đủ mới (bỏ qua cờ mới cho an toàn).
+fn version_at_least(current: Option<&str>, min: &str) -> bool {
+    let Some(cur) = current else { return false };
+    version_numbers(cur) >= version_numbers(min)
 }
 
 /// Cách spawn tác vụ nền.
@@ -196,6 +437,13 @@ impl JobManager {
         if let Ok(mut cur) = self.config.lock() {
             cur.ytdlp = ytdlp;
             cur.ffmpeg = ffmpeg;
+        }
+    }
+
+    /// Ghi nhận phiên bản yt-dlp đang dùng.
+    pub fn set_ytdlp_version(&self, version: Option<String>) {
+        if let Ok(mut cur) = self.config.lock() {
+            cur.ytdlp_version = version;
         }
     }
 
@@ -421,6 +669,7 @@ async fn run_job(
         .unwrap_or_else(|_| ToolConfig {
             ytdlp: PathBuf::from("yt-dlp"),
             ffmpeg: None,
+            ytdlp_version: None,
             output_dir: paths::default_output_dir(),
         });
     let options = ctx
@@ -454,43 +703,13 @@ async fn run_job(
     let out_name = template.unwrap_or(DEFAULT_FILENAME_TEMPLATE);
     cmd.arg("-o").arg(tmp_dir.join(out_name));
 
-    match mode {
-        FormatMode::Audio => {
-            cmd.arg("-x")
-                .arg("--audio-format")
-                .arg("mp3")
-                .arg("--audio-quality")
-                .arg(options.mp3_quality.audio_quality());
-        }
-        FormatMode::Video => {
-            let selector = match format_id.as_deref() {
-                Some(fid) => format!("{fid}+bestaudio/best"),
-                None => "bestvideo+bestaudio/best".to_string(),
-            };
-            cmd.arg("-f").arg(selector).arg("--merge-output-format").arg("mp4");
-        }
-    }
-
-    if let Some(browser) = options.cookie_source.browser() {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
-    if let Some(proxy) = options.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        cmd.arg("--proxy").arg(proxy);
-    }
-    if let Some(rate) = options
-        .rate_limit
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-    {
-        cmd.arg("--limit-rate").arg(rate);
-    }
-    if options.embed_subtitles {
-        cmd.arg("--embed-subs");
-    }
-    if options.embed_thumbnail {
-        cmd.arg("--embed-thumbnail");
-    }
+    // Định dạng, cookie, phụ đề, metadata, SponsorBlock và các tuỳ chọn nâng cao.
+    let extra_args = options.build_args(
+        mode,
+        format_id.as_deref(),
+        config.ytdlp_version.as_deref(),
+    );
+    cmd.args(&extra_args);
 
     if let Some(ffmpeg) = config.ffmpeg.as_ref() {
         if let Some(dir) = ffmpeg.parent() {
@@ -640,8 +859,8 @@ async fn run_job(
     }
 
     // Tìm file kết quả trong thư mục làm việc.
-    let produced = match find_produced_file(&tmp_dir, mode).await {
-        Produced::File(p) => p,
+    let produced = match find_produced_files(&tmp_dir, mode).await {
+        Produced::Files { media, extra } => (media, extra),
         Produced::OnlyFragments => {
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
@@ -663,29 +882,6 @@ async fn run_job(
         }
     };
 
-    let ext = produced
-        .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_else(|| "mp4".into());
-
-    // Tên file cuối cùng: giữ đúng tên yt-dlp đã tạo (mẫu tên kèm `[id]` của
-    // video), chỉ làm sạch ký tự không hợp lệ cho Windows. Giới hạn 150 ký tự
-    // để phần `[id]` ở cuối không bị cắt mất.
-    let stem = produced
-        .file_stem()
-        .map(|s| paths::sanitize_filename_limit(&s.to_string_lossy(), 150))
-        .unwrap_or_default();
-    let file_name = if stem.is_empty() {
-        let title_stem = paths::sanitize_filename(&title);
-        if title_stem.is_empty() {
-            format!("video.{ext}")
-        } else {
-            format!("{title_stem}.{ext}")
-        }
-    } else {
-        format!("{stem}.{ext}")
-    };
-
     let output_dir = config.output_dir;
     if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
         ctx.patch(&id, |j| {
@@ -694,19 +890,32 @@ async fn run_job(
         });
         return;
     }
-    let dest = paths::unique_path(&output_dir, &file_name);
 
-    if tokio::fs::rename(&produced, &dest).await.is_err() {
-        // Khác ổ đĩa → sao chép.
-        if let Err(e) = tokio::fs::copy(&produced, &dest).await {
-            ctx.patch(&id, |j| {
-                j.status = JobStatus::Error;
-                j.error = Some(format!("Không lưu được file: {e}"));
-            });
-            return;
+    // Chuyển tất cả file kết quả (media, file chia chapter, phụ đề rời) sang
+    // thư mục lưu, giữ nguyên cấu trúc thư mục con của mẫu tên file.
+    let (media, extra) = produced;
+    let mut moved: Vec<PathBuf> = Vec::new();
+    for file in media.iter().chain(extra.iter()) {
+        match move_to_output(file, &tmp_dir, &output_dir, &title).await {
+            Ok(dest) => moved.push(dest),
+            Err(message) => {
+                ctx.patch(&id, |j| {
+                    j.status = JobStatus::Error;
+                    j.error = Some(message);
+                });
+                return;
+            }
         }
-        let _ = tokio::fs::remove_file(&produced).await;
     }
+
+    let Some(dest) = moved.into_iter().next() else {
+        ctx.patch(&id, |j| {
+            j.status = JobStatus::Error;
+            j.error = Some("Tải xong nhưng không tìm thấy file kết quả".into());
+        });
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return;
+    };
 
     ctx.patch(&id, |j| {
         j.status = JobStatus::Done;
@@ -721,66 +930,216 @@ async fn run_job(
 /// Kết quả tìm file sau khi tải xong.
 #[derive(Debug)]
 enum Produced {
-    /// File kết quả cuối cùng (đã ghép nếu có).
-    File(PathBuf),
+    /// File kết quả cuối cùng (đã ghép nếu có) và các file phụ đề đi kèm.
+    Files {
+        /// File media (có thể nhiều file khi tách theo chapter).
+        media: Vec<PathBuf>,
+        /// File phụ đề rời đi cùng media.
+        extra: Vec<PathBuf>,
+    },
     /// Chỉ còn các file mảnh (video/âm thanh riêng) — cần ffmpeg để ghép.
     OnlyFragments,
     /// Không tìm thấy file nào.
     Empty,
 }
 
-async fn find_produced_file(dir: &Path, mode: FormatMode) -> Produced {
-    let preferred: &[&str] = match mode {
-        FormatMode::Audio => &["mp3", "m4a", "opus", "weba", "ogg"],
-        FormatMode::Video => &["mp4", "mkv", "webm", "mov", "avi"],
-    };
+/// Các đuôi file phụ đề (không phải media).
+const SUBTITLE_EXTENSIONS: [&str; 7] = ["srt", "vtt", "ass", "ssa", "lrc", "json3", "srv3"];
 
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(e) => e,
-        Err(_) => return Produced::Empty,
-    };
-
-    let mut files: Vec<PathBuf> = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.is_file() {
-            if let Ok(meta) = tokio::fs::metadata(&path).await {
-                if meta.len() > 0 {
-                    files.push(path);
-                }
+/// Thu thập mọi file trong thư mục, kể cả trong thư mục con.
+///
+/// Mẫu tên file của người dùng có thể chứa thư mục con (ví dụ
+/// `%(uploader)s/%(title)s.%(ext)s`) nên phải quét đệ quy — nếu không,
+/// app sẽ báo "Tải xong nhưng không tìm thấy file kết quả".
+async fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    const MAX_DEPTH: usize = 8;
+    let mut queue: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, depth)) = queue.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        let Ok(mut entries) = tokio::fs::read_dir(&current).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.is_dir() {
+                queue.push((path, depth + 1));
+            } else if path.is_file() {
+                out.push(path);
             }
         }
     }
+}
 
-    let final_files: Vec<&PathBuf> = files.iter().filter(|p| !is_fragment(p)).collect();
+/// Tìm các file kết quả sau khi tải xong.
+async fn find_produced_files(dir: &Path, mode: FormatMode) -> Produced {
+    let mut all: Vec<PathBuf> = Vec::new();
+    collect_files(dir, &mut all).await;
 
-    for ext in preferred {
-        if let Some(found) = final_files.iter().find(|p| {
-            p.extension()
-                .map(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
-                .unwrap_or(false)
-        }) {
-            return Produced::File((*found).clone());
+    let media: Vec<PathBuf> = all
+        .iter()
+        .filter(|p| !is_fragment(p) && !is_subtitle(p))
+        .cloned()
+        .collect();
+    let subs: Vec<PathBuf> = all
+        .iter()
+        .filter(|p| is_subtitle(p))
+        .cloned()
+        .collect();
+    let fragments = all.iter().filter(|p| is_fragment(p)).count();
+
+    if media.is_empty() {
+        return if fragments > 0 {
+            Produced::OnlyFragments
+        } else {
+            Produced::Empty
+        };
+    }
+
+    // Chỉ giữ lại phụ đề thuộc về một file media (bỏ phụ đề mồ côi).
+    let extra: Vec<PathBuf> = subs
+        .into_iter()
+        .filter(|sub| media.iter().any(|m| belongs_to(m, sub)))
+        .collect();
+
+    let mut media = media;
+    sort_by_preferred(&mut media, mode);
+
+    Produced::Files { media, extra }
+}
+
+/// File phụ đề có thuộc về file media này không.
+///
+/// yt-dlp đặt tên phụ đề là "ten.vi.vtt" cho media "ten.mp4".
+fn belongs_to(media: &Path, subtitle: &Path) -> bool {
+    let (Some(m), Some(s)) = (media.file_stem(), subtitle.file_stem()) else {
+        return false;
+    };
+    let m = m.to_string_lossy();
+    let s = s.to_string_lossy();
+    s == m || s.starts_with(&format!("{m}."))
+}
+
+/// Sắp xếp file media theo định dạng ưu tiên (file đầu tiên là chính).
+fn sort_by_preferred(files: &mut [PathBuf], mode: FormatMode) {
+    let preferred: &[&str] = match mode {
+        FormatMode::Audio => &["mp3", "m4a", "opus", "flac", "wav", "weba", "ogg"],
+        FormatMode::Video => &["mp4", "mkv", "webm", "mov", "avi"],
+    };
+    files.sort_by_key(|p| {
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        preferred
+            .iter()
+            .position(|want| *want == ext)
+            .unwrap_or(preferred.len())
+    });
+}
+
+/// File có phải phụ đề không.
+fn is_subtitle(path: &Path) -> bool {
+    path.extension()
+        .map(|e| {
+            let e = e.to_string_lossy().to_lowercase();
+            SUBTITLE_EXTENSIONS.contains(&e.as_str())
+        })
+        .unwrap_or(false)
+}
+
+/// Chuyển một file kết quả sang thư mục lưu.
+///
+/// Giữ nguyên cấu trúc thư mục con của mẫu tên file (ví dụ mẫu
+/// `%(uploader)s/%(title)s.%(ext)s` sẽ tạo thư mục con theo tên uploader).
+async fn move_to_output(
+    file: &Path,
+    tmp_dir: &Path,
+    output_dir: &Path,
+    title: &str,
+) -> Result<PathBuf, String> {
+    let rel = file.strip_prefix(tmp_dir).unwrap_or(file);
+    let parent = rel.parent().unwrap_or(Path::new(""));
+
+    let mut dest_dir = output_dir.to_path_buf();
+    for component in parent.components() {
+        let name = component.as_os_str().to_string_lossy().to_string();
+        let clean = paths::sanitize_filename_limit(&name, 60);
+        if !clean.is_empty() {
+            dest_dir = dest_dir.join(clean);
         }
     }
-
-    if let Some(found) = final_files.first() {
-        return Produced::File((*found).clone());
+    if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
+        return Err(format!("Không tạo được thư mục lưu: {e}"));
     }
 
-    // Chỉ còn file mảnh (video và âm thanh tách rời): cần ffmpeg để ghép.
-    if !files.is_empty() {
-        Produced::OnlyFragments
-    } else {
-        Produced::Empty
+    let file_name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // Giữ đúng tên yt-dlp đã tạo (mẫu tên kèm `[id]` của video), chỉ làm sạch
+    // ký tự không hợp lệ cho Windows. Giới hạn 150 ký tự để phần `[id]` ở
+    // cuối không bị cắt mất.
+    let clean_name = match split_name(&file_name) {
+        Some((stem, ext)) => {
+            let stem = paths::sanitize_filename_limit(&stem, 150);
+            if stem.is_empty() {
+                let fallback = paths::sanitize_filename(title);
+                format!("{}.{ext}", if fallback.is_empty() { "video" } else { &fallback })
+            } else {
+                format!("{stem}.{ext}")
+            }
+        }
+        None => {
+            let name = paths::sanitize_filename_limit(&file_name, 150);
+            if name.is_empty() {
+                let fallback = paths::sanitize_filename(title);
+                if fallback.is_empty() {
+                    "video".to_string()
+                } else {
+                    fallback
+                }
+            } else {
+                name
+            }
+        }
+    };
+
+    let dest = paths::unique_path(&dest_dir, &clean_name);
+    if tokio::fs::rename(file, &dest).await.is_err() {
+        // Khác ổ đĩa → sao chép.
+        if let Err(e) = tokio::fs::copy(file, &dest).await {
+            return Err(format!("Không lưu được file: {e}"));
+        }
+        let _ = tokio::fs::remove_file(file).await;
     }
+    Ok(dest)
+}
+
+/// Tách tên file thành (tên, đuôi). `None` nếu không có đuôi.
+fn split_name(name: &str) -> Option<(String, String)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 5 {
+        return None;
+    }
+    Some((stem.to_string(), ext.to_string()))
 }
 
 /// File trung gian của yt-dlp không phải kết quả cuối.
 ///
 /// yt-dlp đặt tên file mảnh theo dạng "ten.f140.mp4" (YouTube) hoặc
 /// "ten.f1600692025428656v.mp4" (Facebook, id có chữ cái ở cuối).
+/// File đang tải dở có đuôi ".part" và file trạng thái có đuôi ".ytdl".
 fn is_fragment(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "part" || ext == "ytdl" || ext == "temp" {
+        return true;
+    }
     path.file_stem()
         .map(|s| {
             s.to_string_lossy().split('.').any(|part| {
@@ -949,22 +1308,190 @@ mod tests {
     #[tokio::test]
     async fn produced_file_ignores_fragments() {
         let dir = std::env::temp_dir().join("rust-yt-dlp-gui-produced-test");
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         // Chỉ có file mảnh → cần ffmpeg để ghép.
         std::fs::write(dir.join("video.f1600692025428656v.mp4"), b"x").unwrap();
         assert!(matches!(
-            find_produced_file(&dir, FormatMode::Video).await,
+            find_produced_files(&dir, FormatMode::Video).await,
             Produced::OnlyFragments
         ));
 
         // Có file ghép → dùng file đó.
         std::fs::write(dir.join("video [123].mp4"), b"y").unwrap();
-        match find_produced_file(&dir, FormatMode::Video).await {
-            Produced::File(p) => assert!(p.ends_with("video [123].mp4")),
+        match find_produced_files(&dir, FormatMode::Video).await {
+            Produced::Files { media, .. } => assert!(media[0].ends_with("video [123].mp4")),
             other => panic!("kỳ vọng file kết quả, có {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mẫu tên file có thư mục con → file tải xong nằm sâu hơn một cấp.
+    #[tokio::test]
+    async fn produced_file_is_found_in_subdirectory() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-subdir-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("Uploader Name");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("video [123].mp4"), b"z").unwrap();
+
+        match find_produced_files(&dir, FormatMode::Video).await {
+            Produced::Files { media, .. } => {
+                assert_eq!(media.len(), 1);
+                assert!(media[0].ends_with("video [123].mp4"));
+                assert!(media[0].parent().unwrap().ends_with("Uploader Name"));
+            }
+            other => panic!("kỳ vọng tìm thấy file trong thư mục con, có {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File phụ đề đi kèm phải được chuyển sang cùng video.
+    #[tokio::test]
+    async fn produced_files_include_matching_subtitles() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-subs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video [123].mp4"), b"m").unwrap();
+        std::fs::write(dir.join("video [123].vi.vtt"), b"s").unwrap();
+        std::fs::write(dir.join("khac.vi.vtt"), b"s").unwrap();
+
+        match find_produced_files(&dir, FormatMode::Video).await {
+            Produced::Files { media, extra } => {
+                assert_eq!(media.len(), 1);
+                assert_eq!(extra.len(), 1, "chỉ giữ phụ đề thuộc về video");
+                assert!(extra[0].ends_with("video [123].vi.vtt"));
+            }
+            other => panic!("kỳ vọng có file kết quả, có {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_name_splits_extension() {
+        assert_eq!(
+            split_name("video [123].mp4"),
+            Some(("video [123]".to_string(), "mp4".to_string()))
+        );
+        assert_eq!(split_name("video"), None);
+    }
+
+    /// Mẫu tên file có thư mục con → thư mục con được giữ lại khi chuyển file.
+    #[tokio::test]
+    async fn move_to_output_keeps_subdirectory() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-move-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp_dir = base.join("tmp");
+        let out_dir = base.join("out");
+        let sub = tmp_dir.join("Uploader Name");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let source = sub.join("video [123].mp4");
+        std::fs::write(&source, b"x").unwrap();
+
+        let dest = move_to_output(&source, &tmp_dir, &out_dir, "Tiêu đề")
+            .await
+            .expect("phải chuyển được file");
+
+        assert!(dest.starts_with(&out_dir), "{dest:?}");
+        assert!(
+            dest.parent()
+                .unwrap()
+                .ends_with("Uploader Name"),
+            "{dest:?}"
+        );
+        assert!(dest.ends_with("video [123].mp4"), "{dest:?}");
+        assert!(dest.is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn js_runtimes_flag_needs_recent_ytdlp() {
+        assert!(version_at_least(Some("2025.11.12"), JS_RUNTIMES_MIN_VERSION));
+        assert!(version_at_least(Some("2026.11.23"), JS_RUNTIMES_MIN_VERSION));
+        assert!(!version_at_least(Some("2025.10.09"), JS_RUNTIMES_MIN_VERSION));
+        // Không rõ phiên bản → bỏ qua cờ mới cho an toàn.
+        assert!(!version_at_least(None, JS_RUNTIMES_MIN_VERSION));
+    }
+
+    #[test]
+    fn download_options_build_expected_arguments() {
+        let options = DownloadOptions {
+            audio_format: AudioFormat::M4a,
+            embed_subtitles: true,
+            subtitle_auto: true,
+            subtitle_langs: Some("vi,en.*".into()),
+            embed_metadata: true,
+            embed_chapters: true,
+            sponsorblock: SponsorBlockMode::Remove,
+            split_chapters: true,
+            download_sections: Some("*01:20-03:45".into()),
+            concurrent_fragments: 4,
+            download_archive: true,
+            ..Default::default()
+        };
+
+        let args = options.build_args(FormatMode::Audio, None, None);
+
+        assert!(args.windows(2).any(|w| w == ["-x", "--audio-format"]), "{args:?}");
+        assert!(args.iter().any(|a| a == "m4a"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--embed-subs"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--write-auto-subs"), "{args:?}");
+        assert!(args.iter().any(|a| a == "vi,en.*"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--embed-metadata"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--embed-chapters"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--sponsorblock-remove"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--split-chapters"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--download-sections"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--force-keyframes-at-cuts"), "{args:?}");
+        assert!(args.iter().any(|a| a == "-N"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--download-archive"), "{args:?}");
+        // Chưa bật JS runtime nên không có --js-runtimes.
+        assert!(!args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+    }
+
+    #[test]
+    fn js_runtimes_flag_is_added_for_recent_ytdlp() {
+        let options = DownloadOptions {
+            js_runtime_choice: JsRuntimeChoice::Auto,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, Some("2026.11.23"));
+        // Chỉ thêm cờ khi máy thực sự có một JS runtime.
+        if jsruntime::resolve(JsRuntimeChoice::Auto).is_some() {
+            assert!(args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn js_runtimes_flag_is_skipped_for_old_ytdlp() {
+        let options = DownloadOptions {
+            js_runtime_choice: JsRuntimeChoice::Auto,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, Some("2024.01.01"));
+        assert!(!args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+    }
+
+    #[test]
+    fn video_codec_picks_h264_and_aac() {
+        let options = DownloadOptions {
+            video_codec: VideoCodec::Compatible,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, None);
+        assert!(args.iter().any(|a| a.contains("acodec^=mp4a")), "{args:?}");
+
+        let options = DownloadOptions {
+            video_codec: VideoCodec::Best,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, None);
+        assert!(args.iter().any(|a| a == "bestvideo+bestaudio/best"), "{args:?}");
     }
 
     #[test]
@@ -1026,6 +1553,7 @@ mod tests {
                 // Đường dẫn không tồn tại → mỗi job sẽ báo lỗi ngay.
                 ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
                 ffmpeg: None,
+                ytdlp_version: None,
                 output_dir: paths::tmp_dir().join("selftest-output"),
             });
 
