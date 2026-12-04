@@ -141,8 +141,8 @@ pub enum VideoCodec {
 impl VideoCodec {
     pub fn label(self) -> &'static str {
         match self {
-            VideoCodec::Best => "Cao nhất (có thể AV1/VP9)",
-            VideoCodec::Compatible => "Tương thích (H.264 + AAC)",
+            VideoCodec::Best => "Chất lượng cao nhất",
+            VideoCodec::Compatible => "Ưu tiên tương thích (H.264)",
         }
     }
 
@@ -184,9 +184,9 @@ pub enum PlaylistMode {
 impl PlaylistMode {
     pub fn label(self) -> &'static str {
         match self {
-            PlaylistMode::Auto => "Tự động (URL có mã video → 1 video)",
-            PlaylistMode::Full => "Luôn bung cả playlist/kênh",
-            PlaylistMode::Single => "Chỉ video này (không bung)",
+            PlaylistMode::Auto => "Tự động theo link",
+            PlaylistMode::Full => "Tải cả playlist/kênh",
+            PlaylistMode::Single => "Chỉ một video",
         }
     }
 
@@ -217,7 +217,7 @@ pub enum JsRuntimeChoice {
 impl JsRuntimeChoice {
     pub fn label(self) -> &'static str {
         match self {
-            JsRuntimeChoice::Auto => "Tự động (Deno → Node → QuickJS)",
+            JsRuntimeChoice::Auto => "Tự động (khuyên dùng)",
             JsRuntimeChoice::Deno => "Deno",
             JsRuntimeChoice::Node => "Node.js",
             JsRuntimeChoice::None => "Không dùng",
@@ -248,8 +248,8 @@ pub enum UpdateChannel {
 impl UpdateChannel {
     pub fn label(self) -> &'static str {
         match self {
-            UpdateChannel::Stable => "Ổn định (release chính thức)",
-            UpdateChannel::Nightly => "Nightly (vá nhanh khi YouTube đổi)",
+            UpdateChannel::Stable => "Ổn định (khuyên dùng)",
+            UpdateChannel::Nightly => "Thử nghiệm (cập nhật hằng ngày)",
         }
     }
 
