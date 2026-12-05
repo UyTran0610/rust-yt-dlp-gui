@@ -21,6 +21,10 @@ pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 /// yt-dlp hỗ trợ cờ `--js-runtimes` từ bản này trở đi.
 pub const JS_RUNTIMES_MIN_VERSION: &str = "2025.11.12";
 
+/// Khoảng chờ mặc định khi bật "Chờ tới khi livestream mở màn" (giây).
+/// yt-dlp bắt buộc `--wait-for-video` có giá trị `MIN[-MAX]`.
+const WAIT_FOR_VIDEO_RANGE: &str = "10-60";
+
 /// Mẫu tên file mặc định của yt-dlp.
 ///
 /// Tiêu đề bị cắt còn 100 byte để không vượt giới hạn đường dẫn của Windows,
@@ -304,6 +308,7 @@ impl DownloadOptions {
         }
         if self.wait_for_video {
             args.push("--wait-for-video".into());
+            args.push(WAIT_FOR_VIDEO_RANGE.into());
         }
 
         // Tải playlist lớn: nghỉ giữa các video và lọc video.
@@ -1452,6 +1457,20 @@ mod tests {
         assert!(args.iter().any(|a| a == "--download-archive"), "{args:?}");
         // Chưa bật JS runtime nên không có --js-runtimes.
         assert!(!args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+    }
+
+    #[test]
+    fn wait_for_video_passes_required_range() {
+        let options = DownloadOptions {
+            wait_for_video: true,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--wait-for-video", WAIT_FOR_VIDEO_RANGE]),
+            "{args:?}"
+        );
     }
 
     #[test]
