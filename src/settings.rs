@@ -323,6 +323,8 @@ pub enum ThemeMode {
     #[default]
     Light,
     Dark,
+    /// Theo chế độ sáng/tối của hệ điều hành.
+    System,
 }
 
 impl ThemeMode {
@@ -330,11 +332,61 @@ impl ThemeMode {
         match self {
             ThemeMode::Light => "Sáng",
             ThemeMode::Dark => "Tối",
+            ThemeMode::System => "Theo hệ thống",
         }
     }
 
-    pub fn all() -> [ThemeMode; 2] {
-        [ThemeMode::Light, ThemeMode::Dark]
+    pub fn all() -> [ThemeMode; 3] {
+        [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System]
+    }
+}
+
+/// Cỡ giao diện (phóng to/thu nhỏ toàn bộ chữ và nút).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiScale {
+    #[serde(rename = "90")]
+    Small,
+    #[default]
+    #[serde(rename = "100")]
+    Normal,
+    #[serde(rename = "110")]
+    Large,
+    #[serde(rename = "125")]
+    Larger,
+    #[serde(rename = "150")]
+    Largest,
+}
+
+impl UiScale {
+    pub fn label(self) -> &'static str {
+        match self {
+            UiScale::Small => "Nhỏ (90%)",
+            UiScale::Normal => "Bình thường (100%)",
+            UiScale::Large => "Lớn (110%)",
+            UiScale::Larger => "Rất lớn (125%)",
+            UiScale::Largest => "Cực lớn (150%)",
+        }
+    }
+
+    /// Hệ số phóng to truyền cho `egui::Context::set_zoom_factor`.
+    pub fn zoom_factor(self) -> f32 {
+        match self {
+            UiScale::Small => 0.9,
+            UiScale::Normal => 1.0,
+            UiScale::Large => 1.1,
+            UiScale::Larger => 1.25,
+            UiScale::Largest => 1.5,
+        }
+    }
+
+    pub fn all() -> [UiScale; 5] {
+        [
+            UiScale::Small,
+            UiScale::Normal,
+            UiScale::Large,
+            UiScale::Larger,
+            UiScale::Largest,
+        ]
     }
 }
 
@@ -371,6 +423,12 @@ pub struct Settings {
     /// Giao diện sáng/tối.
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Giảm hiệu ứng chuyển động: tắt mọi hiệu ứng trượt/mờ dần và vòng xoay chờ.
+    #[serde(default)]
+    pub reduce_motion: bool,
+    /// Cỡ giao diện.
+    #[serde(default)]
+    pub ui_scale: UiScale,
     /// Mẫu tên file của yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
     #[serde(default)]
     pub filename_template: Option<String>,
@@ -555,6 +613,26 @@ mod tests {
         assert_eq!(s.playlist_mode, PlaylistMode::Auto);
         assert_eq!(s.js_runtime, JsRuntimeChoice::Auto);
         assert_eq!(s.update_channel, UpdateChannel::Stable);
+        assert!(!s.reduce_motion);
+        assert_eq!(s.ui_scale, UiScale::Normal);
+    }
+
+    #[test]
+    fn general_settings_round_trip() {
+        let s = Settings {
+            theme: ThemeMode::System,
+            reduce_motion: true,
+            ui_scale: UiScale::Larger,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"system\""), "{text}");
+        assert!(text.contains("\"125\""), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.theme, ThemeMode::System);
+        assert!(back.reduce_motion);
+        assert_eq!(back.ui_scale, UiScale::Larger);
+        assert_eq!(back.ui_scale.zoom_factor(), 1.25);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, RichText, Stroke, Vec2};
@@ -11,7 +11,7 @@ use futures_util::stream::{self, StreamExt};
 use crate::download::{DownloadOptions, FormatMode, JobManager, JobStatus, ToolConfig};
 use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
-    SponsorBlockMode, ThemeMode, UpdateChannel, VideoCodec,
+    SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
 };
 use crate::{clipboard, ffmpeg, info, jsruntime, paths, ytdlp};
 
@@ -25,6 +25,81 @@ const MAX_CONTENT_WIDTH: f32 = 760.0;
 const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Số video lấy thông tin song song.
 const FETCH_CONCURRENCY: usize = 4;
+/// Thời lượng hiệu ứng chuẩn của egui (mở/đóng mục, trượt panel Cài đặt).
+const MOTION_TIME: f32 = 0.18;
+/// Khoảng thẻ video trượt lên khi mới xuất hiện (px). Không vượt khoảng cách
+/// giữa hai thẻ (6 px) để thẻ bên dưới không bị xô lệch.
+const CARD_RISE: f32 = 6.0;
+
+// ----------------------------------------------------------------------
+// Hiệu ứng chuyển động
+// ----------------------------------------------------------------------
+//
+// Mọi hiệu ứng đều dựa vào `Style::animation_time`: khi người dùng bật "Giảm
+// hiệu ứng chuyển động", giá trị này được đặt về 0 (xem `apply_motion`) nên các
+// hàm dưới đây trả về trạng thái cuối ngay lập tức, không cần truyền cờ riêng.
+
+/// Hiệu ứng chuyển động đang bật hay không.
+fn motion_enabled(ui: &egui::Ui) -> bool {
+    ui.style().animation_time > 0.0
+}
+
+/// Thời lượng thực tế của một hiệu ứng: `seconds`, hoặc 0 nếu đã giảm hiệu ứng.
+fn motion_time(ui: &egui::Ui, seconds: f32) -> f32 {
+    if motion_enabled(ui) {
+        seconds
+    } else {
+        0.0
+    }
+}
+
+/// Tiến trình "xuất hiện" (0 → 1, đã làm mượt) của một phần tử, tính từ lần
+/// đầu tiên phần tử có `id` này được vẽ. Dùng cho hiệu ứng mờ dần khi hiện ra.
+fn appear_progress(ui: &egui::Ui, id: egui::Id, seconds: f32) -> f32 {
+    let now = ui.input(|i| i.time);
+    // Luôn ghi lại thời điểm xuất hiện, kể cả khi đang tắt hiệu ứng, để bật lại
+    // hiệu ứng không làm các phần tử cũ mờ dần lại từ đầu.
+    let start = ui
+        .ctx()
+        .data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+    let duration = motion_time(ui, seconds);
+    if duration <= 0.0 {
+        return 1.0;
+    }
+    let t = (((now - start) as f32) / duration).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    egui::emath::easing::cubic_out(t)
+}
+
+/// Mức "đang rê chuột" (0 → 1) chuyển dần, dùng để đổi màu mượt khi hover.
+fn hover_progress(ui: &egui::Ui, resp: &egui::Response) -> f32 {
+    ui.ctx().animate_bool_with_time(
+        resp.id.with("hover_anim"),
+        resp.hovered() || resp.has_focus(),
+        motion_time(ui, 0.12),
+    )
+}
+
+/// Vòng xoay chờ — ẩn khi đã giảm hiệu ứng (luôn có chữ trạng thái đi kèm).
+fn spinner(ui: &mut egui::Ui) {
+    if motion_enabled(ui) {
+        ui.spinner();
+    }
+}
+
+/// Áp dụng tuỳ chọn "Giảm hiệu ứng chuyển động" cho một kiểu giao diện.
+fn apply_motion(style: &mut egui::Style, reduce: bool) {
+    style.animation_time = if reduce { 0.0 } else { MOTION_TIME };
+    style.scroll_animation = if reduce {
+        egui::style::ScrollAnimation::none()
+    } else {
+        egui::style::ScrollAnimation::default()
+    };
+    // Con trỏ nhấp nháy trong ô nhập cũng là chuyển động.
+    style.visuals.text_cursor.blink = !reduce;
+}
 
 /// Cache ảnh thumbnail theo URL.
 type ThumbCache = Arc<Mutex<HashMap<String, Arc<[u8]>>>>;
@@ -137,13 +212,18 @@ impl Palette {
 }
 
 /// Thông báo nhỏ hiển thị dưới thanh điều khiển (dùng chung giữa UI và task nền).
+///
+/// Mỗi lần đặt thông báo có một số thứ tự riêng để hiệu ứng hiện ra chạy lại,
+/// kể cả khi nội dung trùng với thông báo trước.
 #[derive(Clone, Default)]
-struct Notice(Arc<Mutex<Option<(String, bool)>>>);
+struct Notice(Arc<Mutex<Option<(String, bool, u64)>>>);
 
 impl Notice {
     fn set(&self, text: impl Into<String>, is_error: bool) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut n) = self.0.lock() {
-            *n = Some((text.into(), is_error));
+            *n = Some((text.into(), is_error, seq));
         }
     }
 
@@ -153,7 +233,7 @@ impl Notice {
         }
     }
 
-    fn get(&self) -> Option<(String, bool)> {
+    fn get(&self) -> Option<(String, bool, u64)> {
         self.0.lock().ok().and_then(|n| n.clone())
     }
 }
@@ -167,6 +247,9 @@ enum CardState {
 
 #[derive(Clone)]
 struct Card {
+    /// Mã riêng của thẻ (không trùng kể cả khi thêm lại cùng URL) — dùng làm
+    /// khoá cho hiệu ứng xuất hiện.
+    uid: u64,
     url: String,
     title: String,
     thumbnail: String,
@@ -182,7 +265,9 @@ struct Card {
 
 impl Card {
     fn new(url: String) -> Self {
+        static NEXT_UID: AtomicU64 = AtomicU64::new(1);
         Self {
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             url,
             title: String::new(),
             thumbnail: String::new(),
@@ -302,8 +387,10 @@ pub struct App {
     last_url_input: String,
     /// Cần tự lấy thông tin (dán link, bấm nút, Ctrl+Enter).
     pending_fetch: bool,
-    /// Chế độ giao diện hiện tại.
+    /// Chế độ giao diện người dùng chọn (Sáng / Tối / Theo hệ thống).
     theme: ThemeMode,
+    /// Giao diện đang thực sự hiển thị (đã quy đổi "Theo hệ thống").
+    effective_theme: egui::Theme,
     /// Khoảng phạm vi tải trong danh sách, ví dụ "2-5".
     range_input: String,
 }
@@ -393,7 +480,7 @@ impl App {
             .build()
             .unwrap_or_default();
 
-        let app = Self {
+        let mut app = Self {
             rt,
             client,
             settings,
@@ -412,9 +499,13 @@ impl App {
             last_url_input: String::new(),
             pending_fetch: false,
             theme,
+            effective_theme: egui::Theme::Light,
             range_input: String::new(),
         };
         app.apply_theme(cc.egui_ctx.clone());
+        app.effective_theme = cc.egui_ctx.theme();
+        cc.egui_ctx
+            .set_zoom_factor(app.settings.ui_scale.zoom_factor());
         app.apply_download_options();
         app.resolve_tools();
         app
@@ -425,17 +516,18 @@ impl App {
     // ------------------------------------------------------------------
 
     fn palette(&self) -> Palette {
-        match self.theme {
-            ThemeMode::Light => Palette::light(),
-            ThemeMode::Dark => Palette::dark(),
+        match self.effective_theme {
+            egui::Theme::Light => Palette::light(),
+            egui::Theme::Dark => Palette::dark(),
         }
     }
 
     /// Áp dụng bảng màu + kiểu widget cho cả hai chế độ sáng/tối.
     fn apply_theme(&self, ctx: egui::Context) {
         ctx.set_theme(match self.theme {
-            ThemeMode::Light => egui::Theme::Light,
-            ThemeMode::Dark => egui::Theme::Dark,
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+            ThemeMode::System => egui::ThemePreference::System,
         });
         ctx.style_mut_of(egui::Theme::Light, |s| {
             apply_style(s, &Palette::light());
@@ -443,6 +535,22 @@ impl App {
         ctx.style_mut_of(egui::Theme::Dark, |s| {
             apply_style(s, &Palette::dark());
         });
+        let reduce = self.settings.reduce_motion;
+        ctx.all_styles_mut(|s| apply_motion(s, reduce));
+    }
+
+    /// Bật/tắt "Giảm hiệu ứng chuyển động".
+    fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
+        self.settings.reduce_motion = reduce;
+        let _ = self.settings.save();
+        ctx.all_styles_mut(|s| apply_motion(s, reduce));
+    }
+
+    /// Đổi cỡ giao diện.
+    fn set_ui_scale(&mut self, scale: UiScale, ctx: egui::Context) {
+        self.settings.ui_scale = scale;
+        let _ = self.settings.save();
+        ctx.set_zoom_factor(scale.zoom_factor());
     }
 
     fn set_theme(&mut self, theme: ThemeMode, ctx: egui::Context) {
@@ -1113,15 +1221,18 @@ impl App {
                             }
                         };
 
+                        // Màu nút chuyển dần sang cam khi panel Cài đặt mở.
+                        let open_t = ui.ctx().animate_bool_with_time(
+                            egui::Id::unique("settings_gear_anim"),
+                            self.show_settings,
+                            motion_time(ui, MOTION_TIME),
+                        );
                         let gear = egui::Button::new(
                             RichText::new("⚙  Cài đặt")
-                                .color(if self.show_settings { pal.accent } else { pal.fg }),
+                                .color(pal.fg.lerp_to_gamma(pal.accent, open_t)),
                         )
                         .fill(pal.card_bg)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if self.show_settings { pal.accent } else { pal.border },
-                        ));
+                        .stroke(Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)));
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
                         }
@@ -1331,7 +1442,11 @@ impl App {
             );
 
             let fetching = self.fetching.load(Ordering::Relaxed);
-            let spinner_w = if fetching { 24.0 + ui.spacing().item_spacing.x } else { 0.0 };
+            let spinner_w = if fetching && motion_enabled(ui) {
+                24.0 + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
             // Nhãn "Đang lấy…" để không nhầm với đang tải video.
             let button = egui::Button::new(
                 RichText::new(if fetching { "Đang lấy…" } else { "Lấy thông tin" })
@@ -1346,7 +1461,7 @@ impl App {
             }
 
             if fetching {
-                ui.spinner();
+                spinner(ui);
             }
         });
 
@@ -1359,32 +1474,37 @@ impl App {
         );
 
         // Thông báo dạng "pill" có nền nhạt, dễ nhìn hơn dòng chữ trơn.
-        if let Some((text, is_error)) = self.notice.get() {
+        if let Some((text, is_error, seq)) = self.notice.get() {
             let (fg, bg) = if is_error {
                 (pal.error, pal.error_soft)
             } else {
                 (pal.success, pal.success_soft)
             };
-            egui::Frame::new()
-                .fill(bg)
-                .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if is_error { "!" } else { "✓" })
-                                .bold_font()
-                                .color(fg),
-                        );
-                        ui.label(RichText::new(text).color(fg).size(SIZE_SECONDARY));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if close_button(ui, 22.0, pal).on_hover_text("Ẩn thông báo").clicked() {
-                                self.notice.clear();
-                            }
+            // Thông báo mới hiện ra bằng hiệu ứng mờ dần.
+            let t = appear_progress(ui, egui::Id::unique(("notice_appear", seq)), 0.25);
+            ui.scope(|ui| {
+                ui.multiply_opacity(t);
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if is_error { "!" } else { "✓" })
+                                    .bold_font()
+                                    .color(fg),
+                            );
+                            ui.label(RichText::new(text).color(fg).size(SIZE_SECONDARY));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if close_button(ui, 22.0, pal).on_hover_text("Ẩn thông báo").clicked() {
+                                    self.notice.clear();
+                                }
+                            });
                         });
                     });
-                });
+            });
         }
 
         if fetch_clicked || self.pending_fetch {
@@ -1485,7 +1605,16 @@ impl App {
                 let mut actions = CardActions::default();
 
                 for (idx, card) in cards.iter().enumerate() {
-                    self.render_card(ui, idx, card, show_checkbox, pal, &mut actions);
+                    // Thẻ mới mờ dần hiện ra và trượt nhẹ lên vị trí. Khoảng trống
+                    // phía trên + phía dưới luôn bằng nhau nên các thẻ khác đứng yên.
+                    let t = appear_progress(ui, egui::Id::unique(("card_appear", card.uid)), 0.3);
+                    let rise = ((1.0 - t) * CARD_RISE).round();
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(t);
+                        ui.add_space(rise);
+                        self.render_card(ui, idx, card, show_checkbox, pal, &mut actions);
+                    });
+                    ui.add_space(CARD_RISE - rise);
                 }
 
                 // Thanh công cụ danh sách — chỉ hiện khi có nhiều hơn một video.
@@ -1605,7 +1734,9 @@ impl App {
 
     /// Màn hình trống: hướng dẫn 3 bước + các trang hỗ trợ.
     fn empty_state(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.add_space(28.0);
+        let t = appear_progress(ui, egui::Id::unique("empty_state_appear"), 0.4);
+        ui.multiply_opacity(t);
+        ui.add_space(28.0 + (1.0 - t) * 10.0);
         ui.vertical_centered(|ui| {
             // Biểu tượng lớn trong vòng tròn nhạt.
             let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
@@ -1651,7 +1782,7 @@ impl App {
             if self.fetching.load(Ordering::Relaxed) {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    spinner(ui);
                     ui.label(
                         RichText::new("Đang lấy thông tin…")
                             .size(SIZE_SECONDARY)
@@ -1714,7 +1845,16 @@ impl App {
                             let image = egui::Image::from_bytes(uri, bytes)
                                 .fit_to_exact_size(THUMB_SIZE)
                                 .corner_radius(6.0);
-                            ui.add(image);
+                            // Ảnh vừa tải về mờ dần hiện ra thay cho khung chờ.
+                            let t = appear_progress(
+                                ui,
+                                egui::Id::unique(("thumb_appear", card.uid)),
+                                0.3,
+                            );
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(t);
+                                ui.add(image);
+                            });
                         }
                         None => {
                             // Khung placeholder phải đúng kích thước thumbnail.
@@ -1723,7 +1863,16 @@ impl App {
                             // ~0 px và làm chữ vỡ từng ký tự.
                             let (rect, _) =
                                 ui.allocate_exact_size(THUMB_SIZE, egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 6.0, pal.bg);
+                            // Khi đang lấy thông tin, khung chờ "thở" nhẹ (skeleton).
+                            let fill = if card.state == CardState::Loading && motion_enabled(ui) {
+                                let time = ui.input(|i| i.time);
+                                let pulse = ((time * 2.5).sin() * 0.5 + 0.5) as f32;
+                                ui.ctx().request_repaint();
+                                pal.bg.lerp_to_gamma(pal.border, pulse * 0.8)
+                            } else {
+                                pal.bg
+                            };
+                            ui.painter().rect_filled(rect, 6.0, fill);
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
@@ -1743,6 +1892,19 @@ impl App {
 
                     ui.vertical(|ui| {
                         ui.set_min_width(ui.available_width());
+                        // Đổi trạng thái (đang lấy → sẵn sàng / lỗi) thì nội dung
+                        // mờ dần hiện ra thay vì nhảy đột ngột.
+                        let state_key = match card.state {
+                            CardState::Loading => 0u8,
+                            CardState::Ready => 1,
+                            CardState::InfoError(_) => 2,
+                        };
+                        let t = appear_progress(
+                            ui,
+                            egui::Id::unique(("card_state", card.uid, state_key)),
+                            0.25,
+                        );
+                        ui.multiply_opacity(t);
 
                         match &card.state {
                             CardState::Loading => {
@@ -1856,8 +2018,6 @@ impl App {
                     });
                 });
             });
-
-        ui.add_space(6.0);
     }
 
     /// Khu vực trạng thái tải của một thẻ (thanh tiến trình + nút).
@@ -1897,94 +2057,114 @@ impl App {
             return;
         };
 
-        match job.status {
-            JobStatus::Done => {
-                egui::Frame::new()
-                    .fill(pal.success_soft)
-                    .stroke(Stroke::new(1.0, pal.success.gamma_multiply(0.35)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("✓").bold_font().color(pal.success));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(job.filename.clone().unwrap_or_default())
-                                        .color(pal.success)
-                                        .size(SIZE_SECONDARY),
-                                )
-                                .truncate(),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Mở thư mục").clicked() {
-                                if let Some(p) = &job.path {
-                                    actions.reveal = Some(p.clone());
+        // Mỗi khi chuyển giai đoạn (đang tải → xong / lỗi / huỷ) thì phần
+        // trạng thái mới mờ dần hiện ra.
+        let phase = match job.status {
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging => 0u8,
+            JobStatus::Done => 1,
+            JobStatus::Error => 2,
+            JobStatus::Cancelled => 3,
+        };
+        let t = appear_progress(ui, egui::Id::unique(("job_phase", &job_id, phase)), 0.25);
+        ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            match job.status {
+                JobStatus::Done => {
+                    egui::Frame::new()
+                        .fill(pal.success_soft)
+                        .stroke(Stroke::new(1.0, pal.success.gamma_multiply(0.35)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("✓").bold_font().color(pal.success));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(job.filename.clone().unwrap_or_default())
+                                            .color(pal.success)
+                                            .size(SIZE_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Mở thư mục").clicked() {
+                                    if let Some(p) = &job.path {
+                                        actions.reveal = Some(p.clone());
+                                    }
                                 }
-                            }
-                            if ui.small_button("Lưu thành…").clicked() {
-                                if let Some(p) = &job.path {
-                                    actions.save_as = Some((
-                                        p.clone(),
-                                        job.filename.clone().unwrap_or_default(),
-                                    ));
+                                if ui.small_button("Lưu thành…").clicked() {
+                                    if let Some(p) = &job.path {
+                                        actions.save_as = Some((
+                                            p.clone(),
+                                            job.filename.clone().unwrap_or_default(),
+                                        ));
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-            }
-            JobStatus::Error => {
-                ui.label(
-                    RichText::new(job.error.clone().unwrap_or_default())
-                        .color(pal.error)
-                        .size(SIZE_SECONDARY),
-                );
-                if ui.small_button("Thử lại").clicked() {
-                    actions.start = Some((
-                        card.url.clone(),
-                        card.title.clone(),
-                        card.selected.clone(),
-                    ));
                 }
-            }
-            JobStatus::Cancelled => {
-                ui.horizontal(|ui| {
+                JobStatus::Error => {
                     ui.label(
-                        RichText::new("Đã hủy").color(pal.muted).size(SIZE_SECONDARY),
+                        RichText::new(job.error.clone().unwrap_or_default())
+                            .color(pal.error)
+                            .size(SIZE_SECONDARY),
                     );
-                    if ui.small_button("Tải lại").clicked() {
+                    if ui.small_button("Thử lại").clicked() {
                         actions.start = Some((
                             card.url.clone(),
                             card.title.clone(),
                             card.selected.clone(),
                         ));
                     }
-                });
-            }
-            _ => {
-                // Thanh tiến trình nằm trên một dòng riêng, dòng trạng thái và
-                // nút Hủy nằm dưới — tránh thanh chen chung hàng với nút.
-                let pct = (job.percent / 100.0).clamp(0.0, 1.0);
-                let mut bar = egui::ProgressBar::new(pct)
-                    .fill(pal.accent)
-                    .desired_height(16.0)
-                    .show_percentage();
-                if job.total == 0 {
-                    bar = bar.animate(true);
                 }
-                ui.add(bar);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(status_line(&job)).color(pal.muted).size(SIZE_SECONDARY));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Hủy").clicked() {
-                            actions.cancel = Some(job_id.clone());
+                JobStatus::Cancelled => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Đã hủy").color(pal.muted).size(SIZE_SECONDARY),
+                        );
+                        if ui.small_button("Tải lại").clicked() {
+                            actions.start = Some((
+                                card.url.clone(),
+                                card.title.clone(),
+                                card.selected.clone(),
+                            ));
                         }
                     });
-                });
+                }
+                _ => {
+                    // Thanh tiến trình nằm trên một dòng riêng, dòng trạng thái và
+                    // nút Hủy nằm dưới — tránh thanh chen chung hàng với nút.
+                    //
+                    // yt-dlp báo tiến trình theo từng nấc; làm mượt để thanh chạy
+                    // đều thay vì giật cục mỗi lần cập nhật.
+                    let pct = (job.percent / 100.0).clamp(0.0, 1.0);
+                    let shown = ui.ctx().animate_value_with_time(
+                        egui::Id::unique(("job_pct", &job_id)),
+                        pct,
+                        motion_time(ui, 0.35),
+                    );
+                    let mut bar = egui::ProgressBar::new(shown)
+                        .fill(pal.accent)
+                        .desired_height(16.0)
+                        .show_percentage();
+                    if job.total == 0 {
+                        bar = bar.animate(motion_enabled(ui));
+                    }
+                    ui.add(bar);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(status_line(&job)).color(pal.muted).size(SIZE_SECONDARY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Hủy").clicked() {
+                                actions.cancel = Some(job_id.clone());
+                            }
+                        });
+                    });
+                }
             }
-        }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -2061,7 +2241,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             if matches!(status, ToolStatus::Unknown) {
-                ui.spinner();
+                spinner(ui);
             }
             ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
         });
@@ -2075,15 +2255,21 @@ impl App {
         match &status {
             ToolStatus::Unknown => {}
             ToolStatus::Working(done, total) => {
-                let mut bar = egui::ProgressBar::new(if *total > 0 {
+                let pct = if *total > 0 {
                     (*done as f32 / *total as f32).clamp(0.0, 1.0)
                 } else {
                     0.0
-                })
-                .fill(pal.accent)
-                .desired_height(8.0);
+                };
+                let shown = ui.ctx().animate_value_with_time(
+                    egui::Id::unique(("tool_pct", name)),
+                    pct,
+                    motion_time(ui, 0.35),
+                );
+                let mut bar = egui::ProgressBar::new(shown)
+                    .fill(pal.accent)
+                    .desired_height(8.0);
                 if *total == 0 {
-                    bar = bar.animate(true);
+                    bar = bar.animate(motion_enabled(ui));
                 }
                 ui.add(bar);
             }
@@ -2103,7 +2289,7 @@ impl App {
                 ui.horizontal(|ui| match &update {
                     UpdateCheck::Checking => {
                         ui.add_enabled(false, secondary_button("Đang kiểm tra…", pal));
-                        ui.spinner();
+                        spinner(ui);
                     }
                     UpdateCheck::Available(v) => {
                         if ui.add(primary_button(&format!("Cập nhật lên {v}"), pal)).clicked() {
@@ -2181,7 +2367,73 @@ impl App {
                 let mut changed = false;
                 let mut tools_changed = false;
 
+                // --- Cài đặt chung ---
+                egui::CollapsingHeader::new(
+                    RichText::new("Cài đặt chung").bold_font().color(pal.fg),
+                )
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Giao diện").color(pal.fg).size(SIZE_SECONDARY));
+                    let current_theme = self.theme;
+                    let mut new_theme = None;
+                    egui::ComboBox::from_id_salt("theme")
+                        .selected_text(current_theme.label())
+                        .show_ui(ui, |ui| {
+                            for t in ThemeMode::all() {
+                                if ui.selectable_label(t == current_theme, t.label()).clicked() {
+                                    new_theme = Some(t);
+                                }
+                            }
+                        });
+                    if let Some(t) = new_theme {
+                        self.set_theme(t, ui.ctx().clone());
+                    }
+                    if self.theme == ThemeMode::System {
+                        ui.label(
+                            RichText::new("Tự đổi sáng/tối theo cài đặt của Windows.")
+                                .color(pal.muted)
+                                .size(SIZE_SECONDARY),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Cỡ chữ và nút").color(pal.fg).size(SIZE_SECONDARY),
+                    );
+                    let current_scale = self.settings.ui_scale;
+                    let mut new_scale = None;
+                    egui::ComboBox::from_id_salt("ui_scale")
+                        .selected_text(current_scale.label())
+                        .show_ui(ui, |ui| {
+                            for sc in UiScale::all() {
+                                if ui.selectable_label(sc == current_scale, sc.label()).clicked() {
+                                    new_scale = Some(sc);
+                                }
+                            }
+                        });
+                    if let Some(sc) = new_scale {
+                        self.set_ui_scale(sc, ui.ctx().clone());
+                    }
+
+                    ui.add_space(10.0);
+                    let mut reduce = self.settings.reduce_motion;
+                    if ui
+                        .checkbox(&mut reduce, "Giảm hiệu ứng chuyển động")
+                        .changed()
+                    {
+                        self.set_reduce_motion(reduce, ui.ctx().clone());
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ — giao diện đổi ngay lập tức.",
+                        )
+                        .color(pal.muted)
+                        .size(SIZE_SECONDARY),
+                    );
+                });
+
                 // --- Tải video về ---
+                ui.add_space(6.0);
                 egui::CollapsingHeader::new(
                     RichText::new("Tải video về").bold_font().color(pal.fg),
                 )
@@ -2327,25 +2579,6 @@ impl App {
                         .color(pal.muted)
                         .size(SIZE_SECONDARY),
                     );
-
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Giao diện").color(pal.fg).size(SIZE_SECONDARY),
-                    );
-                    let current_theme = self.theme;
-                    let mut new_theme = None;
-                    egui::ComboBox::from_id_salt("theme")
-                        .selected_text(current_theme.label())
-                        .show_ui(ui, |ui| {
-                            for t in ThemeMode::all() {
-                                if ui.selectable_label(t == current_theme, t.label()).clicked() {
-                                    new_theme = Some(t);
-                                }
-                            }
-                        });
-                    if let Some(t) = new_theme {
-                        self.set_theme(t, ui.ctx().clone());
-                    }
                 });
 
                 // --- Phụ đề và thông tin đi kèm ---
@@ -2957,6 +3190,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Yêu cầu vẽ lại định kỳ để tiến trình tải và ảnh thumbnail tự cập nhật.
         ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+        // "Theo hệ thống": giao diện thực tế có thể đổi bất cứ lúc nào.
+        self.effective_theme = ui.ctx().theme();
 
         // Esc đóng panel Cài đặt.
         if self.show_settings
@@ -2968,12 +3203,16 @@ impl eframe::App for App {
         self.top_panel(ui);
         self.bottom_panel(ui);
 
-        if self.show_settings {
-            egui::Panel::right("settings")
-                .exact_size(320.0)
-                .resizable(false)
-                .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
-                .show(ui, |ui| self.side_panel(ui));
+        // Panel Cài đặt trượt vào/ra từ mép phải (tức thì khi giảm hiệu ứng).
+        let mut settings_open = self.show_settings;
+        egui::Panel::right("settings")
+            .exact_size(320.0)
+            .resizable(false)
+            .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
+            .show_collapsible(ui, &mut settings_open, |ui| self.side_panel(ui));
+        // Nút đóng trong panel có thể đã đổi `show_settings` trong lúc vẽ.
+        if !settings_open {
+            self.show_settings = false;
         }
 
         self.central_panel(ui);
@@ -3042,14 +3281,14 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
 /// bầu dục trông rất kỳ).
 fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let hot = hover_progress(ui, &resp);
     if ui.is_rect_visible(rect) {
-        let hot = resp.hovered() || resp.has_focus();
-        if hot {
+        if hot > 0.0 {
             // Nền bán trong suốt để hợp với mọi nền (thẻ, thông báo, panel).
             ui.painter()
-                .rect_filled(rect, 6.0, pal.muted.gamma_multiply(0.16));
+                .rect_filled(rect, 6.0, pal.muted.gamma_multiply(0.16 * hot));
         }
-        let color = if hot { pal.fg } else { pal.muted };
+        let color = pal.muted.lerp_to_gamma(pal.fg, hot);
         let c = rect.center();
         let r = (size * 0.18).round();
         let stroke = Stroke::new(1.6, color);
@@ -3112,6 +3351,10 @@ fn segmented_toggle(
     ];
     let half = rect.width() / 2.0;
     let mut changed = false;
+
+    // Bắt sự kiện trước rồi mới vẽ, để khối nền trượt theo lựa chọn mới ngay
+    // trong khung hình bấm chuột.
+    let mut segments = Vec::with_capacity(2);
     for (i, (value, label, tip)) in options.into_iter().enumerate() {
         let seg = egui::Rect::from_min_size(
             rect.min + Vec2::new(half * i as f32, 0.0),
@@ -3125,35 +3368,42 @@ fn segmented_toggle(
             *mode = value;
             changed = true;
         }
-        let selected = *mode == value;
-        if selected {
-            // Chỉ bo góc phía ngoài để hai nửa khớp liền nhau.
-            let corners = if i == 0 {
-                egui::CornerRadius {
-                    nw: radius,
-                    sw: radius,
-                    ne: 0,
-                    se: 0,
-                }
-            } else {
-                egui::CornerRadius {
-                    nw: 0,
-                    sw: 0,
-                    ne: radius,
-                    se: radius,
-                }
-            };
-            painter.rect_filled(seg, corners, pal.strong_bg);
-        } else if resp.hovered() {
-            painter.rect_filled(seg.shrink(3.0), 6, pal.chip_bg);
+        segments.push((seg, value, label, resp));
+    }
+
+    // Khối nền đậm trượt giữa hai nửa: 0.0 = MP4, 1.0 = âm thanh.
+    let target = if *mode == FormatMode::Video { 0.0 } else { 1.0 };
+    let pos = ui.ctx().animate_value_with_time(
+        ui.scope_id().with("format_toggle_slide"),
+        target,
+        motion_time(ui, 0.2),
+    );
+    let pos = egui::emath::easing::cubic_in_out(pos.clamp(0.0, 1.0));
+    let thumb = egui::Rect::from_min_size(
+        rect.min + Vec2::new(half * pos, 0.0),
+        Vec2::new(half, rect.height()),
+    );
+    // Chỉ bo góc phía ngoài để hai nửa khớp liền nhau; góc chuyển dần khi trượt.
+    let outer = |t: f32| (radius as f32 * t).round() as u8;
+    let corners = egui::CornerRadius {
+        nw: outer(1.0 - pos),
+        sw: outer(1.0 - pos),
+        ne: outer(pos),
+        se: outer(pos),
+    };
+
+    for (i, (seg, _value, label, resp)) in segments.into_iter().enumerate() {
+        // Mức "đang được chọn" của nửa này, theo vị trí khối nền.
+        let selected_t = if i == 0 { 1.0 - pos } else { pos };
+        let hover = hover_progress(ui, &resp) * (1.0 - selected_t);
+        if hover > 0.0 {
+            painter.rect_filled(seg.shrink(3.0), 6, pal.chip_bg.gamma_multiply(hover));
         }
-        let color = if selected {
-            pal.strong_fg
-        } else if resp.hovered() {
-            pal.fg
-        } else {
-            pal.muted
-        };
+        if i == 0 {
+            painter.rect_filled(thumb, corners, pal.strong_bg);
+        }
+        let idle = pal.muted.lerp_to_gamma(pal.fg, hover);
+        let color = idle.lerp_to_gamma(pal.strong_fg, selected_t);
         painter.text(
             seg.center(),
             egui::Align2::CENTER_CENTER,
@@ -3225,11 +3475,14 @@ fn chip_flow(ui: &mut egui::Ui, items: &[(String, bool)], pal: &Palette) -> Opti
     let mut clicked = None;
 
     for (i, (label, selected)) in items.iter().enumerate() {
-        let color = if *selected {
-            pal.chip_selected_fg
-        } else {
-            pal.chip_fg
-        };
+        let chip_id = ui.scope_id().with(("quality_chip", i));
+        // Mức "được chọn" chuyển dần để màu chip đổi mượt khi bấm.
+        let sel = ui.ctx().animate_bool_with_time(
+            chip_id.with("selected_anim"),
+            *selected,
+            motion_time(ui, 0.15),
+        );
+        let color = pal.chip_fg.lerp_to_gamma(pal.chip_selected_fg, sel);
         let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), color);
         let size = galley.size() + pad * 2.0;
 
@@ -3241,22 +3494,19 @@ fn chip_flow(ui: &mut egui::Ui, items: &[(String, bool)], pal: &Palette) -> Opti
         }
 
         let rect = egui::Rect::from_min_size(origin + egui::vec2(x, y), size);
-        let response =
-            ui.interact(rect, ui.scope_id().with(("quality_chip", i)), egui::Sense::click());
+        let response = ui
+            .interact(rect, chip_id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.clicked() {
             clicked = Some(i);
         }
+        let hover = hover_progress(ui, &response);
         if ui.is_rect_visible(rect) {
-            let bg = if *selected {
-                pal.chip_selected_bg
-            } else {
-                pal.chip_bg
-            };
-            let border = if *selected {
-                pal.chip_selected_border
-            } else {
-                pal.chip_border
-            };
+            let bg = pal.chip_bg.lerp_to_gamma(pal.chip_selected_bg, sel);
+            // Rê chuột vào chip chưa chọn: viền ấm dần lên màu nhấn.
+            let border = pal
+                .chip_border
+                .lerp_to_gamma(pal.chip_selected_border, sel.max(hover * 0.6));
             ui.painter().rect(
                 rect,
                 10.0,
