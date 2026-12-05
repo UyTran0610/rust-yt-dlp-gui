@@ -3120,6 +3120,8 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.text_styles.insert(TextStyle::Small, FontId::new(12.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
     style.visuals.hyperlink_color = pal.accent;
+    // Con trỏ bàn tay khi rê lên nút (egui mặc định không đổi).
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     // Nền chọn nhạt + chữ chọn vẫn đọc được (trước đây nền và chữ cùng màu cam
     // nên khi bôi đen chữ sẽ bị che hoàn toàn).
     style.visuals.selection.bg_fill = pal.accent_soft;
