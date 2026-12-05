@@ -2373,7 +2373,7 @@ impl App {
                 )
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Giao diện").color(pal.fg).size(SIZE_SECONDARY));
+                    setting_label(ui, "Giao diện", &pal);
                     let current_theme = self.theme;
                     let mut new_theme = None;
                     egui::ComboBox::from_id_salt("theme")
@@ -2389,17 +2389,10 @@ impl App {
                         self.set_theme(t, ui.ctx().clone());
                     }
                     if self.theme == ThemeMode::System {
-                        ui.label(
-                            RichText::new("Tự đổi sáng/tối theo cài đặt của Windows.")
-                                .color(pal.muted)
-                                .size(SIZE_SECONDARY),
-                        );
+                        setting_hint(ui, "Tự đổi sáng/tối theo cài đặt của Windows.", &pal);
                     }
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Cỡ chữ và nút").color(pal.fg).size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Cỡ chữ và nút", &pal);
                     let current_scale = self.settings.ui_scale;
                     let mut new_scale = None;
                     egui::ComboBox::from_id_salt("ui_scale")
@@ -2420,12 +2413,10 @@ impl App {
                     if checkbox(ui, &mut reduce, "Giảm hiệu ứng chuyển động", &pal).changed() {
                         self.set_reduce_motion(reduce, ui.ctx().clone());
                     }
-                    ui.label(
-                        RichText::new(
-                            "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ — giao diện đổi ngay lập tức.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ — giao diện đổi ngay lập tức.",
+                        &pal,
                     );
                 });
 
@@ -2436,7 +2427,7 @@ impl App {
                 )
                 .default_open(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Lưu file vào").color(pal.fg).size(SIZE_SECONDARY));
+                    setting_label(ui, "Lưu file vào", &pal);
                     path_line(ui, &self.output_dir, &pal);
                     ui.horizontal(|ui| {
                         if ui.button("Chọn thư mục…").clicked() {
@@ -2455,12 +2446,7 @@ impl App {
                         }
                     });
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Khi link là playlist hoặc kênh")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Khi link là playlist hoặc kênh", &pal);
                     let current_playlist = self.settings.playlist_mode;
                     let mut new_playlist = None;
                     egui::ComboBox::from_id_salt("playlist_mode")
@@ -2479,20 +2465,13 @@ impl App {
                         self.settings.playlist_mode = m;
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Tự động: link video tải một video, link playlist/kênh tải cả danh sách.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Tự động: link video tải một video, link playlist/kênh tải cả danh sách.",
+                        &pal,
                     );
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Định dạng âm thanh (khi tải MP3)")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Định dạng âm thanh (khi tải MP3)", &pal);
                     let current_audio = self.settings.audio_format;
                     let mut new_audio = None;
                     egui::ComboBox::from_id_salt("audio_format")
@@ -2514,12 +2493,7 @@ impl App {
 
                     // Chất lượng chỉ có ý nghĩa với MP3.
                     if self.settings.audio_format == AudioFormat::Mp3 {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Chất lượng MP3")
-                                .color(pal.fg)
-                                .size(SIZE_SECONDARY),
-                        );
+                        setting_label(ui, "Chất lượng MP3", &pal);
                         let current_quality = self.settings.mp3_quality;
                         let mut new_quality = None;
                         egui::ComboBox::from_id_salt("mp3_quality")
@@ -2539,18 +2513,9 @@ impl App {
                             changed = true;
                         }
                     }
-                    ui.label(
-                        RichText::new("Chỉ dùng khi bấm nút tải MP3.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Chỉ dùng khi bấm nút tải MP3.", &pal);
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Chất lượng hình ảnh")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Chất lượng hình ảnh", &pal);
                     let current_codec = self.settings.video_codec;
                     let mut new_codec = None;
                     egui::ComboBox::from_id_salt("video_codec")
@@ -2569,12 +2534,10 @@ impl App {
                         self.settings.video_codec = c;
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Chọn \"Ưu tiên tương thích\" nếu video không mở được trên TV hoặc điện thoại cũ.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Chọn \"Ưu tiên tương thích\" nếu video không mở được trên TV hoặc điện thoại cũ.",
+                        &pal,
                     );
                 });
 
@@ -2624,41 +2587,23 @@ impl App {
                         changed = true;
                     }
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Ngôn ngữ phụ đề")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Ngôn ngữ phụ đề", &pal);
                     let mut langs = self.settings.subtitle_langs.clone().unwrap_or_default();
                     if text_field(ui, &mut langs, "vi,en.*", &pal).changed() {
                         self.settings.subtitle_langs = Some(langs);
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để trống sẽ lấy tiếng Việt và tiếng Anh.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Để trống sẽ lấy tiếng Việt và tiếng Anh.", &pal);
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Chuyển phụ đề sang định dạng")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Chuyển phụ đề sang định dạng", &pal);
                     let mut convert = self.settings.convert_subs.clone().unwrap_or_default();
                     if text_field(ui, &mut convert, "srt", &pal).changed() {
                         self.settings.convert_subs = Some(convert);
                         changed = true;
                     }
 
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Thông tin đi kèm")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Thông tin đi kèm").bold_font().color(pal.fg));
                     let mut embed_thumb = self.settings.embed_thumbnail;
                     if checkbox(
                         ui,
@@ -2701,11 +2646,7 @@ impl App {
                 )
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Cách xử lý")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Cách xử lý", &pal);
                     let current_sb = self.settings.sponsorblock;
                     let mut new_sb = None;
                     egui::ComboBox::from_id_salt("sponsorblock")
@@ -2724,20 +2665,13 @@ impl App {
                         self.settings.sponsorblock = m;
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Tự động bỏ hoặc đánh dấu đoạn quảng cáo trong video. Cần ffmpeg.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Tự động bỏ hoặc đánh dấu đoạn quảng cáo trong video. Cần ffmpeg.",
+                        &pal,
                     );
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Loại đoạn cần xử lý")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Loại đoạn cần xử lý", &pal);
                     let mut cats = self
                         .settings
                         .sponsorblock_categories
@@ -2747,10 +2681,10 @@ impl App {
                         self.settings.sponsorblock_categories = Some(cats);
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để trống nếu không rõ (mặc định chỉ bỏ đoạn tài trợ chính).")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Để trống nếu không rõ (mặc định chỉ bỏ đoạn tài trợ chính).",
+                        &pal,
                     );
                 });
 
@@ -2760,11 +2694,7 @@ impl App {
                 )
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Video cần đăng nhập")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Video cần đăng nhập", &pal);
                     let current_cookie = self.settings.cookie_source;
                     let mut new_cookie = None;
                     egui::ComboBox::from_id_salt("cookie_source")
@@ -2783,13 +2713,11 @@ impl App {
                         self.settings.cookie_source = c;
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Chọn trình duyệt bạn đang đăng nhập. Nếu Chrome/Edge báo khoá, \
-                             hãy dùng file cookies.txt bên dưới.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Chọn trình duyệt bạn đang đăng nhập. Nếu Chrome/Edge báo khoá, \
+                         hãy dùng file cookies.txt bên dưới.",
+                        &pal,
                     );
                     ui.add_space(4.0);
                     let mut cookies_file = self.settings.cookies_file.clone().unwrap_or_default();
@@ -2798,12 +2726,7 @@ impl App {
                         changed = true;
                     }
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Mẫu tên file")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Mẫu tên file", &pal);
                     // Để trống = dùng mẫu mặc định. Trước đây ô luôn điền sẵn mẫu mặc
                     // định nên không phân biệt được với giá trị người dùng nhập.
                     let mut template = self.settings.filename_template.clone().unwrap_or_default();
@@ -2824,62 +2747,41 @@ impl App {
                         self.settings.filename_template = Some(template.clone());
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s, %(ext)s.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s, %(ext)s.",
+                        &pal,
                     );
 
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Proxy").color(pal.fg).size(SIZE_SECONDARY));
+                    setting_label(ui, "Proxy", &pal);
                     let mut proxy = self.settings.proxy.clone().unwrap_or_default();
                     if text_field(ui, &mut proxy, "socks5://127.0.0.1:1080", &pal).changed() {
                         self.settings.proxy = Some(proxy.clone());
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Chỉ điền khi mạng cần proxy. Để trống nếu không rõ.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Chỉ điền khi mạng cần proxy. Để trống nếu không rõ.",
+                        &pal,
                     );
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Giới hạn tốc độ (MB/giây)")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Giới hạn tốc độ (MB/giây)", &pal);
                     let mut rate = self.settings.rate_limit.clone().unwrap_or_default();
                     if text_field(ui, &mut rate, "2M = 2 MB/giây", &pal).changed() {
                         self.settings.rate_limit = Some(rate.clone());
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để trống = không giới hạn.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Để trống = không giới hạn.", &pal);
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Chỉ tải một đoạn")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Chỉ tải một đoạn", &pal);
                     let mut sections = self.settings.download_sections.clone().unwrap_or_default();
                     if text_field(ui, &mut sections, "*01:20-03:45", &pal).changed() {
                         self.settings.download_sections = Some(sections);
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để trống = tải cả video.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Để trống = tải cả video.", &pal);
 
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                     let mut split = self.settings.split_chapters;
                     if checkbox(ui, &mut split, "Tách video thành nhiều file theo chapter", &pal)
                         .changed()
@@ -2888,12 +2790,7 @@ impl App {
                         changed = true;
                     }
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Số luồng tải song song")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Số luồng tải song song", &pal);
                     const FRAGMENT_OPTIONS: [u32; 5] = [0, 1, 2, 4, 8];
                     let current_frag = self.settings.concurrent_fragments;
                     let mut new_frag = None;
@@ -2919,13 +2816,9 @@ impl App {
                         self.settings.concurrent_fragments = n;
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để Mặc định nếu mạng yếu.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Để Mặc định nếu mạng yếu.", &pal);
 
-                    ui.add_space(4.0);
+                    ui.add_space(10.0);
                     let mut archive = self.settings.download_archive;
                     if checkbox(
                         ui,
@@ -2953,39 +2846,21 @@ impl App {
                         changed = true;
                     }
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Nghỉ giữa các video (giây)")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Nghỉ giữa các video (giây)", &pal);
                     let mut sleep = self.settings.sleep_interval.clone().unwrap_or_default();
                     if text_field(ui, &mut sleep, "5-10", &pal).changed() {
                         self.settings.sleep_interval = Some(sleep);
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Để trống = không nghỉ.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Để trống = không nghỉ.", &pal);
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Bộ lọc video")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Bộ lọc video", &pal);
                     let mut filters = self.settings.match_filters.clone().unwrap_or_default();
                     if text_field(ui, &mut filters, "!is_live", &pal).changed() {
                         self.settings.match_filters = Some(filters);
                         changed = true;
                     }
-                    ui.label(
-                        RichText::new("Cú pháp của yt-dlp. Để trống nếu không rõ.")
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_hint(ui, "Cú pháp của yt-dlp. Để trống nếu không rõ.", &pal);
                 });
 
                 // --- Công cụ & cập nhật ---
@@ -3032,12 +2907,7 @@ impl App {
                         );
                     }
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Bản cập nhật của yt-dlp")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Bản cập nhật của yt-dlp", &pal);
                     let current_channel = self.settings.update_channel;
                     let mut new_channel = None;
                     egui::ComboBox::from_id_salt("update_channel")
@@ -3057,20 +2927,13 @@ impl App {
                         changed = true;
                         tools_changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "Chỉ đổi khi tải YouTube bị lỗi. Bản Thử nghiệm cập nhật hằng ngày.",
-                        )
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    setting_hint(
+                        ui,
+                        "Chỉ đổi khi tải YouTube bị lỗi. Bản Thử nghiệm cập nhật hằng ngày.",
+                        &pal,
                     );
 
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Đường dẫn yt-dlp riêng (để trống = tự tìm)")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Đường dẫn yt-dlp riêng (để trống = tự tìm)", &pal);
                     let mut ytdlp_path = self.settings.ytdlp_path.clone().unwrap_or_default();
                     let resp = text_field(ui, &mut ytdlp_path, "yt-dlp.exe", &pal);
                     if resp.changed() {
@@ -3087,20 +2950,15 @@ impl App {
                     ui.add_space(8.0);
 
                     self.tool_section(ui, Tool::Ffmpeg, &pal);
-                    ui.label(
-                        RichText::new(format!(
+                    setting_hint(
+                        ui,
+                        format!(
                             "Bản cho Windows khoảng {} MB — cần để ghép video và chuyển âm thanh.",
                             ffmpeg::WINDOWS_BUILD_SIZE_MB
-                        ))
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                        ),
+                        &pal,
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Đường dẫn ffmpeg riêng (để trống = tự tìm)")
-                            .color(pal.fg)
-                            .size(SIZE_SECONDARY),
-                    );
+                    setting_label(ui, "Đường dẫn ffmpeg riêng (để trống = tự tìm)", &pal);
                     let mut ffmpeg_path = self.settings.ffmpeg_path.clone().unwrap_or_default();
                     let resp = text_field(ui, &mut ffmpeg_path, "ffmpeg.exe", &pal);
                     if resp.changed() {
@@ -3139,21 +2997,17 @@ impl App {
                         changed = true;
                     }
                     if self.settings.js_runtime == JsRuntimeChoice::None {
-                        ui.label(
-                            RichText::new(
-                                "Đã tắt — video YouTube có thể thiếu định dạng chất lượng cao.",
-                            )
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
+                        setting_hint(
+                            ui,
+                            "Đã tắt — video YouTube có thể thiếu định dạng chất lượng cao.",
+                            &pal,
                         );
                     } else {
                         self.tool_section(ui, Tool::Js, &pal);
-                        ui.label(
-                            RichText::new(
-                                "Giúp tải video YouTube chất lượng cao. Cứ để Tự động.",
-                            )
-                            .color(pal.muted)
-                            .size(SIZE_SECONDARY),
+                        setting_hint(
+                            ui,
+                            "Giúp tải video YouTube chất lượng cao. Cứ để Tự động.",
+                            &pal,
                         );
                     }
                 });
@@ -3437,6 +3291,19 @@ fn segmented_toggle(
 /// Chữ gợi ý (placeholder) mờ, có "VD:" ở đầu để không nhầm với giá trị đã điền.
 fn example_hint(example: &str, pal: &Palette) -> RichText {
     RichText::new(format!("VD: {example}")).color(pal.placeholder)
+}
+
+/// Nhãn của một cài đặt: đậm hơn chú thích và có khoảng thở phía trên để
+/// không dính vào chú thích của cài đặt trước.
+fn setting_label(ui: &mut egui::Ui, text: &str, pal: &Palette) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(text).color(pal.fg).size(13.5).bold_font());
+}
+
+/// Chú thích ngay dưới control của cài đặt: nhỏ, mờ và sát control.
+fn setting_hint(ui: &mut egui::Ui, text: impl Into<String>, pal: &Palette) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).color(pal.muted).size(SIZE_SECONDARY));
 }
 
 /// Hộp kiểm dùng nền sáng thay cho màu tay cầm thanh cuộn
