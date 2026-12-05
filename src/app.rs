@@ -26,7 +26,7 @@ const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2
 /// Số video lấy thông tin song song.
 const FETCH_CONCURRENCY: usize = 4;
 /// Thời lượng hiệu ứng chuẩn của egui (mở/đóng mục, trượt panel Cài đặt).
-const MOTION_TIME: f32 = 0.18;
+const MOTION_TIME: f32 = 0.25;
 /// Khoảng thẻ video trượt lên khi mới xuất hiện (px). Không vượt khoảng cách
 /// giữa hai thẻ (6 px) để thẻ bên dưới không bị xô lệch.
 const CARD_RISE: f32 = 6.0;
@@ -1826,7 +1826,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if show_checkbox {
                         let mut chosen = card.chosen;
-                        if ui.checkbox(&mut chosen, "").changed() {
+                        if checkbox(ui, &mut chosen, "", pal).changed() {
                             actions.toggle_chosen = Some(idx);
                         }
                         ui.add_space(4.0);
@@ -2417,10 +2417,7 @@ impl App {
 
                     ui.add_space(10.0);
                     let mut reduce = self.settings.reduce_motion;
-                    if ui
-                        .checkbox(&mut reduce, "Giảm hiệu ứng chuyển động")
-                        .changed()
-                    {
+                    if checkbox(ui, &mut reduce, "Giảm hiệu ứng chuyển động", &pal).changed() {
                         self.set_reduce_motion(reduce, ui.ctx().clone());
                     }
                     ui.label(
@@ -2591,25 +2588,37 @@ impl App {
                 .default_open(false)
                 .show(ui, |ui| {
                     let mut embed_subs = self.settings.embed_subtitles;
-                    if ui
-                        .checkbox(&mut embed_subs, "Nhúng phụ đề vào video (cần ffmpeg)")
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut embed_subs,
+                        "Nhúng phụ đề vào video (cần ffmpeg)",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.embed_subtitles = embed_subs;
                         changed = true;
                     }
                     let mut separate_subs = self.settings.subtitle_separate;
-                    if ui
-                        .checkbox(&mut separate_subs, "Lưu phụ đề thành file .srt riêng")
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut separate_subs,
+                        "Lưu phụ đề thành file .srt riêng",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.subtitle_separate = separate_subs;
                         changed = true;
                     }
                     let mut auto_subs = self.settings.subtitle_auto;
-                    if ui
-                        .checkbox(&mut auto_subs, "Lấy cả phụ đề tự động của YouTube")
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut auto_subs,
+                        "Lấy cả phụ đề tự động của YouTube",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.subtitle_auto = auto_subs;
                         changed = true;
@@ -2651,27 +2660,31 @@ impl App {
                             .size(SIZE_SECONDARY),
                     );
                     let mut embed_thumb = self.settings.embed_thumbnail;
-                    if ui
-                        .checkbox(&mut embed_thumb, "Dùng ảnh bìa của video (cần ffmpeg)")
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut embed_thumb,
+                        "Dùng ảnh bìa của video (cần ffmpeg)",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.embed_thumbnail = embed_thumb;
                         changed = true;
                     }
                     let mut embed_meta = self.settings.embed_metadata;
-                    if ui
-                        .checkbox(
-                            &mut embed_meta,
-                            "Lưu tên bài, ca sĩ, album vào file âm thanh",
-                        )
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut embed_meta,
+                        "Lưu tên bài, ca sĩ, album vào file âm thanh",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.embed_metadata = embed_meta;
                         changed = true;
                     }
                     let mut embed_chapters = self.settings.embed_chapters;
-                    if ui
-                        .checkbox(&mut embed_chapters, "Giữ các mốc chapter trong file")
+                    if checkbox(ui, &mut embed_chapters, "Giữ các mốc chapter trong file", &pal)
                         .changed()
                     {
                         self.settings.embed_chapters = embed_chapters;
@@ -2868,8 +2881,7 @@ impl App {
 
                     ui.add_space(4.0);
                     let mut split = self.settings.split_chapters;
-                    if ui
-                        .checkbox(&mut split, "Tách video thành nhiều file theo chapter")
+                    if checkbox(ui, &mut split, "Tách video thành nhiều file theo chapter", &pal)
                         .changed()
                     {
                         self.settings.split_chapters = split;
@@ -2915,27 +2927,26 @@ impl App {
 
                     ui.add_space(4.0);
                     let mut archive = self.settings.download_archive;
-                    if ui
-                        .checkbox(
-                            &mut archive,
-                            "Nhớ video đã tải — bỏ qua khi tải lại cùng playlist",
-                        )
-                        .changed()
+                    if checkbox(
+                        ui,
+                        &mut archive,
+                        "Nhớ video đã tải — bỏ qua khi tải lại cùng playlist",
+                        &pal,
+                    )
+                    .changed()
                     {
                         self.settings.download_archive = archive;
                         changed = true;
                     }
                     let mut live_from_start = self.settings.live_from_start;
-                    if ui
-                        .checkbox(&mut live_from_start, "Tải livestream từ đầu buổi phát")
+                    if checkbox(ui, &mut live_from_start, "Tải livestream từ đầu buổi phát", &pal)
                         .changed()
                     {
                         self.settings.live_from_start = live_from_start;
                         changed = true;
                     }
                     let mut wait_for_video = self.settings.wait_for_video;
-                    if ui
-                        .checkbox(&mut wait_for_video, "Chờ tới khi livestream mở màn")
+                    if checkbox(ui, &mut wait_for_video, "Chờ tới khi livestream mở màn", &pal)
                         .changed()
                     {
                         self.settings.wait_for_video = wait_for_video;
@@ -3426,6 +3437,27 @@ fn segmented_toggle(
 /// Chữ gợi ý (placeholder) mờ, có "VD:" ở đầu để không nhầm với giá trị đã điền.
 fn example_hint(example: &str, pal: &Palette) -> RichText {
     RichText::new(format!("VD: {example}")).color(pal.placeholder)
+}
+
+/// Hộp kiểm dùng nền sáng thay cho màu tay cầm thanh cuộn
+/// (`widgets.*.bg_fill`) để không bị xám đậm trên giao diện sáng.
+fn checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+    pal: &Palette,
+) -> egui::Response {
+    ui.scope(|ui| {
+        if !ui.visuals().dark_mode {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.bg_fill = pal.input_bg;
+            widgets.inactive.bg_stroke = Stroke::new(1.0, pal.placeholder);
+            widgets.hovered.bg_fill = pal.chip_bg;
+            widgets.active.bg_fill = pal.border;
+        }
+        ui.checkbox(checked, text)
+    })
+    .inner
 }
 
 /// Ô nhập một dòng.
