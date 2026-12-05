@@ -1382,8 +1382,7 @@ impl App {
         let edit_rect = edit_out.response.rect;
 
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(secondary_button("Dán link", pal))
+            if action_button(ui, "Dán link", pal)
                 .on_hover_text("Dán từ bộ nhớ tạm và tự lấy thông tin")
                 .clicked()
             {
@@ -1393,8 +1392,7 @@ impl App {
                     self.pending_fetch = true;
                 }
             }
-            if ui
-                .add(secondary_button("Xoá hết", pal))
+            if action_button(ui, "Xoá hết", pal)
                 .on_hover_text("Xoá toàn bộ nội dung ô nhập")
                 .clicked()
             {
@@ -1402,8 +1400,7 @@ impl App {
                 self.last_url_input.clear();
                 edit_out.response.request_focus();
             }
-            if ui
-                .add(secondary_button("Nhập từ file .txt", pal))
+            if action_button(ui, "Nhập từ file .txt", pal)
                 .on_hover_text("Thêm danh sách link từ file .txt (mỗi dòng một link)")
                 .clicked()
             {
@@ -1609,7 +1606,12 @@ impl App {
                     // phía trên + phía dưới luôn bằng nhau nên các thẻ khác đứng yên.
                     let t = appear_progress(ui, egui::Id::unique(("card_appear", card.uid)), 0.3);
                     let rise = ((1.0 - t) * CARD_RISE).round();
-                    ui.scope(|ui| {
+                    // Mỗi thẻ phải nằm trong một phạm vi id riêng. `ui.scope` không
+                    // tự sinh id khác nhau cho mỗi lần gọi trong vòng lặp, nên nếu
+                    // không đặt id riêng thì chip chất lượng, nút Tải, nút xoá của
+                    // các thẻ sẽ trùng id — egui chỉ giữ vị trí của thẻ cuối cùng
+                    // và bấm vào thẻ khác sẽ không ăn.
+                    ui.push_id(("card", card.uid), |ui| {
                         ui.multiply_opacity(t);
                         ui.add_space(rise);
                         self.render_card(ui, idx, card, show_checkbox, pal, &mut actions);
@@ -2005,7 +2007,7 @@ impl App {
                                             (format_label(f), active)
                                         })
                                         .collect();
-                                    if let Some(picked) = chip_flow(ui, &items, pal) {
+                                    if let Some(picked) = chip_flow(ui, &items, card.uid, pal) {
                                         actions.select =
                                             Some((idx, card.formats[picked].id.clone()));
                                     }
@@ -3188,6 +3190,50 @@ fn secondary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, pal.border))
 }
 
+/// Nút phụ có hiệu ứng rê chuột: nền và viền chuyển dần sang màu nhấn.
+///
+/// `egui::Button::fill` ghi đè trọn vẹn hiệu ứng hover mặc định của egui
+/// ("fill sẽ ghi đè mọi hiệu ứng khi rê chuột"), nên nút này được vẽ tay để
+/// có được hiệu ứng mượt giống phần chip và nút gạt MP4/MP3. Khi bật "Giảm
+/// hiệu ứng chuyển động" thì màu đổi thẳng, không mềm. Màu chữ không đổi khi
+/// rê chuột, giống chip chất lượng.
+fn action_button(ui: &mut egui::Ui, text: &str, pal: &Palette) -> egui::Response {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(14.0));
+    // Chữ vẽ bằng màu PLACEHOLDER để màu thực do ta chọn lúc vẽ (đổi theo hover).
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let pad = ui.spacing().button_padding;
+    let (rect, resp) =
+        ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::click());
+    let hot = hover_progress(ui, &resp);
+    if ui.is_rect_visible(rect) {
+        // Nhấn xuống thì nền đậm thêm một chút.
+        let pressed = if resp.is_pointer_button_down_on() { 0.5 } else { 0.0 };
+        let bg = pal
+            .card_bg
+            .lerp_to_gamma(pal.accent_soft, hot)
+            .lerp_to_gamma(pal.border, pressed);
+        let border = pal.border.lerp_to_gamma(pal.accent, hot);
+        ui.painter().rect(
+            rect,
+            8.0,
+            bg,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        // Chữ giữ nguyên màu khi rê chuột (giống chip chất lượng).
+        ui.painter()
+            .galley_with_override_text_color(rect.left_top() + pad, galley, pal.fg);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Nút gạt hai lựa chọn liền khối (MP4 | MP3): một khung viền bo góc, mục đang
 /// chọn tô nền đậm. Trả về `true` nếu người dùng đổi lựa chọn.
 fn segmented_toggle(
@@ -3357,8 +3403,24 @@ fn format_label(format: &info::FormatOption) -> String {
     }
 }
 
+/// Khoá duy nhất cho chip chất lượng của một thẻ.
+///
+/// `card_uid` là mã riêng của thẻ (xem [`Card::uid`]). Bắt buộc phải khác nhau
+/// giữa các thẻ: egui lưu vị trí bấm theo id, nên hai chip cùng id ở hai thẻ
+/// khác nhau sẽ chồng lên nhau — chỉ thẻ vẽ sau cùng mới bấm được.
+fn quality_chip_id(scope: egui::Id, card_uid: u64, index: usize) -> egui::Id {
+    scope.with(("quality_chip", card_uid, index))
+}
+
 /// Vẽ một hàng chip tự xuống dòng khi hẹp, trả về chỉ số chip được bấm.
-fn chip_flow(ui: &mut egui::Ui, items: &[(String, bool)], pal: &Palette) -> Option<usize> {
+///
+/// `card_uid` dùng để mỗi chip có id riêng (xem [`quality_chip_id`]).
+fn chip_flow(
+    ui: &mut egui::Ui,
+    items: &[(String, bool)],
+    card_uid: u64,
+    pal: &Palette,
+) -> Option<usize> {
     if items.is_empty() {
         return None;
     }
@@ -3376,7 +3438,7 @@ fn chip_flow(ui: &mut egui::Ui, items: &[(String, bool)], pal: &Palette) -> Opti
     let mut clicked = None;
 
     for (i, (label, selected)) in items.iter().enumerate() {
-        let chip_id = ui.scope_id().with(("quality_chip", i));
+        let chip_id = quality_chip_id(ui.scope_id(), card_uid, i);
         // Mức "được chọn" chuyển dần để màu chip đổi mượt khi bấm.
         let sel = ui.ctx().animate_bool_with_time(
             chip_id.with("selected_anim"),
@@ -3880,5 +3942,102 @@ mod tests {
         assert!(wants_single_video(channel, PlaylistMode::Single));
         // "Luôn bung" → không bao giờ lấy đúng một video.
         assert!(!wants_single_video(watch, PlaylistMode::Full));
+    }
+
+    #[test]
+    fn quality_chip_ids_differ_between_cards() {
+        let scope = egui::Id::unique(("cards", 0u32));
+        // Cùng thẻ, khác chip → khác id.
+        assert_ne!(quality_chip_id(scope, 1, 0), quality_chip_id(scope, 1, 1));
+        // Cùng chip, khác thẻ → khác id (nếu bằng nhau thì các thẻ sẽ tranh
+        // nhau một vị trí bấm trong egui).
+        assert_ne!(quality_chip_id(scope, 1, 0), quality_chip_id(scope, 2, 0));
+    }
+
+    /// Vẽ hai thẻ giống hệt cách app vẽ: mỗi thẻ một phạm vi id riêng, mỗi
+    /// thẻ một chip chất lượng.
+    fn draw_two_cards(
+        ui: &mut egui::Ui,
+        first_chip_rect: &mut egui::Rect,
+        clicked: &mut [bool; 2],
+    ) {
+        for (i, uid) in [1u64, 2].into_iter().enumerate() {
+            ui.push_id(("card", uid), |ui| {
+                ui.vertical(|ui| {
+                    let rect =
+                        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(90.0, 24.0));
+                    if i == 0 {
+                        *first_chip_rect = rect;
+                    }
+                    let resp = ui.interact(
+                        rect,
+                        quality_chip_id(ui.scope_id(), uid, 0),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() {
+                        clicked[i] = true;
+                    }
+                    ui.allocate_space(egui::vec2(90.0, 40.0));
+                });
+            });
+        }
+    }
+
+    /// Chip chất lượng của mỗi thẻ phải bấm độc lập.
+    ///
+    /// egui lưu vị trí bấm theo id, nên hai chip cùng id ở hai thẻ khác nhau sẽ
+    /// chồng lên nhau: chip của thẻ sau "chiếm" vị trí của chip thẻ trước và
+    /// bấm vào thẻ đầu không ăn — đúng triệu chứng "lúc nhấn được, lúc không".
+    #[test]
+    fn quality_chip_click_only_hits_its_own_card() {
+        let ctx = egui::Context::default();
+        let mut first_chip_rect = egui::Rect::NOTHING;
+        let mut clicked = [false; 2];
+
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+
+        // Khung 1: vẽ hai thẻ, nhớ vị trí chip của thẻ đầu.
+        let mut out = ctx.run_ui(input(Vec::new()), |ui| {
+            draw_two_cards(ui, &mut first_chip_rect, &mut clicked)
+        });
+        out.textures_delta.clear();
+
+        let pos = first_chip_rect.center();
+        // Khung 2: nhấn chuột xuống chip của thẻ đầu.
+        let mut out = ctx.run_ui(
+            input(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ]),
+            |ui| draw_two_cards(ui, &mut first_chip_rect, &mut clicked),
+        );
+        out.textures_delta.clear();
+
+        // Khung 3: thả chuột — lúc này chip nhận sự kiện bấm.
+        let mut out = ctx.run_ui(
+            input(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }]),
+            |ui| draw_two_cards(ui, &mut first_chip_rect, &mut clicked),
+        );
+        out.textures_delta.clear();
+
+        assert!(clicked[0], "chip của thẻ đầu phải bấm được");
+        assert!(!clicked[1], "chip của thẻ sau không được bấm theo");
     }
 }
