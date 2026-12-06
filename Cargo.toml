@@ -2,7 +2,7 @@
 name = "rust-yt-dlp-gui"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.95"
 description = "Native GUI downloader for 1000+ sites, powered by yt-dlp"
 license = "MIT"
 

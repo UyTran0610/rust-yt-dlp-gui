@@ -473,6 +473,26 @@ impl JobManager {
             .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned())
     }
 
+    /// Quên một job đã kết thúc (Done/Error/Cancelled) để danh sách job không phình mãi.
+    pub fn forget(&self, id: &str) {
+        let terminal = match self.find(id) {
+            Some(j) => matches!(
+                j.status,
+                JobStatus::Done | JobStatus::Error | JobStatus::Cancelled
+            ),
+            None => true,
+        };
+        if !terminal {
+            return;
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.retain(|j| j.id != id);
+        }
+        if let Ok(mut set) = self.cancelled.lock() {
+            set.remove(id);
+        }
+    }
+
     /// Bắt đầu một phiên tải, trả về id của job.
     ///
     /// Nếu đã có `MAX_CONCURRENT_DOWNLOADS` phiên đang chạy thì phiên mới ở
@@ -529,6 +549,14 @@ impl JobManager {
         }
         if let Ok(mut children) = self.children.lock() {
             if let Some(child) = children.get_mut(id) {
+                // Giết cả cây tiến trình (yt-dlp có thể sinh tiến trình con Python/ffmpeg).
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    let mut cmd = std::process::Command::new("taskkill");
+                    cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+                    crate::proc::hide_console(&mut cmd);
+                    let _ = cmd.spawn();
+                }
                 let _ = child.start_kill();
             }
         }
@@ -748,7 +776,12 @@ async fn run_job(
     }
 
     if ctx.is_cancelled(&id) {
+        // Gỡ child khỏi map (drop sẽ giết do kill_on_drop) và dọn thư mục tạm.
+        if let Ok(mut map) = ctx.children.lock() {
+            map.remove(&id);
+        }
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return;
     }
 
@@ -812,30 +845,28 @@ async fn run_job(
 
     let _ = stderr_task.await;
 
-    // Lấy exit code (child vẫn nằm trong map).
-    let mut exit_ok = false;
-    for _ in 0..40 {
-        let status = {
-            let mut map = match ctx.children.lock() {
-                Ok(m) => m,
-                Err(_) => return,
-            };
-            match map.get_mut(&id) {
-                Some(child) => child.try_wait().ok().flatten(),
-                None => None,
+    // Lấy exit code: lấy child ra khỏi map rồi chờ thật, tối đa 10 giây.
+    let taken_child = ctx
+        .children
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&id));
+    let exit_ok = match taken_child {
+        Some(mut child) => match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            child.wait(),
+        )
+        .await
+        {
+            Ok(Ok(st)) => st.success(),
+            Ok(Err(_)) => false,
+            Err(_) => {
+                let _ = child.start_kill();
+                false
             }
-        };
-        match status {
-            Some(st) => {
-                exit_ok = st.success();
-                break;
-            }
-            None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-        }
-    }
-    if let Ok(mut map) = ctx.children.lock() {
-        map.remove(&id);
-    }
+        },
+        None => false,
+    };
 
     if ctx.is_cancelled(&id) {
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
@@ -893,6 +924,7 @@ async fn run_job(
             j.status = JobStatus::Error;
             j.error = Some(format!("Không tạo được thư mục lưu: {e}"));
         });
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return;
     }
 
@@ -901,6 +933,14 @@ async fn run_job(
     let (media, extra) = produced;
     let mut moved: Vec<PathBuf> = Vec::new();
     for file in media.iter().chain(extra.iter()) {
+        if ctx.is_cancelled(&id) {
+            ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+            for done in &moved {
+                let _ = tokio::fs::remove_file(done).await;
+            }
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            return;
+        }
         match move_to_output(file, &tmp_dir, &output_dir, &title).await {
             Ok(dest) => moved.push(dest),
             Err(message) => {
@@ -908,9 +948,19 @@ async fn run_job(
                     j.status = JobStatus::Error;
                     j.error = Some(message);
                 });
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                 return;
             }
         }
+    }
+
+    if ctx.is_cancelled(&id) {
+        ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+        for done in &moved {
+            let _ = tokio::fs::remove_file(done).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return;
     }
 
     let Some(dest) = moved.into_iter().next() else {
@@ -1178,8 +1228,14 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
     let speed = parse_f64(parts[4]);
     let eta = parse_u64(parts[5]);
 
+    // Chỉ chuyển luồng khi luồng trước đã xong hẳn (hoặc không rõ tổng dung lượng).
+    // Byte tụt giữa chừng mà luồng chưa xong là yt-dlp đang thử tải lại, không phải luồng mới.
     let new_stream = match downloaded {
-        Some(d) => d < job.stream_downloaded && job.stream_downloaded > 0,
+        Some(d) => {
+            d < job.stream_downloaded
+                && job.stream_downloaded > 0
+                && (job.stream_total == 0 || job.stream_downloaded >= job.stream_total)
+        }
         None => false,
     };
     if new_stream {
@@ -1545,6 +1601,18 @@ mod tests {
         assert_eq!(j.downloaded, 1100);
         assert_eq!(j.total, 1200);
         assert!((j.percent - 91.66).abs() < 0.1);
+    }
+
+    #[test]
+    fn progress_reset_mid_stream_is_retry_not_new_stream() {
+        let mut j = job(FormatMode::Video);
+        apply_progress(&mut j, &progress("downloading", "800", "1000", "250", "2"));
+        // Tải lại giữa chừng: byte tụt xuống nhưng luồng chưa xong.
+        apply_progress(&mut j, &progress("downloading", "100", "1000", "250", "5"));
+        assert_eq!(j.stream_index, 0);
+        assert_eq!(j.stream_label(), "Đang tải video");
+        assert_eq!(j.downloaded, 100);
+        assert_eq!(j.total, 1000);
     }
 
     #[test]

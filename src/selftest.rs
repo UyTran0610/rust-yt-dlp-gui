@@ -40,10 +40,7 @@ pub async fn run(
         ffmpeg::install_latest(None).await?;
         println!("ffmpeg         : đã cài vào {}", ffmpeg::managed_path().display());
     }
-    match ffmpeg::find_in_path().or_else(|| {
-        let managed = ffmpeg::managed_path();
-        managed.is_file().then_some(managed)
-    }) {
+    match ffmpeg::find_existing().or_else(ffmpeg::find_in_path) {
         Some(p) => println!("ffmpeg         : {}", p.display()),
         None => println!("ffmpeg         : chưa cài (cần cho ghép video / MP3)"),
     }
@@ -121,10 +118,7 @@ async fn run_download(
     let version = ytdlp::version(ytdlp).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
-        ffmpeg: ffmpeg::find_in_path().or_else(|| {
-            let managed = ffmpeg::managed_path();
-            managed.is_file().then_some(managed)
-        }),
+        ffmpeg: ffmpeg::find_existing().or_else(ffmpeg::find_in_path),
         ytdlp_version: version,
         output_dir: output_dir.clone(),
     }));

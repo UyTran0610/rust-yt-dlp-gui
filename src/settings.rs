@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::paths;
 
@@ -536,16 +536,33 @@ impl SponsorBlockMode {
 
 impl Settings {
     pub fn load() -> Self {
-        let Ok(text) = std::fs::read_to_string(paths::settings_file()) else {
+        Self::load_from(&paths::settings_file())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        match serde_json::from_str(&text) {
+            Ok(settings) => settings,
+            Err(_) => {
+                // Giữ file hỏng làm .bak thay vì âm thầm xoá mọi cài đặt.
+                let _ = std::fs::rename(path, path.with_extension("json.bak"));
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
         paths::ensure_dirs()?;
+        self.save_to(&paths::settings_file())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(paths::settings_file(), text)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -655,6 +672,26 @@ mod tests {
         );
         s.subtitle_langs = Some("  fr  ".into());
         assert_eq!(s.effective_subtitle_langs().as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn corrupt_settings_are_kept_as_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ hỏng").unwrap();
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.theme, ThemeMode::default());
+        assert!(dir.join("settings.json.bak").is_file());
+        assert!(!path.exists());
+        loaded.save_to(&path).unwrap();
+        assert!(path.is_file());
+        assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

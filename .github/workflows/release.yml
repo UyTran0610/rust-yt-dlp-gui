@@ -39,9 +39,15 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           # Cargo.toml cho metadata exe (build.rs), build-release.ps1 cho tên file zip.
-          'Cargo.toml', 'build-release.ps1' | ForEach-Object {
+          'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi' | ForEach-Object {
             (Get-Content $_ -Raw) -replace '0\.1\.0', $env:VERSION | Set-Content $_ -NoNewline
           }
+
+      - name: Kiểm tra tự động
+        shell: pwsh
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test thất bại' }
 
       - name: Build zip portable
         shell: pwsh

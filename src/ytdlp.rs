@@ -58,10 +58,11 @@ pub fn find_in_path() -> Option<PathBuf> {
 pub async fn version(path: &Path) -> Result<String> {
     let mut cmd = Command::new(path);
     cmd.arg("--version");
+    cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
+        .map_err(|_| anyhow!("{} không phản hồi trong 15 giây", path.display()))?
         .with_context(|| format!("Không chạy được {}", path.display()))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
@@ -85,6 +86,7 @@ pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
         UpdateChannel::Nightly => API_NIGHTLY,
     };
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let resp = client
@@ -111,17 +113,6 @@ pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
     let asset = assets
         .iter()
         .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
-        .or_else(|| {
-            // Dự phòng: trên Windows ưu tiên file .exe
-            assets.iter().find(|a| {
-                let n = a.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-                if cfg!(target_os = "windows") {
-                    n.ends_with(".exe")
-                } else {
-                    n == "yt-dlp"
-                }
-            })
-        })
         .ok_or_else(|| anyhow!("Không tìm thấy binary yt-dlp trong release {tag}"))?;
 
     let download_url = asset
@@ -158,6 +149,7 @@ pub async fn download_file(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<u64> {
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let resp = client
@@ -175,7 +167,13 @@ pub async fn download_file(
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
 
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        stream.next(),
+    )
+    .await
+    .map_err(|_| anyhow!("Quá 60 giây không nhận được dữ liệu khi tải file"))?
+    {
         let chunk = chunk.context("Lỗi khi tải dữ liệu")?;
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
@@ -188,7 +186,7 @@ pub async fn download_file(
 }
 
 /// Ghi đè file đích một cách an toàn (trên Windows file đang chạy sẽ không bị ghi đè).
-fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
+pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
     if !target.exists() {
         std::fs::rename(new_path, target)
             .with_context(|| format!("Không cài được {}", target.display()))?;
@@ -241,9 +239,16 @@ pub async fn install_latest(
         .await
         .with_context(|| format!("Tải {} thất bại", release.asset_name))?;
 
-    replace_file(&tmp, &target)?;
+    // Chạy thử từ file tạm trước khi thay bản đang dùng.
+    let ver = match version(&tmp).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).context("File yt-dlp vừa tải không chạy được");
+        }
+    };
 
-    let ver = version(&target).await.unwrap_or_else(|_| release.tag.clone());
+    replace_file(&tmp, &target)?;
     Ok(ver)
 }
 

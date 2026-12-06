@@ -165,10 +165,11 @@ pub fn detect_all() -> Vec<JsRuntime> {
 pub async fn version(path: &Path) -> Result<String> {
     let mut cmd = Command::new(path);
     cmd.arg("--version");
+    cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("{} không phản hồi trong 15 giây", path.display()))?
         .with_context(|| format!("Không chạy được {}", path.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next().unwrap_or_default().trim().to_string();
@@ -216,6 +217,7 @@ fn deno_latest_url() -> String {
 /// Phiên bản Deno mới nhất trên GitHub.
 pub async fn latest_version() -> Result<String> {
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let resp = client
@@ -266,6 +268,7 @@ pub async fn install_deno(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "deno".into());
+    let tmp_target = paths::tools_dir().join(format!("{wanted}.new"));
 
     let mut extracted = false;
     for i in 0..archive.len() {
@@ -273,8 +276,8 @@ pub async fn install_deno(
         let name = entry.name().unwrap_or_default().to_string();
         let base = name.rsplit('/').next().unwrap_or_default();
         if base == wanted {
-            let mut out = std::fs::File::create(&target)
-                .with_context(|| format!("Không tạo được {}", target.display()))?;
+            let mut out = std::fs::File::create(&tmp_target)
+                .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
             std::io::copy(&mut entry, &mut out)?;
             extracted = true;
             break;
@@ -286,15 +289,22 @@ pub async fn install_deno(
         bail!("Không tìm thấy {wanted} trong file tải về");
     }
 
-    let ver = version(&target)
-        .await
-        .unwrap_or_else(|_| "không rõ".to_string());
+    // Chạy thử từ file tạm trước khi thay bản đang dùng.
+    let ver = match version(&tmp_target).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_target);
+            return Err(e).context("File Deno vừa tải không chạy được");
+        }
+    };
+    crate::ytdlp::replace_file(&tmp_target, &target)?;
     Ok(ver)
 }
 
 /// Đường dẫn tải thật của asset Deno (tra về API nếu không lỗi mạng).
 async fn deno_download_url() -> Result<String> {
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let resp = client

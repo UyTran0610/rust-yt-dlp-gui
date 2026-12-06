@@ -1,6 +1,6 @@
 //! Giao diện người dùng (egui): nhập URL, xem thẻ video, tải về, cài đặt công cụ.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -476,6 +476,7 @@ impl App {
         ));
 
         let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
             .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -645,14 +646,17 @@ impl App {
             {
                 Some(path) => {
                     let version = ytdlp::version(&path).await.ok();
+                    let is_managed = path == ytdlp::managed_path();
                     if let Ok(mut t) = tools.lock() {
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
                         t.ytdlp_status = ToolStatus::Ready;
                     }
                     sync_manager_tools(&tools, &manager);
-                    // Tự kiểm tra và cài bản mới mỗi lần mở app.
-                    if let Ok(latest) = ytdlp::latest_version(channel).await {
+                    // Tự kiểm tra và cài bản mới mỗi lần mở app — chỉ cho bản app quản lý,
+                    // không ghi đè đường dẫn tuỳ chỉnh hay bản trên PATH của người dùng.
+                    if is_managed {
+                      if let Ok(latest) = ytdlp::latest_version(channel).await {
                         if is_newer_version(&latest, version.as_deref().unwrap_or("")) {
                             set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
                             match install_with_progress(&tools, Tool::Ytdlp, channel).await {
@@ -668,6 +672,7 @@ impl App {
                         } else if let Ok(mut t) = tools.lock() {
                             t.ytdlp_update = UpdateCheck::UpToDate;
                         }
+                      }
                     }
                     // Mất mạng: bỏ qua, không báo lỗi khi vừa mở app.
                 }
@@ -847,9 +852,10 @@ impl App {
 
         // Gộp với những gì đang có, bỏ trùng lặp.
         let mut merged = parse_urls(&self.url_input);
+        let mut seen: HashSet<String> = merged.iter().cloned().collect();
         let mut added = 0usize;
         for url in incoming {
-            if !merged.contains(&url) {
+            if seen.insert(url.clone()) {
                 merged.push(url);
                 added += 1;
             }
@@ -861,43 +867,74 @@ impl App {
 
     /// Xoá các thẻ không còn phiên tải đang chạy (giữ lại thẻ đang tải).
     fn clear_idle_cards(&mut self) {
-        let Ok(mut cards) = self.cards.lock() else {
-            return;
+        let (forget_ids, thumb_urls) = {
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let manager = &self.manager;
+            let mut kept: Vec<Card> = Vec::new();
+            let mut forget_ids: Vec<String> = Vec::new();
+            let mut thumb_urls: Vec<String> = Vec::new();
+            for card in cards.drain(..) {
+                let active = match &card.job {
+                    Some(id) => manager
+                        .find(id)
+                        .map(|j| {
+                            matches!(
+                                j.status,
+                                JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
+                            )
+                        })
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if active {
+                    kept.push(card);
+                } else {
+                    if !card.thumbnail.is_empty() {
+                        thumb_urls.push(card.thumbnail.clone());
+                    }
+                    if let Some(id) = &card.job {
+                        forget_ids.push(id.clone());
+                    }
+                }
+            }
+            *cards = kept;
+            (forget_ids, thumb_urls)
         };
-        let manager = &self.manager;
-        cards.retain(|c| match &c.job {
-            Some(id) => manager
-                .find(id)
-                .map(|j| {
-                    matches!(
-                        j.status,
-                        JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
-                    )
-                })
-                .unwrap_or(false),
-            None => false,
-        });
+        if let Ok(mut thumbs) = self.thumbs.lock() {
+            for url in &thumb_urls {
+                thumbs.remove(url);
+            }
+        }
+        for id in &forget_ids {
+            self.manager.forget(id);
+        }
     }
 
     /// Xoá một thẻ; nếu đang tải thì huỷ phiên tải trước.
     fn remove_card(&mut self, idx: usize) {
-        let job_id = {
+        let removed = {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
             if idx >= cards.len() {
                 return;
             }
-            cards.remove(idx).job
+            cards.remove(idx)
         };
-        if let Some(id) = job_id {
-            if self
-                .manager
-                .find(&id)
-                .map(|j| j.status != JobStatus::Done)
-                .unwrap_or(false)
-            {
-                self.manager.cancel(&id);
+        if !removed.thumbnail.is_empty() {
+            if let Ok(mut thumbs) = self.thumbs.lock() {
+                thumbs.remove(&removed.thumbnail);
+            }
+        }
+        if let Some(id) = removed.job {
+            match self.manager.find(&id).map(|j| j.status) {
+                Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging) => {
+                    self.manager.cancel(&id);
+                }
+                Some(_) => self.manager.forget(&id),
+                None => {}
             }
         }
     }
@@ -934,8 +971,9 @@ impl App {
             let Ok(cards) = self.cards.lock() else {
                 return;
             };
+            let existing: HashSet<&str> = cards.iter().map(|c| c.url.as_str()).collect();
             urls.iter()
-                .filter(|u| !cards.iter().any(|c| c.url == **u))
+                .filter(|u| !existing.contains(u.as_str()))
                 .cloned()
                 .collect()
         };
@@ -982,6 +1020,8 @@ impl App {
                     fetching.store(false, Ordering::Relaxed);
                     return;
                 };
+                let mut existing: HashSet<String> =
+                    cs.iter().map(|c| c.url.clone()).collect();
                 for (url, result) in &resolved {
                     let Ok(info::Probe::Playlist(list)) = result else {
                         continue;
@@ -990,9 +1030,11 @@ impl App {
                         continue;
                     }
                     if let Some(pos) = cs.iter().position(|c| c.url == *url) {
+                        existing.remove(url);
                         let new_cards: Vec<Card> = list
                             .entries
                             .iter()
+                            .filter(|entry| existing.insert(entry.url.clone()))
                             .map(|entry| {
                                 let mut card = Card::new(entry.url.clone());
                                 card.title = entry.title.clone();
@@ -1006,6 +1048,7 @@ impl App {
 
             // 3. Tách ra phần đã có thông tin và phần cần lấy thêm.
             let mut targets: Vec<String> = Vec::new();
+            let mut seen_targets: HashSet<String> = HashSet::new();
             let mut thumb_urls: Vec<String> = Vec::new();
             let mut ok_count = 0usize;
             let mut failed = 0usize;
@@ -1020,7 +1063,9 @@ impl App {
                     }
                     Ok(info::Probe::Playlist(list)) => {
                         for entry in &list.entries {
-                            targets.push(entry.url.clone());
+                            if seen_targets.insert(entry.url.clone()) {
+                                targets.push(entry.url.clone());
+                            }
                         }
                     }
                     Err(e) => {
@@ -1153,6 +1198,26 @@ impl App {
     // Vẽ giao diện
     // ------------------------------------------------------------------
 
+    fn jobs_snapshot(
+        &self,
+        cards: &[Card],
+    ) -> HashMap<String, crate::download::Job> {
+        let wanted: HashSet<&str> = cards
+            .iter()
+            .filter_map(|c| c.job.as_deref())
+            .collect();
+        let mut map = HashMap::new();
+        if wanted.is_empty() {
+            return map;
+        }
+        if let Ok(jobs) = self.manager.jobs.lock() {
+            for job in jobs.iter().filter(|j| wanted.contains(j.id.as_str())) {
+                map.insert(job.id.clone(), job.clone());
+            }
+        }
+        map
+    }
+
     fn top_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.palette();
         egui::Panel::top("top")
@@ -1247,13 +1312,21 @@ impl App {
     }
 
     /// Thanh trạng thái phía dưới: số phiên tải và thư mục lưu.
-    fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+    fn bottom_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        cards: &[Card],
+        jobs: &HashMap<String, crate::download::Job>,
+    ) {
         let pal = self.palette();
         let (mut waiting, mut active, mut done, mut failed) = (0usize, 0usize, 0usize, 0usize);
         let total = {
-            let cards = self.cards.lock().map(|c| c.clone()).unwrap_or_default();
-            for card in &cards {
-                if let Some(job) = card.job.as_ref().and_then(|id| self.manager.find(id)) {
+            for card in cards {
+                if let Some(job) = card
+                    .job
+                    .as_ref()
+                    .and_then(|id| jobs.get(id.as_str()))
+                {
                     match job.status {
                         JobStatus::Queued => waiting += 1,
                         JobStatus::Downloading | JobStatus::Merging => active += 1,
@@ -1314,7 +1387,12 @@ impl App {
             });
     }
 
-    fn central_panel(&mut self, ui: &mut egui::Ui) {
+    fn central_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        cards: &[Card],
+        jobs: &HashMap<String, crate::download::Job>,
+    ) {
         let pal = self.palette();
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).fill(pal.bg))
@@ -1343,7 +1421,7 @@ impl App {
                 );
                 self.input_area(&mut column, &pal);
                 column.add_space(8.0);
-                self.card_list(&mut column, &pal);
+                self.card_list(&mut column, &pal, cards, jobs);
             });
     }
 
@@ -1587,8 +1665,13 @@ impl App {
     }
 
     /// Danh sách thẻ video (nằm trong cột nội dung đã căn giữa).
-    fn card_list(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let cards: Vec<Card> = self.cards.lock().map(|c| c.clone()).unwrap_or_default();
+    fn card_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        cards: &[Card],
+        jobs: &HashMap<String, crate::download::Job>,
+    ) {
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1614,7 +1697,7 @@ impl App {
                     ui.push_id(("card", card.uid), |ui| {
                         ui.multiply_opacity(t);
                         ui.add_space(rise);
-                        self.render_card(ui, idx, card, show_checkbox, pal, &mut actions);
+                        self.render_card(ui, idx, card, show_checkbox, pal, jobs, &mut actions);
                     });
                     ui.add_space(CARD_RISE - rise);
                 }
@@ -1803,6 +1886,7 @@ impl App {
         card: &Card,
         show_checkbox: bool,
         pal: &Palette,
+        jobs: &HashMap<String, crate::download::Job>,
         actions: &mut CardActions,
     ) {
         let error_card = matches!(card.state, CardState::InfoError(_));
@@ -2014,7 +2098,7 @@ impl App {
                                 }
 
                                 ui.add_space(6.0);
-                                self.render_job_area(ui, card, pal, actions);
+                                self.render_job_area(ui, card, pal, jobs, actions);
                             }
                         }
                     });
@@ -2028,6 +2112,7 @@ impl App {
         ui: &mut egui::Ui,
         card: &Card,
         pal: &Palette,
+        jobs: &HashMap<String, crate::download::Job>,
         actions: &mut CardActions,
     ) {
         let Some(job_id) = card.job.clone() else {
@@ -2050,7 +2135,7 @@ impl App {
             return;
         };
 
-        let Some(job) = self.manager.find(&job_id) else {
+        let Some(job) = jobs.get(&job_id) else {
             ui.label(
                 RichText::new("Đang chuẩn bị…")
                     .color(pal.muted)
@@ -2157,7 +2242,7 @@ impl App {
                     ui.add(bar);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(status_line(&job)).color(pal.muted).size(SIZE_SECONDARY));
+                        ui.label(RichText::new(status_line(job)).color(pal.muted).size(SIZE_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Hủy").clicked() {
                                 actions.cancel = Some(job_id.clone());
@@ -2368,6 +2453,7 @@ impl App {
 
                 let mut changed = false;
                 let mut tools_changed = false;
+                let js_before = self.settings.js_runtime;
 
                 // --- Cài đặt chung ---
                 egui::CollapsingHeader::new(
@@ -3017,7 +3103,9 @@ impl App {
                 if changed {
                     let _ = self.settings.save();
                     self.apply_download_options();
-                    self.refresh_js_runtime();
+                    if self.settings.js_runtime != js_before {
+                        self.refresh_js_runtime();
+                    }
                 }
                 if tools_changed {
                     // Đường dẫn công cụ hoặc kênh cập nhật đã đổi → dò lại.
@@ -3055,8 +3143,28 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Yêu cầu vẽ lại định kỳ để tiến trình tải và ảnh thumbnail tự cập nhật.
-        ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+        // Ảnh chụp dùng chung cho cả khung hình: tránh clone + quét job lặp theo từng thẻ.
+        let cards_snapshot: Vec<Card> = self
+            .cards
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let jobs_snapshot = self.jobs_snapshot(&cards_snapshot);
+        let needs_repaint = self.fetching.load(Ordering::Relaxed)
+            || jobs_snapshot.values().any(|j| {
+                matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
+                )
+            })
+            || self.tools.lock().map(|t| {
+                matches!(t.ytdlp_status, ToolStatus::Working(_, _))
+                    || matches!(t.ffmpeg_status, ToolStatus::Working(_, _))
+                    || matches!(t.js_status, ToolStatus::Working(_, _))
+            }).unwrap_or(false);
+        if needs_repaint {
+            ui.ctx().request_repaint_after(REPAINT_INTERVAL);
+        }
         // "Theo hệ thống": giao diện thực tế có thể đổi bất cứ lúc nào.
         self.effective_theme = ui.ctx().theme();
 
@@ -3068,7 +3176,7 @@ impl eframe::App for App {
         }
 
         self.top_panel(ui);
-        self.bottom_panel(ui);
+        self.bottom_panel(ui, &cards_snapshot, &jobs_snapshot);
 
         // Panel Cài đặt trượt vào/ra từ mép phải (tức thì khi giảm hiệu ứng).
         let mut settings_open = self.show_settings;
@@ -3082,7 +3190,7 @@ impl eframe::App for App {
             self.show_settings = false;
         }
 
-        self.central_panel(ui);
+        self.central_panel(ui, &cards_snapshot, &jobs_snapshot);
     }
 }
 
@@ -3753,20 +3861,21 @@ fn is_search_query(line: &str) -> bool {
 /// nguyên cả phần truy vấn kể cả khoảng trắng.
 fn parse_urls(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         if is_search_query(line) {
-            if !out.iter().any(|u| u == line) {
+            if seen.insert(line.to_string()) {
                 out.push(line.to_string());
             }
             continue;
         }
         for part in line.split(|c: char| c.is_whitespace() || c == ',') {
             let t = part.trim();
-            if t.starts_with("http") && !out.iter().any(|u| u == t) {
+            if t.starts_with("http") && seen.insert(t.to_string()) {
                 out.push(t.to_string());
             }
         }
@@ -3792,7 +3901,7 @@ fn parse_range(text: &str, len: usize) -> Option<(usize, usize)> {
     }
     let start = a.min(len);
     let end = b.min(len);
-    if start == 0 {
+    if start == 0 || start > end {
         return None;
     }
     Some((start - 1, end))
@@ -3851,6 +3960,7 @@ mod tests {
         assert_eq!(parse_range("2-5", 10), Some((1, 5)));
         assert_eq!(parse_range("3", 10), Some((2, 3)));
         assert_eq!(parse_range("0-2", 10), None);
+        assert_eq!(parse_range("5-2", 10), None);
         assert_eq!(parse_range("abc", 10), None);
         assert_eq!(parse_range("", 10), None);
         // Vượt quá độ dài danh sách → bị chặn lại.

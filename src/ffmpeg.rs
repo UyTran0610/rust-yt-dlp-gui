@@ -53,10 +53,11 @@ pub fn find_in_path() -> Option<PathBuf> {
 pub async fn version(path: &Path) -> Result<String> {
     let mut cmd = Command::new(path);
     cmd.arg("-version");
+    cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("{} không phản hồi trong 15 giây", path.display()))?
         .with_context(|| format!("Không chạy được {}", path.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next().unwrap_or_default();
@@ -72,6 +73,7 @@ pub async fn version(path: &Path) -> Result<String> {
 /// Phiên bản ffmpeg mới nhất của bản dựng dùng để cài (ví dụ "7.1.1").
 pub async fn latest_version() -> Result<String> {
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let text = client
@@ -156,13 +158,15 @@ pub async fn install_latest(
         let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
 
         let target = managed_path();
+        let tmp_target =
+            paths::tools_dir().join(format!("{}.new", binary_name()));
         let mut extracted = false;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let name = entry.name().unwrap_or_default().to_string();
             if name.ends_with(binary_name()) {
-                let mut out = std::fs::File::create(&target)
-                    .with_context(|| format!("Không tạo được {}", target.display()))?;
+                let mut out = std::fs::File::create(&tmp_target)
+                    .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
                 std::io::copy(&mut entry, &mut out)?;
                 extracted = true;
                 break;
@@ -173,6 +177,12 @@ pub async fn install_latest(
         if !extracted {
             bail!("Không tìm thấy ffmpeg trong file tải về");
         }
+        // Chạy thử từ file tạm trước khi thay bản đang dùng.
+        if let Err(e) = version(&tmp_target).await {
+            let _ = std::fs::remove_file(&tmp_target);
+            return Err(e).context("File ffmpeg vừa tải không chạy được");
+        }
+        crate::ytdlp::replace_file(&tmp_target, &target)?;
         Ok(())
     }
 }

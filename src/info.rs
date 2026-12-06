@@ -190,9 +190,10 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     // yt-dlp.exe là chương trình console: không cấm thì nó mở cửa sổ console
     // đè lên cửa sổ app.
     crate::proc::hide_console_async(&mut cmd);
-    let out = cmd
-        .output()
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("yt-dlp không phản hồi trong 120 giây"))?
         .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
 
     if !out.status.success() {
