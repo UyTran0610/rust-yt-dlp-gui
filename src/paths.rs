@@ -67,6 +67,45 @@ pub fn ensure_dirs() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Tìm file thực thi trong PATH theo tên (ví dụ "yt-dlp.exe").
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Tìm binary app quản lý: thư mục `tools`, rồi cạnh file .exe.
+pub fn find_tool_binary(name: &str) -> Option<PathBuf> {
+    let managed = tools_dir().join(name);
+    if managed.is_file() {
+        return Some(managed);
+    }
+    let sidecar = app_data_dir().join(name);
+    sidecar.is_file().then_some(sidecar)
+}
+
+/// Dọn mọi file/thư mục con trong `dir` (dùng cho thư mục tmp lúc khởi động).
+pub fn clear_dir_contents(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Dọn thư mục tmp. Chỉ gọi lúc khởi động, trước khi có job nào chạy —
+// `ensure_dirs` cũng được gọi mỗi lần lưu settings giữa lúc đang tải.
+pub fn clear_tmp_dir() {
+    clear_dir_contents(&tmp_dir());
+}
+
 /// Thử ghi một file tạm để biết thư mục có dùng được không.
 fn is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
@@ -258,6 +297,20 @@ mod tests {
     fn sanitize_filename_limit_defaults_to_100() {
         let out = sanitize_filename(&"x".repeat(300));
         assert_eq!(out.chars().count(), 100);
+    }
+
+    #[test]
+    fn clear_dir_contents_removes_files_and_subdirs() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-clear-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("job1")).unwrap();
+        std::fs::write(dir.join("job1/video.part"), b"x").unwrap();
+        std::fs::write(dir.join("loose.txt"), b"y").unwrap();
+        clear_dir_contents(&dir);
+        assert!(dir.is_dir());
+        assert!(!dir.join("job1").exists());
+        assert!(!dir.join("loose.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -32,21 +32,7 @@ pub fn managed_path() -> PathBuf {
 /// Tìm ffmpeg đã có sẵn: bản app quản lý trong thư mục `tools`, hoặc bản được
 /// đặt cạnh file .exe (tiện khi chép sẵn theo app khi dùng bản portable).
 pub fn find_existing() -> Option<PathBuf> {
-    let managed = managed_path();
-    if managed.is_file() {
-        return Some(managed);
-    }
-    let sidecar = paths::app_data_dir().join(binary_name());
-    sidecar.is_file().then_some(sidecar)
-}
-
-/// Tìm ffmpeg trong PATH.
-pub fn find_in_path() -> Option<PathBuf> {
-    let exe = binary_name();
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file())
+    paths::find_tool_binary(binary_name())
 }
 
 /// Đọc phiên bản ffmpeg đang cài (ví dụ "7.1 (essentials)").
@@ -131,6 +117,33 @@ pub fn short_version(raw: &str) -> String {
     }
 }
 
+/// Lấy SHA-256 của bản dựng từ API text của gyan.dev (`<url>.sha256`).
+async fn fetch_sha256(url: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let text = client
+        .get(url)
+        .send()
+        .await
+        .context("Không kết nối được máy chủ ffmpeg")?
+        .error_for_status()
+        .context("Máy chủ ffmpeg không trả SHA-256")?
+        .text()
+        .await
+        .context("Dữ liệu SHA-256 ffmpeg không hợp lệ")?;
+    let hex = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("Máy chủ ffmpeg trả SHA-256 không hợp lệ");
+    }
+    Ok(hex)
+}
+
 /// Tải và giải nén ffmpeg cho Windows vào thư mục tools.
 pub async fn install_latest(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
@@ -149,9 +162,25 @@ pub async fn install_latest(
     #[cfg(target_os = "windows")]
     {
         let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
-        crate::ytdlp::download_file(WINDOWS_BUILD_URL, &zip_path, progress)
-            .await
-            .context("Tải bản dựng ffmpeg thất bại")?;
+        crate::ytdlp::download_file(
+            WINDOWS_BUILD_URL,
+            &zip_path,
+            300 * 1024 * 1024,
+            std::time::Duration::from_secs(900),
+            progress,
+        )
+        .await
+        .context("Tải bản dựng ffmpeg thất bại")?;
+
+        let expected_sha = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await;
+        let verified = match &expected_sha {
+            Ok(hex) => crate::ytdlp::verify_sha256(&zip_path, hex).await,
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        };
+        if let Err(e) = verified {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(e).context("File ffmpeg vừa tải không khớp SHA-256");
+        }
 
         let file = std::fs::File::open(&zip_path)
             .with_context(|| format!("Không mở được {}", zip_path.display()))?;

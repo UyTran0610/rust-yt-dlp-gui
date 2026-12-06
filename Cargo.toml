@@ -20,7 +20,7 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 egui = "0.37"
 egui_extras = { version = "0.37", features = ["image", "webp"] }
-futures-util = "0.3"
+sha2 = "0.10"
 # Bật codec giải mã ảnh (egui_extras tắt default-features nên không có JPEG/PNG).
 image = { version = "0.25", default-features = false, features = [
     "jpeg",

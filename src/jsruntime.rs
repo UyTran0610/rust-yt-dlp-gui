@@ -92,14 +92,6 @@ fn exe_names(kind: JsRuntimeKind) -> Vec<String> {
     }
 }
 
-/// Tìm một file trong PATH.
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
 /// Đường dẫn tới bản Deno do app quản lý (đặt cạnh yt-dlp.exe).
 pub fn managed_deno_path() -> PathBuf {
     paths::tools_dir().join(exe_names(JsRuntimeKind::Deno)[0].clone())
@@ -120,7 +112,7 @@ pub fn find_kind(kind: JsRuntimeKind) -> Option<PathBuf> {
         }
     }
     for name in exe_names(kind) {
-        if let Some(p) = find_in_path(&name) {
+        if let Some(p) = paths::find_in_path(&name) {
             return Some(p);
         }
     }
@@ -146,19 +138,6 @@ pub fn resolve(choice: JsRuntimeChoice) -> Option<JsRuntime> {
         }
     }
     None
-}
-
-/// Liệt kê mọi runtime tìm thấy (dùng hiển thị trong Cài đặt).
-pub fn detect_all() -> Vec<JsRuntime> {
-    PRIORITY
-        .iter()
-        .filter_map(|kind| {
-            find_kind(*kind).map(|path| JsRuntime {
-                kind: *kind,
-                path,
-            })
-        })
-        .collect()
 }
 
 /// Đọc phiên bản của một JS runtime (ví dụ "deno 2.9.8").
@@ -206,14 +185,6 @@ fn deno_asset_name() -> &'static str {
     "deno-x86_64-unknown-linux-gnu.zip"
 }
 
-/// Link tải bản Deno mới nhất (dùng khi không gọi được API).
-fn deno_latest_url() -> String {
-    format!(
-        "https://github.com/denoland/deno/releases/latest/download/{}",
-        deno_asset_name()
-    )
-}
-
 /// Phiên bản Deno mới nhất trên GitHub.
 pub async fn latest_version() -> Result<String> {
     let client = reqwest::Client::builder()
@@ -252,12 +223,24 @@ pub async fn install_deno(
 ) -> Result<String> {
     paths::ensure_dirs()?;
 
-    let url = deno_download_url().await.unwrap_or_else(|_| deno_latest_url());
+    let (url, size, digest) = deno_asset().await?;
 
     let zip_path = paths::tools_dir().join("deno-build.zip");
-    crate::ytdlp::download_file(&url, &zip_path, progress)
-        .await
-        .context("Tải bản dựng Deno thất bại")?;
+    let max_bytes = if size > 0 { size } else { 200 * 1024 * 1024 };
+    crate::ytdlp::download_file(
+        &url,
+        &zip_path,
+        max_bytes,
+        std::time::Duration::from_secs(600),
+        progress,
+    )
+    .await
+    .context("Tải bản dựng Deno thất bại")?;
+
+    if let Err(e) = crate::ytdlp::verify_sha256(&zip_path, &digest).await {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(e).context("File Deno vừa tải không khớp SHA-256");
+    }
 
     let target = managed_deno_path();
     let file = std::fs::File::open(&zip_path)
@@ -301,8 +284,9 @@ pub async fn install_deno(
     Ok(ver)
 }
 
-/// Đường dẫn tải thật của asset Deno (tra về API nếu không lỗi mạng).
-async fn deno_download_url() -> Result<String> {
+/// Asset Deno mới nhất từ GitHub API: (url tải, dung lượng, digest SHA-256).
+/// Thiếu digest thì coi như lỗi — không chạy file không kiểm chứng.
+async fn deno_asset() -> Result<(String, u64, String)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
@@ -319,17 +303,29 @@ async fn deno_download_url() -> Result<String> {
         .await
         .context("Dữ liệu release Deno không hợp lệ")?;
     let wanted = deno_asset_name();
-    json.get("assets")
+    let asset = json
+        .get("assets")
         .and_then(|v| v.as_array())
         .and_then(|assets| {
             assets
                 .iter()
                 .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
         })
-        .and_then(|a| a.get("browser_download_url"))
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy {wanted} trong release Deno"))?;
+    let url = asset
+        .get("browser_download_url")
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy {wanted} trong release Deno"))
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Release Deno thiếu đường dẫn tải {wanted}"))?
+        .to_string();
+    let digest = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Release Deno thiếu digest SHA-256 cho {wanted}"))?
+        .to_string();
+    let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok((url, size, digest))
 }
 
 #[cfg(test)]

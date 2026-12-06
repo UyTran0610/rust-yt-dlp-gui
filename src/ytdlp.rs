@@ -1,9 +1,9 @@
 //! Quản lý binary yt-dlp: tìm trong hệ thống, tải bản mới nhất từ GitHub, cập nhật.
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::paths;
@@ -33,25 +33,7 @@ pub fn managed_path() -> PathBuf {
 /// Tìm yt-dlp đã có sẵn: bản app quản lý trong thư mục `tools`, hoặc bản được
 /// đặt cạnh file .exe (tiện khi chép sẵn theo app khi dùng bản portable).
 pub fn find_existing() -> Option<PathBuf> {
-    let managed = managed_path();
-    if managed.is_file() {
-        return Some(managed);
-    }
-    let sidecar = paths::app_data_dir().join(binary_name());
-    sidecar.is_file().then_some(sidecar)
-}
-
-/// Tìm yt-dlp trong biến môi trường PATH.
-pub fn find_in_path() -> Option<PathBuf> {
-    let exe = if cfg!(target_os = "windows") {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    };
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file())
+    paths::find_tool_binary(binary_name())
 }
 
 /// Đọc phiên bản của một binary yt-dlp.
@@ -77,6 +59,10 @@ pub struct Release {
     pub tag: String,
     pub asset_name: String,
     pub download_url: String,
+    /// Dung lượng asset theo GitHub API (0 nếu thiếu).
+    pub size: u64,
+    /// Digest asset, ví dụ "sha256:abc...". Thiếu digest thì không cài.
+    pub digest: String,
 }
 
 /// Lấy release mới nhất từ GitHub API theo kênh cập nhật.
@@ -125,11 +111,20 @@ pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
         .and_then(|v| v.as_str())
         .unwrap_or(wanted)
         .to_string();
+    let digest = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| anyhow!("Release {tag} thiếu digest SHA-256 cho {asset_name}"))?
+        .to_string();
+    let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
 
     Ok(Release {
         tag,
         asset_name,
         download_url,
+        size,
+        digest,
     })
 }
 
@@ -143,16 +138,21 @@ pub async fn latest_version(channel: UpdateChannel) -> Result<String> {
 }
 
 /// Tải một URL về file, báo cáo tiến trình (bytes đã tải / tổng).
+///
+/// `max_bytes` chặn luồng vô hạn ghi đầy đĩa; `total_timeout` chặn server
+/// nhỏ giọt mỗi chunk một ít. Lỗi giữa chừng xoá file dở dang ở đích.
 pub async fn download_file(
     url: &str,
     dest: &Path,
+    max_bytes: u64,
+    total_timeout: std::time::Duration,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<u64> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -161,28 +161,71 @@ pub async fn download_file(
         .with_context(|| format!("Tải thất bại: {url}"))?;
 
     let total = resp.content_length().unwrap_or(0);
+    if total > max_bytes && max_bytes > 0 {
+        bail!("File tải về quá lớn ({total} byte, giới hạn {max_bytes})");
+    }
     let mut file = tokio::fs::File::create(dest)
         .await
         .with_context(|| format!("Không tạo được file {}", dest.display()))?;
-    let mut stream = resp.bytes_stream();
+    let deadline = tokio::time::Instant::now() + total_timeout;
     let mut written: u64 = 0;
 
-    while let Some(chunk) = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        stream.next(),
-    )
-    .await
-    .map_err(|_| anyhow!("Quá 60 giây không nhận được dữ liệu khi tải file"))?
-    {
-        let chunk = chunk.context("Lỗi khi tải dữ liệu")?;
-        file.write_all(&chunk).await?;
-        written += chunk.len() as u64;
-        if let Some(tx) = progress {
-            let _ = tx.send((written, total));
+    let result: Result<()> = async {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                bail!("Quá thời gian tải file ({timeout_secs} giây)", timeout_secs = total_timeout.as_secs());
+            }
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(60), resp.chunk())
+                .await
+                .map_err(|_| anyhow!("Quá 60 giây không nhận được dữ liệu khi tải file"))?
+                .context("Lỗi khi tải dữ liệu")?;
+            let Some(chunk) = chunk else { break };
+            written += chunk.len() as u64;
+            if max_bytes > 0 && written > max_bytes {
+                bail!("File tải về quá lớn (giới hạn {max_bytes} byte)");
+            }
+            file.write_all(&chunk).await?;
+            if let Some(tx) = progress {
+                let _ = tx.send((written, total));
+            }
         }
+        file.flush().await?;
+        Ok(())
     }
-    file.flush().await?;
+    .await;
+    if let Err(e) = result {
+        drop(file);
+        let _ = tokio::fs::remove_file(dest).await;
+        return Err(e);
+    }
     Ok(written)
+}
+
+/// Kiểm tra SHA-256 của file so với digest nhà phát hành (`sha256:...` hoặc hex thô).
+/// Phải gọi trước khi chạy thử file vừa tải.
+pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
+    let expected = expected
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| expected.trim())
+        .to_ascii_lowercase();
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Không mở được {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        bail!("File tải về không khớp SHA-256 nhà phát hành (đã tải: {actual})");
+    }
+    Ok(())
 }
 
 /// Ghi đè file đích một cách an toàn (trên Windows file đang chạy sẽ không bị ghi đè).
@@ -235,9 +278,25 @@ pub async fn install_latest(
     let target = managed_path();
     let tmp = paths::tools_dir().join(format!("{}.new", binary_name()));
 
-    download_file(&release.download_url, &tmp, progress)
-        .await
-        .with_context(|| format!("Tải {} thất bại", release.asset_name))?;
+    let max_bytes = if release.size > 0 {
+        release.size
+    } else {
+        100 * 1024 * 1024
+    };
+    download_file(
+        &release.download_url,
+        &tmp,
+        max_bytes,
+        std::time::Duration::from_secs(600),
+        progress,
+    )
+    .await
+    .with_context(|| format!("Tải {} thất bại", release.asset_name))?;
+
+    if let Err(e) = verify_sha256(&tmp, &release.digest).await {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("File yt-dlp vừa tải không khớp SHA-256");
+    }
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
     let ver = match version(&tmp).await {
@@ -265,5 +324,25 @@ pub fn repo_label(channel: UpdateChannel) -> &'static str {
     match channel {
         UpdateChannel::Stable => REPO_LABEL,
         UpdateChannel::Nightly => REPO_LABEL_NIGHTLY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verify_sha256_accepts_matching_and_rejects_other() {
+        let path = std::env::temp_dir().join("rust-yt-dlp-gui-sha-test.bin");
+        tokio::fs::write(&path, b"abc").await.unwrap();
+        // SHA-256("abc") cố định theo chuẩn.
+        verify_sha256(
+            &path,
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .await
+        .unwrap();
+        assert!(verify_sha256(&path, &"0".repeat(64)).await.is_err());
+        let _ = tokio::fs::remove_file(&path).await;
     }
 }

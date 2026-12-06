@@ -11,7 +11,8 @@ use crate::info::friendly_error;
 use crate::jsruntime::{self, JsRuntimeKind};
 use crate::paths;
 use crate::settings::{
-    AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, SponsorBlockMode, VideoCodec,
+    AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, Settings, SponsorBlockMode,
+    VideoCodec, DEFAULT_SPONSORBLOCK_CATEGORIES,
 };
 
 /// Số phiên tải được chạy đồng thời. Các phiên còn lại giữ trạng thái
@@ -214,21 +215,21 @@ impl DownloadOptions {
             }
         }
 
-        // Cookie: trình duyệt hoặc file cookies.txt.
-        if let Some(browser) = self.cookie_source.browser() {
+        // Cookie: file cookies.txt thắng trình duyệt (gửi cả hai thì lỗi
+        // trích cookie trình duyệt là chí tử, file không cứu được).
+        if let Some(file) = Settings::trimmed(&self.cookies_file) {
+            args.push("--cookies".into());
+            args.push(file);
+        } else if let Some(browser) = self.cookie_source.browser() {
             args.push("--cookies-from-browser".into());
             args.push(browser.into());
         }
-        if let Some(file) = trimmed(&self.cookies_file) {
-            args.push("--cookies".into());
-            args.push(file);
-        }
 
-        if let Some(proxy) = trimmed(&self.proxy) {
+        if let Some(proxy) = Settings::trimmed(&self.proxy) {
             args.push("--proxy".into());
             args.push(proxy);
         }
-        if let Some(rate) = trimmed(&self.rate_limit) {
+        if let Some(rate) = Settings::trimmed(&self.rate_limit) {
             args.push("--limit-rate".into());
             args.push(rate);
         }
@@ -243,11 +244,11 @@ impl DownloadOptions {
         if self.subtitle_auto {
             args.push("--write-auto-subs".into());
         }
-        if let Some(langs) = trimmed(&self.subtitle_langs) {
+        if let Some(langs) = Settings::trimmed(&self.subtitle_langs) {
             args.push("--sub-langs".into());
             args.push(langs);
         }
-        if let Some(fmt) = trimmed(&self.convert_subs) {
+        if let Some(fmt) = Settings::trimmed(&self.convert_subs) {
             args.push("--convert-subs".into());
             args.push(fmt);
         }
@@ -267,13 +268,13 @@ impl DownloadOptions {
         match self.sponsorblock {
             SponsorBlockMode::Off => {}
             SponsorBlockMode::Remove => {
-                let cats = trimmed(&self.sponsorblock_categories)
+                let cats = Settings::trimmed(&self.sponsorblock_categories)
                     .unwrap_or_else(|| DEFAULT_SPONSORBLOCK_CATEGORIES.to_string());
                 args.push("--sponsorblock-remove".into());
                 args.push(cats);
             }
             SponsorBlockMode::Mark => {
-                let cats = trimmed(&self.sponsorblock_categories)
+                let cats = Settings::trimmed(&self.sponsorblock_categories)
                     .unwrap_or_else(|| DEFAULT_SPONSORBLOCK_CATEGORIES.to_string());
                 args.push("--sponsorblock-mark".into());
                 args.push(cats);
@@ -281,7 +282,7 @@ impl DownloadOptions {
         }
 
         // Cắt một đoạn / tách theo chapter.
-        if let Some(section) = trimmed(&self.download_sections) {
+        if let Some(section) = Settings::trimmed(&self.download_sections) {
             args.push("--download-sections".into());
             args.push(section);
             args.push("--force-keyframes-at-cuts".into());
@@ -312,11 +313,11 @@ impl DownloadOptions {
         }
 
         // Tải playlist lớn: nghỉ giữa các video và lọc video.
-        if let Some(interval) = trimmed(&self.sleep_interval) {
+        if let Some(interval) = Settings::trimmed(&self.sleep_interval) {
             args.push("--sleep-interval".into());
             args.push(interval);
         }
-        if let Some(filters) = trimmed(&self.match_filters) {
+        if let Some(filters) = Settings::trimmed(&self.match_filters) {
             args.push("--match-filters".into());
             args.push(filters);
         }
@@ -339,20 +340,8 @@ impl DownloadOptions {
     }
 }
 
-/// Danh sách loại SponsorBlock mặc định.
-const DEFAULT_SPONSORBLOCK_CATEGORIES: &str = "sponsor";
-
-/// Chuỗi đã cắt khoảng trắng, `None` nếu rỗng.
-fn trimmed(value: &Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string())
-}
-
 /// Các nhóm số trong chuỗi phiên bản: "2025.11.12" → [2025, 11, 12].
-fn version_numbers(text: &str) -> Vec<u64> {
+pub(crate) fn version_numbers(text: &str) -> Vec<u64> {
     text.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
@@ -428,12 +417,6 @@ impl JobManager {
             options: Arc::new(Mutex::new(DownloadOptions::default())),
             sched: Arc::new(Mutex::new(SchedulerState::default())),
             spawner,
-        }
-    }
-
-    pub fn set_config(&self, config: ToolConfig) {
-        if let Ok(mut cur) = self.config.lock() {
-            *cur = config;
         }
     }
 
@@ -810,10 +793,7 @@ async fn run_job(
                     }
                     if let Ok(mut b) = buf.lock() {
                         b.push_str(&String::from_utf8_lossy(&chunk));
-                        if b.len() > 64_000 {
-                            let cut = b.len() - 32_000;
-                            b.drain(..cut);
-                        }
+                        trim_stderr_front(&mut b);
                     }
                 }
             }
@@ -944,6 +924,11 @@ async fn run_job(
         match move_to_output(file, &tmp_dir, &output_dir, &title).await {
             Ok(dest) => moved.push(dest),
             Err(message) => {
+                // Dọn file đã chuyển trước đó, giống nhánh hủy ở trên:
+                // không để sót bản cũ trong thư mục lưu rồi tạo bản "(1)".
+                for done in &moved {
+                    let _ = tokio::fs::remove_file(done).await;
+                }
                 ctx.patch(&id, |j| {
                     j.status = JobStatus::Error;
                     j.error = Some(message);
@@ -1162,10 +1147,29 @@ async fn move_to_output(
         }
     };
 
-    let dest = paths::unique_path(&dest_dir, &clean_name);
+    // Giữ chỗ đích bằng create_new: hai job chạy song song không thể cùng
+    // nhận một đích rồi job sau ghi đè job trước.
+    let dest = loop {
+        let candidate = paths::unique_path(&dest_dir, &clean_name);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(handle) => {
+                drop(handle);
+                break candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không lưu được file: {e}")),
+        }
+    };
     if tokio::fs::rename(file, &dest).await.is_err() {
-        // Khác ổ đĩa → sao chép.
+        // Khác ổ đĩa → sao chép. Lỗi giữa chừng phải xoá file dở dang ở đích,
+        // không để lại file `.mp4` cụt tưởng là bản tải xong.
         if let Err(e) = tokio::fs::copy(file, &dest).await {
+            let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Không lưu được file: {e}"));
         }
         let _ = tokio::fs::remove_file(file).await;
@@ -1195,22 +1199,23 @@ fn is_fragment(path: &Path) -> bool {
     if ext == "part" || ext == "ytdl" || ext == "temp" {
         return true;
     }
+    // Chỉ segment cuối trước đuôi file mới là mã mảnh ("ten.f140.mp4").
+    // Đoạn giữa tên như "show.f140.live [id].mp4" là file kết quả hợp lệ.
     path.file_stem()
-        .map(|s| {
-            s.to_string_lossy().split('.').any(|part| {
-                let Some(rest) = part.strip_prefix('f') else {
-                    return false;
-                };
-                if rest.is_empty() {
-                    return false;
-                }
-                // "f140" hoặc "f1600692025428656v": phần số, có thể thêm chữ cái cuối.
-                let digits = match rest.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
-                    Some(d) => d,
-                    None => rest,
-                };
-                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-            })
+        .and_then(|s| s.to_string_lossy().rsplit_once('.').map(|(_, last)| last.to_string()))
+        .map(|part| {
+            let Some(rest) = part.strip_prefix('f') else {
+                return false;
+            };
+            if rest.is_empty() {
+                return false;
+            }
+            // "f140" hoặc "f1600692025428656v": phần số, có thể thêm chữ cái cuối.
+            let digits = match rest.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+                Some(d) => d,
+                None => rest,
+            };
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
         })
         .unwrap_or(false)
 }
@@ -1265,6 +1270,19 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
         job.percent =
             ((job.downloaded as f64 / job.total as f64) * 100.0).clamp(0.0, 100.0) as f32;
     }
+}
+
+/// Giữ tối đa ~64 KB cuối của stderr. Điểm cắt phải nằm ở biên ký tự:
+/// cắt giữa ký tự UTF-8 nhiều byte làm `drain` panic, reader chết, pipe đầy.
+fn trim_stderr_front(buf: &mut String) {
+    if buf.len() <= 64_000 {
+        return;
+    }
+    let mut cut = buf.len() - 32_000;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
 }
 
 fn parse_u64(text: &str) -> Option<u64> {
@@ -1364,6 +1382,19 @@ mod tests {
             "3.1M views _ GTA 6 [2333040114038920].mp4"
         )));
         assert!(!is_fragment(Path::new("video.mp4")));
+        // Đoạn f<digits> ở giữa tên không phải mảnh — đây là file kết quả.
+        assert!(!is_fragment(Path::new("show.f140.live [123].mp4")));
+        // Không có dấu chấm trước mã → không phải mảnh.
+        assert!(!is_fragment(Path::new("f140.mp4")));
+    }
+
+    #[test]
+    fn stderr_trim_keeps_char_boundary() {
+        let mut buf = "é".repeat(40_000); // 80_000 byte, cắt nửa ký tự nếu không cẩn thận
+        trim_stderr_front(&mut buf);
+        assert!(buf.len() <= 64_000, "{}", buf.len());
+        assert!(buf.is_char_boundary(buf.len()));
+        assert!(buf.chars().all(|c| c == 'é'));
     }
 
     #[tokio::test]
@@ -1513,6 +1544,18 @@ mod tests {
         assert!(args.iter().any(|a| a == "--download-archive"), "{args:?}");
         // Chưa bật JS runtime nên không có --js-runtimes.
         assert!(!args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+    }
+
+    #[test]
+    fn cookies_file_wins_over_browser() {
+        let options = DownloadOptions {
+            cookie_source: CookieSource::Firefox,
+            cookies_file: Some("cookies.txt".into()),
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, None);
+        assert!(args.windows(2).any(|w| w == ["--cookies", "cookies.txt"]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--cookies-from-browser"), "{args:?}");
     }
 
     #[test]

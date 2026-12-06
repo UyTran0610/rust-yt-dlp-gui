@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, RichText, Stroke, Vec2};
-use futures_util::stream::{self, StreamExt};
+use tokio::task::JoinSet;
 
 use crate::download::{DownloadOptions, FormatMode, JobManager, JobStatus, ToolConfig};
 use crate::settings::{
@@ -378,6 +378,8 @@ pub struct App {
     manager: Arc<JobManager>,
     show_settings: bool,
     fetching: Arc<AtomicBool>,
+    /// Huỷ đợt lấy thông tin đang chạy (xoá danh sách khi đang lấy).
+    fetch_cancel: Arc<AtomicBool>,
     notice: Notice,
     /// Menu ngữ cảnh của ô nhập URL đang mở hay không.
     ctx_menu_open: bool,
@@ -399,6 +401,8 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let _ = paths::ensure_dirs();
+        // Dọn file tải dở sót lại từ lần chạy trước (chưa có job nào chạy).
+        paths::clear_tmp_dir();
 
         // Font mặc định của egui không có dấu tiếng Việt → nhúng DejaVu Sans.
         let mut fonts = egui::FontDefinitions::default();
@@ -494,6 +498,7 @@ impl App {
             manager,
             show_settings: false,
             fetching: Arc::new(AtomicBool::new(false)),
+            fetch_cancel: Arc::new(AtomicBool::new(false)),
             notice: Notice::default(),
             ctx_menu_open: false,
             ctx_menu_pos: egui::Pos2::ZERO,
@@ -614,7 +619,7 @@ impl App {
                     .map(PathBuf::from)
                     .filter(|p| p.is_file())
                     .or_else(ffmpeg::find_existing)
-                    .or_else(ffmpeg::find_in_path);
+                    .or_else(|| paths::find_in_path(ffmpeg::binary_name()));
                 let version = match ffmpeg.as_ref() {
                     Some(p) => ffmpeg::version(p).await.ok(),
                     None => None,
@@ -642,7 +647,7 @@ impl App {
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .or_else(ytdlp::find_existing)
-                .or_else(ytdlp::find_in_path)
+                .or_else(|| paths::find_in_path(ytdlp::binary_name()))
             {
                 Some(path) => {
                     let version = ytdlp::version(&path).await.ok();
@@ -658,7 +663,7 @@ impl App {
                     if is_managed {
                       if let Ok(latest) = ytdlp::latest_version(channel).await {
                         if is_newer_version(&latest, version.as_deref().unwrap_or("")) {
-                            set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
+                          if try_begin_install(&tools, Tool::Ytdlp) {
                             match install_with_progress(&tools, Tool::Ytdlp, channel).await {
                                 Ok(version) => finish_ytdlp_install(&tools, Ok(version)),
                                 // Giữ bản cũ (vẫn chạy được), chỉ báo lỗi cập nhật.
@@ -669,6 +674,7 @@ impl App {
                                     }
                                 }
                             }
+                          }
                         } else if let Ok(mut t) = tools.lock() {
                             t.ytdlp_update = UpdateCheck::UpToDate;
                         }
@@ -677,9 +683,10 @@ impl App {
                     // Mất mạng: bỏ qua, không báo lỗi khi vừa mở app.
                 }
                 None => {
-                    set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
-                    let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
-                    finish_ytdlp_install(&tools, result);
+                    if try_begin_install(&tools, Tool::Ytdlp) {
+                        let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
+                        finish_ytdlp_install(&tools, result);
+                    }
                 }
             }
             sync_manager_tools(&tools, &manager);
@@ -722,7 +729,9 @@ impl App {
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
         let channel = self.settings.update_channel;
-        set_status(&tools, Tool::Ytdlp, ToolStatus::Working(0, 0));
+        if !try_begin_install(&tools, Tool::Ytdlp) {
+            return;
+        }
         self.rt.spawn(async move {
             let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
             finish_ytdlp_install(&tools, result);
@@ -733,7 +742,9 @@ impl App {
     /// Tải Deno (JavaScript runtime) cho yt-dlp.
     fn install_js_runtime(&mut self) {
         let tools = Arc::clone(&self.tools);
-        set_status(&tools, Tool::Js, ToolStatus::Working(0, 0));
+        if !try_begin_install(&tools, Tool::Js) {
+            return;
+        }
         self.rt.spawn(async move {
             let result = install_with_progress(&tools, Tool::Js, UpdateChannel::Stable).await;
             if let Ok(mut t) = tools.lock() {
@@ -757,7 +768,9 @@ impl App {
         let manager = Arc::clone(&self.manager);
         // Đặt trạng thái ngay để nút đổi sang "Đang tải…" (trước đây phải chờ
         // gói dữ liệu đầu tiên mới đổi, người dùng dễ bấm nhiều lần).
-        set_status(&tools, Tool::Ffmpeg, ToolStatus::Working(0, 0));
+        if !try_begin_install(&tools, Tool::Ffmpeg) {
+            return;
+        }
         self.rt.spawn(async move {
             let result = install_with_progress(&tools, Tool::Ffmpeg, UpdateChannel::Stable).await;
             let path = ffmpeg::managed_path();
@@ -867,6 +880,7 @@ impl App {
 
     /// Xoá các thẻ không còn phiên tải đang chạy (giữ lại thẻ đang tải).
     fn clear_idle_cards(&mut self) {
+        self.fetch_cancel.store(true, Ordering::Relaxed);
         let (forget_ids, thumb_urls) = {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
@@ -944,6 +958,10 @@ impl App {
             self.notice.set("Chưa nhập URL nào hợp lệ", true);
             return;
         }
+        if self.fetching.load(Ordering::Relaxed) {
+            self.notice.set("Đang lấy thông tin — đợi đợt này xong rồi lấy tiếp", false);
+            return;
+        }
 
         let ytdlp = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone());
         let Some(ytdlp) = ytdlp else {
@@ -993,12 +1011,14 @@ impl App {
         }
 
         self.fetching.store(true, Ordering::Relaxed);
+        self.fetch_cancel.store(false, Ordering::Relaxed);
 
         let rt = self.rt.clone();
         let cards = Arc::clone(&self.cards);
         let thumbs = Arc::clone(&self.thumbs);
         let client = self.client.clone();
         let fetching = Arc::clone(&self.fetching);
+        let fetch_cancel = Arc::clone(&self.fetch_cancel);
         let notice = self.notice.clone();
         let playlist_mode = self.settings.playlist_mode;
         let fetch_opts = info::FetchOptions {
@@ -1012,7 +1032,11 @@ impl App {
             // 1. Dò từng URL: là video đơn hay playlist/kênh/album.
             //    Không đoán bằng "list=" nên kênh YouTube, album SoundCloud và
             //    trang cá nhân cũng được nhận diện đúng.
-            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode).await;
+            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, &fetch_cancel).await;
+            if fetch_cancel.load(Ordering::Relaxed) {
+                fetching.store(false, Ordering::Relaxed);
+                return;
+            }
 
             // 2. Thay thẻ placeholder của playlist bằng từng video trong đó.
             {
@@ -1076,14 +1100,20 @@ impl App {
             }
 
             // 3b. Tải thumbnail của video đơn — video trong playlist tải ở bước 4.
-            let mut thumb_jobs = stream::iter(thumb_urls)
-                .map(|url| cache_thumbnail(&client, &thumbs, url))
-                .buffer_unordered(FETCH_CONCURRENCY);
-            while thumb_jobs.next().await.is_some() {}
+            run_with_concurrency(thumb_urls, FETCH_CONCURRENCY, &fetch_cancel, |url| {
+                let client = client.clone();
+                let thumbs = thumbs.clone();
+                async move { cache_thumbnail(&client, &thumbs, url).await }
+            })
+            .await;
+            if fetch_cancel.load(Ordering::Relaxed) {
+                fetching.store(false, Ordering::Relaxed);
+                return;
+            }
 
             // 4. Lấy thông tin chi tiết cho các video trong playlist — 4 video
             //    cùng lúc.
-            let jobs = stream::iter(targets).map(|url| {
+            let results = run_with_concurrency(targets, FETCH_CONCURRENCY, &fetch_cancel, |url| {
                 let ytdlp = ytdlp.clone();
                 let client = client.clone();
                 let thumbs = thumbs.clone();
@@ -1104,9 +1134,13 @@ impl App {
                         }
                     }
                 }
-            });
-            let mut jobs = jobs.buffer_unordered(FETCH_CONCURRENCY);
-            while let Some(ok) = jobs.next().await {
+            })
+            .await;
+            if fetch_cancel.load(Ordering::Relaxed) {
+                fetching.store(false, Ordering::Relaxed);
+                return;
+            }
+            for ok in results {
                 if ok {
                     ok_count += 1;
                 } else {
@@ -1132,6 +1166,34 @@ impl App {
     // ------------------------------------------------------------------
 
     fn start_download(&mut self, url: &str, title: &str, format_id: Option<String>) {
+        // Chặn từ đầu nếu việc này chắc chắn cần ffmpeg mà chưa có:
+        // để tải xong mới lỗi thì file tạm bị xoá, tốn băng thông.
+        let needs_ffmpeg = match self.mode {
+            FormatMode::Video => true,
+            FormatMode::Audio => self.settings.audio_format.needs_ffmpeg(),
+        } || self.settings.embed_subtitles
+            || self.settings.embed_thumbnail
+            || self.settings.embed_metadata
+            || self.settings.embed_chapters
+            || self.settings.sponsorblock != SponsorBlockMode::Off
+            || self.settings.split_chapters
+            || Settings::trimmed(&self.settings.download_sections).is_some();
+        if needs_ffmpeg {
+            let ready = self
+                .tools
+                .lock()
+                .map(|t| {
+                    t.ffmpeg_path.is_some() || matches!(t.ffmpeg_status, ToolStatus::Unknown)
+                })
+                .unwrap_or(true);
+            if !ready {
+                self.notice.set(
+                    "Cần ffmpeg cho việc này — mở Cài đặt và bấm \"Tải ffmpeg\" rồi tải lại",
+                    true,
+                );
+                return;
+            }
+        }
         let job_id = self
             .manager
             .start(url.to_string(), title.to_string(), self.mode, format_id);
@@ -1183,6 +1245,32 @@ impl App {
         };
         for (url, title, format_id) in ready {
             self.start_download(&url, &title, format_id);
+        }
+    }
+
+    /// Đổi codec sau khi đã lấy thông tin: chip cũ có thể là VP9/AV1 đã lưu
+    /// format_id cụ thể, tải thẳng sẽ thắng setting mới. Bỏ thẻ chưa có job
+    /// và lấy lại thông tin theo codec mới.
+    fn refresh_cards_for_new_codec(&mut self) {
+        if self.fetching.load(Ordering::Relaxed) {
+            // Đang có đợt lấy thông tin chạy: giữ nguyên danh sách, đợt fetch
+            // mới lần sau sẽ theo codec mới.
+            return;
+        }
+        let urls: Vec<String> = {
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let urls: Vec<String> = cards
+                .iter()
+                .filter(|c| c.job.is_none())
+                .map(|c| c.url.clone())
+                .collect();
+            cards.retain(|c| c.job.is_some());
+            urls
+        };
+        if !urls.is_empty() {
+            self.fetch_urls(urls);
         }
     }
 
@@ -1531,7 +1619,10 @@ impl App {
             .fill(if fetching { pal.muted } else { pal.accent })
             .stroke(Stroke::new(1.0, if fetching { pal.muted } else { pal.accent }));
             let fetch_w = (ui.available_width() - spinner_w).max(140.0);
-            if ui.add_sized([fetch_w, row_h], button).clicked() {
+            let resp = ui
+                .add_enabled_ui(!fetching, |ui| ui.add_sized([fetch_w, row_h], button))
+                .inner;
+            if resp.clicked() {
                 fetch_clicked = true;
             }
 
@@ -1999,6 +2090,9 @@ impl App {
                                         .color(pal.muted)
                                         .size(SIZE_SECONDARY),
                                 );
+                                if ui.small_button("Bỏ khỏi danh sách").clicked() {
+                                    actions.remove = Some(idx);
+                                }
                             }
                             CardState::InfoError(err) => {
                                 ui.label(
@@ -2453,6 +2547,7 @@ impl App {
 
                 let mut changed = false;
                 let mut tools_changed = false;
+                let mut codec_changed = false;
                 let js_before = self.settings.js_runtime;
 
                 // --- Cài đặt chung ---
@@ -2462,17 +2557,7 @@ impl App {
                 .default_open(true)
                 .show(ui, |ui| {
                     setting_label(ui, "Giao diện", &pal);
-                    let current_theme = self.theme;
-                    let mut new_theme = None;
-                    egui::ComboBox::from_id_salt("theme")
-                        .selected_text(current_theme.label())
-                        .show_ui(ui, |ui| {
-                            for t in ThemeMode::all() {
-                                if ui.selectable_label(t == current_theme, t.label()).clicked() {
-                                    new_theme = Some(t);
-                                }
-                            }
-                        });
+                    let new_theme = enum_combo(ui, "theme", self.theme, &ThemeMode::all(), |t| t.label());
                     if let Some(t) = new_theme {
                         self.set_theme(t, ui.ctx().clone());
                     }
@@ -2481,17 +2566,7 @@ impl App {
                     }
 
                     setting_label(ui, "Cỡ chữ và nút", &pal);
-                    let current_scale = self.settings.ui_scale;
-                    let mut new_scale = None;
-                    egui::ComboBox::from_id_salt("ui_scale")
-                        .selected_text(current_scale.label())
-                        .show_ui(ui, |ui| {
-                            for sc in UiScale::all() {
-                                if ui.selectable_label(sc == current_scale, sc.label()).clicked() {
-                                    new_scale = Some(sc);
-                                }
-                            }
-                        });
+                    let new_scale = enum_combo(ui, "ui_scale", self.settings.ui_scale, &UiScale::all(), |s| s.label());
                     if let Some(sc) = new_scale {
                         self.set_ui_scale(sc, ui.ctx().clone());
                     }
@@ -2535,20 +2610,7 @@ impl App {
                     });
 
                     setting_label(ui, "Khi link là playlist hoặc kênh", &pal);
-                    let current_playlist = self.settings.playlist_mode;
-                    let mut new_playlist = None;
-                    egui::ComboBox::from_id_salt("playlist_mode")
-                        .selected_text(current_playlist.label())
-                        .show_ui(ui, |ui| {
-                            for m in PlaylistMode::all() {
-                                if ui
-                                    .selectable_label(m == current_playlist, m.label())
-                                    .clicked()
-                                {
-                                    new_playlist = Some(m);
-                                }
-                            }
-                        });
+                    let new_playlist = enum_combo(ui, "playlist_mode", self.settings.playlist_mode, &PlaylistMode::all(), |m| m.label());
                     if let Some(m) = new_playlist {
                         self.settings.playlist_mode = m;
                         changed = true;
@@ -2560,20 +2622,7 @@ impl App {
                     );
 
                     setting_label(ui, "Định dạng âm thanh (khi tải MP3)", &pal);
-                    let current_audio = self.settings.audio_format;
-                    let mut new_audio = None;
-                    egui::ComboBox::from_id_salt("audio_format")
-                        .selected_text(current_audio.label())
-                        .show_ui(ui, |ui| {
-                            for f in AudioFormat::all() {
-                                if ui
-                                    .selectable_label(f == current_audio, f.label())
-                                    .clicked()
-                                {
-                                    new_audio = Some(f);
-                                }
-                            }
-                        });
+                    let new_audio = enum_combo(ui, "audio_format", self.settings.audio_format, &AudioFormat::all(), |f| f.label());
                     if let Some(f) = new_audio {
                         self.settings.audio_format = f;
                         changed = true;
@@ -2582,20 +2631,7 @@ impl App {
                     // Chất lượng chỉ có ý nghĩa với MP3.
                     if self.settings.audio_format == AudioFormat::Mp3 {
                         setting_label(ui, "Chất lượng MP3", &pal);
-                        let current_quality = self.settings.mp3_quality;
-                        let mut new_quality = None;
-                        egui::ComboBox::from_id_salt("mp3_quality")
-                            .selected_text(current_quality.label())
-                            .show_ui(ui, |ui| {
-                                for q in Mp3Quality::all() {
-                                    if ui
-                                        .selectable_label(q == current_quality, q.label())
-                                        .clicked()
-                                    {
-                                        new_quality = Some(q);
-                                    }
-                                }
-                            });
+                        let new_quality = enum_combo(ui, "mp3_quality", self.settings.mp3_quality, &Mp3Quality::all(), |q| q.label());
                         if let Some(q) = new_quality {
                             self.settings.mp3_quality = q;
                             changed = true;
@@ -2604,23 +2640,11 @@ impl App {
                     setting_hint(ui, "Chỉ dùng khi bấm nút tải MP3.", &pal);
 
                     setting_label(ui, "Chất lượng hình ảnh", &pal);
-                    let current_codec = self.settings.video_codec;
-                    let mut new_codec = None;
-                    egui::ComboBox::from_id_salt("video_codec")
-                        .selected_text(current_codec.label())
-                        .show_ui(ui, |ui| {
-                            for c in VideoCodec::all() {
-                                if ui
-                                    .selectable_label(c == current_codec, c.label())
-                                    .clicked()
-                                {
-                                    new_codec = Some(c);
-                                }
-                            }
-                        });
+                    let new_codec = enum_combo(ui, "video_codec", self.settings.video_codec, &VideoCodec::all(), |c| c.label());
                     if let Some(c) = new_codec {
                         self.settings.video_codec = c;
                         changed = true;
+                        codec_changed = true;
                     }
                     setting_hint(
                         ui,
@@ -2735,20 +2759,7 @@ impl App {
                 .default_open(false)
                 .show(ui, |ui| {
                     setting_label(ui, "Cách xử lý", &pal);
-                    let current_sb = self.settings.sponsorblock;
-                    let mut new_sb = None;
-                    egui::ComboBox::from_id_salt("sponsorblock")
-                        .selected_text(current_sb.label())
-                        .show_ui(ui, |ui| {
-                            for m in SponsorBlockMode::all() {
-                                if ui
-                                    .selectable_label(m == current_sb, m.label())
-                                    .clicked()
-                                {
-                                    new_sb = Some(m);
-                                }
-                            }
-                        });
+                    let new_sb = enum_combo(ui, "sponsorblock", self.settings.sponsorblock, &SponsorBlockMode::all(), |m| m.label());
                     if let Some(m) = new_sb {
                         self.settings.sponsorblock = m;
                         changed = true;
@@ -2783,20 +2794,7 @@ impl App {
                 .default_open(false)
                 .show(ui, |ui| {
                     setting_label(ui, "Video cần đăng nhập", &pal);
-                    let current_cookie = self.settings.cookie_source;
-                    let mut new_cookie = None;
-                    egui::ComboBox::from_id_salt("cookie_source")
-                        .selected_text(current_cookie.label())
-                        .show_ui(ui, |ui| {
-                            for c in CookieSource::all() {
-                                if ui
-                                    .selectable_label(c == current_cookie, c.label())
-                                    .clicked()
-                                {
-                                    new_cookie = Some(c);
-                                }
-                            }
-                        });
+                    let new_cookie = enum_combo(ui, "cookie_source", self.settings.cookie_source, &CookieSource::all(), |c| c.label());
                     if let Some(c) = new_cookie {
                         self.settings.cookie_source = c;
                         changed = true;
@@ -2996,20 +2994,7 @@ impl App {
                     }
 
                     setting_label(ui, "Bản cập nhật của yt-dlp", &pal);
-                    let current_channel = self.settings.update_channel;
-                    let mut new_channel = None;
-                    egui::ComboBox::from_id_salt("update_channel")
-                        .selected_text(current_channel.label())
-                        .show_ui(ui, |ui| {
-                            for c in UpdateChannel::all() {
-                                if ui
-                                    .selectable_label(c == current_channel, c.label())
-                                    .clicked()
-                                {
-                                    new_channel = Some(c);
-                                }
-                            }
-                        });
+                    let new_channel = enum_combo(ui, "update_channel", self.settings.update_channel, &UpdateChannel::all(), |c| c.label());
                     if let Some(c) = new_channel {
                         self.settings.update_channel = c;
                         changed = true;
@@ -3066,20 +3051,7 @@ impl App {
                             .bold_font()
                             .color(pal.fg),
                     );
-                    let current_js = self.settings.js_runtime;
-                    let mut new_js = None;
-                    egui::ComboBox::from_id_salt("js_runtime")
-                        .selected_text(current_js.label())
-                        .show_ui(ui, |ui| {
-                            for c in JsRuntimeChoice::all() {
-                                if ui
-                                    .selectable_label(c == current_js, c.label())
-                                    .clicked()
-                                {
-                                    new_js = Some(c);
-                                }
-                            }
-                        });
+                    let new_js = enum_combo(ui, "js_runtime", self.settings.js_runtime, &JsRuntimeChoice::all(), |c| c.label());
                     if let Some(c) = new_js {
                         self.settings.js_runtime = c;
                         changed = true;
@@ -3106,6 +3078,9 @@ impl App {
                     if self.settings.js_runtime != js_before {
                         self.refresh_js_runtime();
                     }
+                }
+                if codec_changed {
+                    self.refresh_cards_for_new_codec();
                 }
                 if tools_changed {
                     // Đường dẫn công cụ hoặc kênh cập nhật đã đổi → dò lại.
@@ -3449,6 +3424,27 @@ fn example_hint(example: &str, pal: &Palette) -> RichText {
     RichText::new(format!("VD: {example}")).color(pal.placeholder)
 }
 
+/// ComboBox chọn một giá trị enum. Trả về giá trị mới nếu người dùng chọn.
+fn enum_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    current: T,
+    options: &[T],
+    label: impl Fn(T) -> &'static str,
+) -> Option<T> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(label(current))
+        .show_ui(ui, |ui| {
+            for &option in options {
+                if ui.selectable_label(option == current, label(option)).clicked() {
+                    picked = Some(option);
+                }
+            }
+        });
+    picked
+}
+
 /// Nhãn của một cài đặt: đậm hơn chú thích và có khoảng thở phía trên để
 /// không dính vào chú thích của cài đặt trước.
 fn setting_label(ui: &mut egui::Ui, text: &str, pal: &Palette) {
@@ -3636,6 +3632,28 @@ fn format_eta(seconds: u64) -> String {
     }
 }
 
+/// Claim quyền cài một công cụ: chỉ đặt Working và trả true nếu chưa ai cài.
+/// Hai đợt cài song song cùng ghi một file tạm `.new` sẽ hỏng file.
+fn try_begin_install(tools: &Arc<Mutex<ToolState>>, tool: Tool) -> bool {
+    let Ok(mut t) = tools.lock() else {
+        return false;
+    };
+    let status = match tool {
+        Tool::Ytdlp => &t.ytdlp_status,
+        Tool::Ffmpeg => &t.ffmpeg_status,
+        Tool::Js => &t.js_status,
+    };
+    if matches!(status, ToolStatus::Working(_, _)) {
+        return false;
+    }
+    match tool {
+        Tool::Ytdlp => t.ytdlp_status = ToolStatus::Working(0, 0),
+        Tool::Ffmpeg => t.ffmpeg_status = ToolStatus::Working(0, 0),
+        Tool::Js => t.js_status = ToolStatus::Working(0, 0),
+    }
+    true
+}
+
 fn set_status(tools: &Arc<Mutex<ToolState>>, tool: Tool, status: ToolStatus) {
     if let Ok(mut t) = tools.lock() {
         match tool {
@@ -3702,22 +3720,55 @@ fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
     }
 }
 
-/// Các nhóm số trong chuỗi phiên bản: "2025.01.15" → [2025, 1, 15],
-/// "7.1.1 (essentials)" → [7, 1, 1].
-fn version_numbers(text: &str) -> Vec<u64> {
-    text.split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect()
-}
-
 /// `latest` có mới hơn `current` không. Không đọc được bản hiện tại → coi là có.
 fn is_newer_version(latest: &str, current: &str) -> bool {
-    let cur = version_numbers(current);
+    let cur = crate::download::version_numbers(current);
     if cur.is_empty() {
         return true;
     }
-    version_numbers(latest) > cur
+    crate::download::version_numbers(latest) > cur
+}
+
+/// Chạy các future từ `make` với tối đa `limit` future cùng lúc.
+/// Khi `cancel` bật, dừng nạp việc mới và bỏ các task đang chờ (kết quả đã xong giữ lại một phần).
+async fn run_with_concurrency<I, F, Fut, T>(
+    items: I,
+    limit: usize,
+    cancel: &AtomicBool,
+    mut make: F,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut iter = items.into_iter();
+    let mut set: JoinSet<T> = JoinSet::new();
+    let mut out = Vec::new();
+    for _ in 0..limit.max(1) {
+        if cancel.load(Ordering::Relaxed) {
+            return out;
+        }
+        match iter.next() {
+            Some(item) => {
+                set.spawn(make(item));
+            }
+            None => break,
+        }
+    }
+    while let Some(res) = set.join_next().await {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(value) = res {
+            out.push(value);
+        }
+        if let Some(item) = iter.next() {
+            set.spawn(make(item));
+        }
+    }
+    out
 }
 
 /// Dò mỗi URL xem là video đơn hay playlist/kênh (tối đa 4 lệnh cùng lúc).
@@ -3729,11 +3780,10 @@ async fn resolve_targets(
     urls: &[String],
     opts: info::FetchOptions,
     mode: PlaylistMode,
+    cancel: &AtomicBool,
 ) -> Vec<(String, Result<info::Probe, String>)> {
     let ytdlp = ytdlp.to_path_buf();
-    // `cloned()` để closure nhận `String` (sở hữu được) — tránh vòng đời
-    // kiếm của iterator làm future không đáp ứng 'static.
-    let requests = urls.iter().cloned().map(|url| {
+    run_with_concurrency(urls.iter().cloned(), FETCH_CONCURRENCY, cancel, |url| {
         let ytdlp = ytdlp.clone();
         let mut opts = opts.clone();
         opts.single = wants_single_video(&url, mode);
@@ -3743,14 +3793,8 @@ async fn resolve_targets(
                 .map_err(|e| e.to_string());
             (url, result)
         }
-    });
-
-    let mut out = Vec::new();
-    let mut stream = stream::iter(requests).buffer_unordered(FETCH_CONCURRENCY);
-    while let Some(item) = stream.next().await {
-        out.push(item);
-    }
-    out
+    })
+    .await
 }
 
 /// Theo chế độ playlist, URL này cần lấy đúng một video hay bung toàn bộ.
@@ -3781,25 +3825,38 @@ fn has_video_id(url: &str) -> bool {
 }
 
 /// Tải ảnh thumbnail và lưu vào cache để thẻ video hiển thị.
+/// URL thumbnail do nguồn bên ngoài cấp: đọc theo chunk và bỏ nếu quá 5 MB,
+/// không nạp toàn bộ thân trả lời vào RAM.
 async fn cache_thumbnail(
     client: &reqwest::Client,
     thumbs: &ThumbCache,
     url: String,
 ) {
+    const MAX_THUMB_BYTES: usize = 5_000_000;
     if url.is_empty() {
         return;
     }
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok(mut resp) = client.get(&url).send().await else {
         return;
     };
     if !resp.status().is_success() {
         return;
     }
-    let Ok(bytes) = resp.bytes().await else {
-        return;
-    };
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_THUMB_BYTES {
+                    return;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return,
+        }
+    }
     if let Ok(mut t) = thumbs.lock() {
-        t.insert(url, bytes.to_vec().into());
+        t.insert(url, bytes.into());
     }
 }
 

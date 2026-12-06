@@ -16,7 +16,6 @@ pub struct RawFormat {
     pub vcodec: Option<String>,
     pub acodec: Option<String>,
     pub tbr: Option<f64>,
-    pub abr: Option<f64>,
     pub filesize: Option<u64>,
     pub filesize_approx: Option<u64>,
 }
@@ -151,11 +150,10 @@ pub fn friendly_error(raw: &str) -> String {
     }
 }
 
-/// Thêm tham số lấy cookie (trình duyệt hoặc file cookies.txt) nếu có.
+/// Thêm tham số lấy cookie. File cookies.txt thắng trình duyệt: gửi cả hai
+/// thì yt-dlp trích cookie trình duyệt trước và lỗi của nó là lỗi chí tử,
+/// file hợp lệ không cứu được.
 fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
-    if let Some(browser) = opts.cookie_source.browser() {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
     if let Some(file) = opts
         .cookies_file
         .as_deref()
@@ -163,6 +161,8 @@ fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
         .filter(|f| !f.is_empty())
     {
         cmd.arg("--cookies").arg(file);
+    } else if let Some(browser) = opts.cookie_source.browser() {
+        cmd.arg("--cookies-from-browser").arg(browser);
     }
 }
 
@@ -449,7 +449,6 @@ mod tests {
                 vcodec: Some("avc1".into()),
                 acodec: Some("none".into()),
                 tbr: Some(4000.0),
-                abr: None,
                 filesize: Some(40_000_000),
                 filesize_approx: None,
             },
@@ -460,7 +459,6 @@ mod tests {
                 vcodec: Some("avc1".into()),
                 acodec: Some("none".into()),
                 tbr: Some(2000.0),
-                abr: None,
                 filesize: Some(20_000_000),
                 filesize_approx: None,
             },
@@ -471,7 +469,6 @@ mod tests {
                 vcodec: Some("none".into()),
                 acodec: Some("opus".into()),
                 tbr: None,
-                abr: Some(160.0),
                 filesize: Some(5_000_000),
                 filesize_approx: None,
             },
@@ -495,7 +492,6 @@ mod tests {
             vcodec: Some("avc1".into()),
             acodec: Some("none".into()),
             tbr: Some(1000.0),
-            abr: None,
             filesize: None,
             filesize_approx: None,
         }];

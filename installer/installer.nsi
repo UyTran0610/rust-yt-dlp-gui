@@ -76,6 +76,7 @@ Section "Gỡ cài đặt" SecUninstall
   RMDir /r "$INSTDIR\tools"
   RMDir /r "$INSTDIR\tmp"
   Delete "$INSTDIR\settings.json"
+  Delete "$INSTDIR\download-archive.txt"
   RMDir "$INSTDIR"
   Delete "$DESKTOP\Rust yt-dlp GUI.lnk"
   RMDir /r "$SMPROGRAMS\Rust yt-dlp GUI"

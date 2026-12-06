@@ -6,7 +6,6 @@
 //! ```
 
 use anyhow::Result;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
@@ -20,6 +19,7 @@ pub async fn run(
     template: Option<String>,
 ) -> Result<()> {
     paths::ensure_dirs()?;
+    paths::clear_tmp_dir();
     println!("== Rust yt-dlp GUI — self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 
@@ -40,7 +40,7 @@ pub async fn run(
         ffmpeg::install_latest(None).await?;
         println!("ffmpeg         : đã cài vào {}", ffmpeg::managed_path().display());
     }
-    match ffmpeg::find_existing().or_else(ffmpeg::find_in_path) {
+    match ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())) {
         Some(p) => println!("ffmpeg         : {}", p.display()),
         None => println!("ffmpeg         : chưa cài (cần cho ghép video / MP3)"),
     }
@@ -118,7 +118,7 @@ async fn run_download(
     let version = ytdlp::version(ytdlp).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
-        ffmpeg: ffmpeg::find_existing().or_else(ffmpeg::find_in_path),
+        ffmpeg: ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())),
         ytdlp_version: version,
         output_dir: output_dir.clone(),
     }));
@@ -170,10 +170,4 @@ async fn run_download(
 
     let _ = tokio::fs::remove_dir_all(&output_dir).await;
     Ok(())
-}
-
-/// Đường dẫn thư mục lưu mặc định (dùng cho thông tin).
-#[allow(dead_code)]
-pub fn default_output_dir() -> PathBuf {
-    paths::default_output_dir()
 }
