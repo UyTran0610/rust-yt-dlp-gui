@@ -1652,7 +1652,6 @@ impl App {
             self.pending_fetch = true;
         }
 
-        const URL_EDIT_SALT: &str = "url_input_edit";
         let mut fetch_clicked = false;
 
         // Ô nhập URL. Rộng hết hàng; các nút phụ nằm ngay dưới để người mới
@@ -1665,17 +1664,20 @@ impl App {
         // Id của TextEdit lấy thẳng từ response để chắc chắn trùng với
         // id mà egui dùng lưu TextEditState — dùng để biết vùng đang bôi
         // đen khi Dán/Chép/Cắt/Chọn tất cả.
-        let (edit_out, _) = egui::TextEdit::multiline(&mut self.url_input)
-            .id_salt(URL_EDIT_SALT)
-            .hint_text(
+        let area = show_url_input(
+            ui,
+            &mut self.url_input,
+            Some(
                 RichText::new("Dán URL, từ khoá tìm kiếm (ytsearch5:…) — mỗi dòng một mục")
                     .color(pal.placeholder),
-            )
-            .desired_width(f32::INFINITY)
-            .desired_rows(3)
-            .show_returning_text(ui);
-        let edit_state_id = edit_out.response.id;
-        let edit_rect = edit_out.response.rect;
+            ),
+        );
+        let edit_resp = area.inner.response;
+        let edit_state_id = edit_resp.id;
+        // Rect response của TextEdit tràn quá viewport khi nội dung dài:
+        // giao với viewport của ScrollArea để menu chuột phải (url_context_menu)
+        // không mở khi bấm vào thẻ/nút nằm dưới ô nhập.
+        let edit_rect = edit_resp.rect.intersect(area.inner_rect);
 
         ui.horizontal_wrapped(|ui| {
             if action_button(ui, "Dán link", pal)
@@ -1684,7 +1686,7 @@ impl App {
             {
                 if let Some(text) = clipboard::get_text() {
                     clipboard::paste(&mut self.url_input, &edit_state_id, ui.ctx(), &text);
-                    edit_out.response.request_focus();
+                    edit_resp.request_focus();
                     self.pending_fetch = true;
                 }
             }
@@ -1694,7 +1696,7 @@ impl App {
             {
                 self.url_input.clear();
                 self.last_url_input.clear();
-                edit_out.response.request_focus();
+                edit_resp.request_focus();
             }
             if action_button(ui, "Nhập từ file .txt", pal)
                 .on_hover_text("Thêm danh sách link từ file .txt (mỗi dòng một link)")
@@ -1894,7 +1896,10 @@ impl App {
         jobs: &HashMap<String, crate::download::Job>,
     ) {
 
+        // id_salt riêng: mặc định mọi ScrollArea dùng chung id, sibling
+        // cùng cột (ô nhập link) sẽ cuộn theo nhau.
         egui::ScrollArea::vertical()
+            .id_salt("card_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if cards.is_empty() {
@@ -3489,6 +3494,60 @@ fn secondary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, pal.border))
 }
 
+/// Ô nhập URL nhiều dòng trong ScrollArea giới hạn 1/5 chiều cao khả dụng:
+/// nội dung thừa cuộn bên trong ô thay vì tràn màn hình. `id_salt` riêng để
+/// không dùng chung offset với ScrollArea danh sách thẻ bên dưới (cả hai là
+/// anh em trong cùng cột, mặc định dùng chung id).
+///
+/// Khi egui đã thấy touch screen, TextEdit dùng Sense::click khi chưa có
+/// focus nên click chỉ nhận focus mà không đặt con trỏ theo điểm click
+/// (con trỏ cũ có thể nằm ngoài viewport này). Click-only sense thì tự đặt
+/// con trỏ theo điểm click — kể cả khi đã có con trỏ cũ (vừa click lại sau
+/// khi mất focus); double/triple click do egui tự chọn từ/dòng nên giữ nguyên.
+fn show_url_input(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: Option<RichText>,
+) -> egui::containers::scroll_area::ScrollAreaOutput<
+    egui::widgets::text_edit::TextEditOutput,
+> {
+    let max_h = ui.available_height() / 5.0;
+    egui::ScrollArea::vertical()
+        .id_salt("url_input_scroll")
+        .max_height(max_h)
+        .show(ui, |ui| {
+            let mut edit = egui::TextEdit::multiline(text)
+                .id_salt("url_input_edit")
+                .desired_width(f32::INFINITY)
+                .desired_rows(3);
+            if let Some(hint) = hint {
+                edit = edit.hint_text(hint);
+            }
+            let (edit_out, _) = edit.show_returning_text(ui);
+            let resp = &edit_out.response;
+            if resp.clicked()
+                && !resp.sense.senses_drag()
+                && !resp.double_clicked()
+                && !resp.triple_clicked()
+            {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    // Cùng công thức egui dùng cho click thường:
+                    // inner_rect.min chính là text_clip_rect.min.
+                    let ccursor = edit_out.galley.cursor_from_pos(
+                        pos - edit_out.text_clip_rect.min
+                            + egui::vec2(edit_out.galley.rect.left(), 0.0),
+                    );
+                    let mut state = edit_out.state.clone();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+                    state.store(ui.ctx(), resp.id);
+                }
+            }
+            edit_out
+        })
+}
+
 /// Nút phụ có hiệu ứng rê chuột: nền và viền chuyển dần sang màu nhấn.
 ///
 /// `egui::Button::fill` ghi đè trọn vẹn hiệu ứng hover mặc định của egui
@@ -4605,6 +4664,226 @@ mod tests {
 
         assert!(clicked[0], "chip của thẻ đầu phải bấm được");
         assert!(!clicked[1], "chip của thẻ sau không được bấm theo");
+    }
+
+    /// Vẽ ô nhập link qua đúng helper production `show_url_input`
+    /// (không hint) và ghi lại rect/focus của TextEdit.
+    fn draw_url_input(
+        ui: &mut egui::Ui,
+        text: &mut String,
+        rect: &mut egui::Rect,
+        focused: &mut bool,
+    ) {
+        let out = show_url_input(ui, text, None).inner;
+        *rect = out.response.rect;
+        *focused = out.response.has_focus();
+    }
+
+    /// Click vào ô nhập phải đặt con trỏ tại điểm click và nhìn thấy được,
+    /// kể cả khi egui đã thấy touch screen (khi đó TextEdit dùng Sense::click
+    /// và không tự đặt con trỏ theo điểm click) và kể cả khi click lại sau
+    /// khi đã mất focus (con trỏ cũ vẫn còn trong state).
+    #[test]
+    fn url_input_click_shows_cursor_at_click_point() {
+        fn frame(
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+            text: &mut String,
+            rect: &mut egui::Rect,
+            focused: &mut bool,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            let input = egui::RawInput {
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| draw_url_input(ui, text, rect, focused));
+            out.textures_delta.clear();
+            out.shapes
+        }
+        // scenario: 0 click thường, 1 đã có touch, 2 cuộn chuột xuống
+        // rồi click, 3 click đáy khung, 4 ô trống, 5 mất focus rồi click lại.
+        let run = |scenario: u32| {
+            let ctx = egui::Context::default();
+            let mut text = if scenario == 4 {
+                String::new()
+            } else {
+                "https://example.com/video\n".repeat(30)
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut focused = false;
+            if scenario == 1 || scenario == 5 {
+                frame(
+                    &ctx,
+                    vec![egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(1),
+                        phase: egui::TouchPhase::Start,
+                        pos: egui::pos2(100.0, 20.0),
+                        force: None,
+                    }],
+                    &mut text,
+                    &mut rect,
+                    &mut focused,
+                );
+                frame(
+                    &ctx,
+                    vec![egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(1),
+                        phase: egui::TouchPhase::End,
+                        pos: egui::pos2(100.0, 20.0),
+                        force: None,
+                    }],
+                    &mut text,
+                    &mut rect,
+                    &mut focused,
+                );
+            } else {
+                frame(&ctx, Vec::new(), &mut text, &mut rect, &mut focused);
+            }
+            let origin = rect.min;
+            if scenario == 2 {
+                // Cuộn xuống trong ô rồi click vào dòng đầu đang thấy.
+                frame(
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(origin + egui::vec2(10.0, 10.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -180.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    &mut text,
+                    &mut rect,
+                    &mut focused,
+                );
+                for _ in 0..3 {
+                    frame(&ctx, Vec::new(), &mut text, &mut rect, &mut focused);
+                }
+            }
+            let pos = if scenario == 3 {
+                origin + egui::vec2(10.0, 110.0)
+            } else if scenario == 5 {
+                origin + egui::vec2(10.0, 60.0)
+            } else {
+                origin + egui::vec2(10.0, 10.0)
+            };
+            if scenario == 5 {
+                // Click dòng đầu (đặt con trỏ), click ra ngoài khung (mất
+                // focus), rồi mới click `pos` ở dưới: click này phải tự đặt
+                // lại con trỏ dù con trỏ cũ vẫn còn trong state.
+                let pos_a = origin + egui::vec2(10.0, 10.0);
+                for p in [pos_a, egui::pos2(10.0, 400.0)] {
+                    frame(
+                        &ctx,
+                        vec![
+                            egui::Event::PointerMoved(p),
+                            egui::Event::PointerButton {
+                                pos: p,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::default(),
+                            },
+                        ],
+                        &mut text,
+                        &mut rect,
+                        &mut focused,
+                    );
+                    frame(
+                        &ctx,
+                        vec![egui::Event::PointerButton {
+                            pos: p,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::default(),
+                        }],
+                        &mut text,
+                        &mut rect,
+                        &mut focused,
+                    );
+                }
+                frame(&ctx, Vec::new(), &mut text, &mut rect, &mut focused);
+                assert!(
+                    ctx.input(|i| i.has_touch_screen()),
+                    "scenario 5: phải đang ở touch mode (Sense::click khi chưa focus)"
+                );
+                assert!(
+                    ctx.memory(|m| m.focused()).is_none(),
+                    "scenario 5: click ra ngoài phải làm ô nhập mất focus"
+                );
+            }
+            frame(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                &mut text,
+                &mut rect,
+                &mut focused,
+            );
+            frame(
+                &ctx,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                &mut text,
+                &mut rect,
+                &mut focused,
+            );
+            let shapes = frame(&ctx, Vec::new(), &mut text, &mut rect, &mut focused);
+            (focused, shapes, rect, pos)
+        };
+        // Con trỏ được vẽ thành một đoạn thẳng đứng tại vị trí con trỏ.
+        // Đoạn đó phải nằm ngay tại điểm click: x cách điểm click vài px
+        // (con trỏ đậu ở ranh giới ký tự gần nhất), y trong hàng chứa điểm
+        // click, và giao với clip rect của nó (click sát đáy khung thì
+        // con trỏ có thể bị cắt một phần).
+        fn cursor_near_click(shapes: &[egui::epaint::ClippedShape], pos: egui::Pos2) -> bool {
+            shapes.iter().any(|s| {
+                let egui::epaint::Shape::LineSegment { points, .. } = &s.shape else {
+                    return false;
+                };
+                if points.len() != 2 || points[0].x != points[1].x || points[0].y == points[1].y {
+                    return false;
+                }
+                let (y0, y1) = (
+                    points[0].y.min(points[1].y),
+                    points[0].y.max(points[1].y),
+                );
+                let visible = s.clip_rect.contains(points[0])
+                    || s.clip_rect.contains(points[1])
+                    || s.clip_rect.contains(egui::pos2(points[0].x, (y0 + y1) / 2.0));
+                visible
+                    && (points[0].x - pos.x).abs() <= 16.0
+                    && pos.y >= y0 - 8.0
+                    && pos.y <= y1 + 8.0
+            })
+        }
+        for scenario in 0..6 {
+            let (focused, shapes, _rect, pos) = run(scenario);
+            assert!(focused, "scenario {scenario}: click phải cho ô nhập nhận focus");
+            assert!(
+                cursor_near_click(&shapes, pos),
+                "scenario {scenario}: con trỏ phải hiện ngay tại điểm click {pos:?}"
+            );
+        }
     }
 
     #[test]
