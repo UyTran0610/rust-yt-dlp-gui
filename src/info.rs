@@ -130,7 +130,8 @@ pub fn friendly_error(raw: &str) -> String {
         return "Cần đăng nhập để xem video này — mở Cài đặt và chọn trình duyệt để dùng cookie"
             .into();
     }
-    if lower.contains("cookies database") || lower.contains("could not find") && lower.contains("cookie")
+    if lower.contains("cookies database")
+        || (lower.contains("could not find") && lower.contains("cookie"))
     {
         return "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn — hãy thử trình duyệt khác trong Cài đặt"
             .into();
@@ -311,6 +312,8 @@ struct VideoCandidate {
     size: Option<u64>,
     /// Codec video (ví dụ "avc1.640028", "av01.0.08M.08").
     vcodec: String,
+    /// Format này đã có sẵn luồng âm thanh (video + âm thanh chung một file).
+    has_audio: bool,
 }
 
 /// Giữ lại format tốt nhất cho mỗi độ phân giải, sắp xếp giảm dần.
@@ -352,6 +355,11 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
             tbr: f.tbr.unwrap_or(0.0),
             size: f.filesize.or(f.filesize_approx),
             vcodec: f.vcodec.clone().unwrap_or_default(),
+            has_audio: f
+                .acodec
+                .as_deref()
+                .map(|c| c != "none")
+                .unwrap_or(false),
         });
     }
 
@@ -385,7 +393,14 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
     let mut out: Vec<FormatOption> = by_height
         .into_values()
         .map(|c| {
-            let size = c.size.map(|s| s.saturating_add(audio_size.unwrap_or(0)));
+            // Format đã có sẵn âm thanh thì không cộng thêm luồng âm thanh riêng.
+            let size = c.size.map(|s| {
+                if c.has_audio {
+                    s
+                } else {
+                    s.saturating_add(audio_size.unwrap_or(0))
+                }
+            });
             FormatOption {
                 label: format_label(c.height, c.fps),
                 id: c.id,

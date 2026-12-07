@@ -110,7 +110,7 @@ async fn run_download(
     url: &str,
     template: Option<String>,
 ) -> Result<()> {
-    let output_dir = paths::tmp_dir().join("selftest-output");
+    let output_dir = paths::session_tmp_dir().join("selftest-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
 
     let rt = tokio::runtime::Handle::current();

@@ -328,6 +328,79 @@ enum Tool {
     Js,
 }
 
+impl Tool {
+    /// Tên hiển thị trong panel Cài đặt.
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Ytdlp => "yt-dlp",
+            Tool::Ffmpeg => "ffmpeg",
+            Tool::Js => "JavaScript runtime",
+        }
+    }
+
+    /// Nhắc nhở khi công cụ chưa cài.
+    fn missing_hint(self) -> &'static str {
+        match self {
+            Tool::Ytdlp => "Chưa cài — cần để tải video",
+            Tool::Ffmpeg => "Chưa cài — cần cho ghép video và chuyển âm thanh",
+            Tool::Js => "Chưa có — YouTube cần Deno để tải đủ định dạng",
+        }
+    }
+
+    /// Phiên bản mới nhất của công cụ.
+    async fn latest_version(self, channel: UpdateChannel) -> anyhow::Result<String> {
+        match self {
+            Tool::Ytdlp => ytdlp::latest_version(channel).await,
+            Tool::Ffmpeg => ffmpeg::latest_version().await,
+            Tool::Js => jsruntime::latest_version().await,
+        }
+    }
+
+    /// Cài công cụ, trả về phiên bản sau khi cài (ffmpeg trả chuỗi rỗng).
+    async fn install(
+        self,
+        channel: UpdateChannel,
+        progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+    ) -> anyhow::Result<String> {
+        match self {
+            Tool::Ytdlp => ytdlp::install_latest(channel, progress).await,
+            Tool::Ffmpeg => ffmpeg::install_latest(progress).await.map(|_| String::new()),
+            Tool::Js => jsruntime::install_deno(progress).await,
+        }
+    }
+}
+
+/// Các trường trạng thái của một công cụ — gom lại để không phải rải `match tool`.
+struct ToolParts<'a> {
+    path: &'a mut Option<PathBuf>,
+    version: &'a mut Option<String>,
+    status: &'a mut ToolStatus,
+    update: &'a mut UpdateCheck,
+}
+
+fn tool_parts<'a>(state: &'a mut ToolState, tool: Tool) -> ToolParts<'a> {
+    match tool {
+        Tool::Ytdlp => ToolParts {
+            path: &mut state.ytdlp_path,
+            version: &mut state.ytdlp_version,
+            status: &mut state.ytdlp_status,
+            update: &mut state.ytdlp_update,
+        },
+        Tool::Ffmpeg => ToolParts {
+            path: &mut state.ffmpeg_path,
+            version: &mut state.ffmpeg_version,
+            status: &mut state.ffmpeg_status,
+            update: &mut state.ffmpeg_update,
+        },
+        Tool::Js => ToolParts {
+            path: &mut state.js_path,
+            version: &mut state.js_version,
+            status: &mut state.js_status,
+            update: &mut state.js_update,
+        },
+    }
+}
+
 struct ToolState {
     ytdlp_path: Option<PathBuf>,
     ytdlp_version: Option<String>,
@@ -372,7 +445,7 @@ pub struct App {
     output_dir: PathBuf,
     url_input: String,
     mode: FormatMode,
-    cards: Arc<Mutex<Vec<Card>>>,
+    cards: Arc<Mutex<Vec<Arc<Card>>>>,
     tools: Arc<Mutex<ToolState>>,
     thumbs: ThumbCache,
     manager: Arc<JobManager>,
@@ -399,13 +472,22 @@ pub struct App {
     tool_path_dirty: bool,
     /// Đã tự mở nhóm "Công cụ & cập nhật" khi thiếu công cụ (chỉ mở một lần).
     tools_auto_opened: bool,
+    /// Giữ khoá thư mục tạm của phiên này — bản app khác sẽ không xoá file
+    /// đang tải của mình.
+    _session_lock: Option<paths::SessionLock>,
+    /// Đang chờ người dùng xác nhận xoá danh sách.
+    clear_confirm: bool,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let _ = paths::ensure_dirs();
-        // Dọn file tải dở sót lại từ lần chạy trước (chưa có job nào chạy).
+        // Dọn thư mục tạm của các phiên đã chết, rồi giữ khoá cho phiên này
+        // để bản app khác không xoá file đang tải.
+        paths::clear_dead_sessions();
+        let session_lock = paths::SessionLock::start().ok();
+        // Dọn file tải dở sót lại của chính phiên này (chưa có job nào chạy).
         paths::clear_tmp_dir();
 
         // Font mặc định của egui không có dấu tiếng Việt → nhúng DejaVu Sans.
@@ -513,6 +595,8 @@ impl App {
             range_input: String::new(),
             tool_path_dirty: false,
             tools_auto_opened: false,
+            _session_lock: session_lock,
+            clear_confirm: false,
         };
         app.apply_theme(cc.egui_ctx.clone());
         app.effective_theme = cc.egui_ctx.theme();
@@ -805,24 +889,12 @@ impl App {
         let tools = Arc::clone(&self.tools);
         let channel = self.settings.update_channel;
         if let Ok(mut t) = tools.lock() {
-            match tool {
-                Tool::Ytdlp => t.ytdlp_update = UpdateCheck::Checking,
-                Tool::Ffmpeg => t.ffmpeg_update = UpdateCheck::Checking,
-                Tool::Js => t.js_update = UpdateCheck::Checking,
-            }
+            *tool_parts(&mut t, tool).update = UpdateCheck::Checking;
         }
         self.rt.spawn(async move {
-            let latest = match tool {
-                Tool::Ytdlp => ytdlp::latest_version(channel).await,
-                Tool::Ffmpeg => ffmpeg::latest_version().await,
-                Tool::Js => jsruntime::latest_version().await,
-            };
+            let latest = tool.latest_version(channel).await;
             if let Ok(mut t) = tools.lock() {
-                let current = match tool {
-                    Tool::Ytdlp => t.ytdlp_version.clone(),
-                    Tool::Ffmpeg => t.ffmpeg_version.clone(),
-                    Tool::Js => t.js_version.clone(),
-                };
+                let current = tool_parts(&mut t, tool).version.clone();
                 let result = match latest {
                     Ok(latest) => {
                         if is_newer_version(&latest, current.as_deref().unwrap_or("")) {
@@ -833,11 +905,7 @@ impl App {
                     }
                     Err(e) => UpdateCheck::Failed(e.to_string()),
                 };
-                match tool {
-                    Tool::Ytdlp => t.ytdlp_update = result,
-                    Tool::Ffmpeg => t.ffmpeg_update = result,
-                    Tool::Js => t.js_update = result,
-                }
+                *tool_parts(&mut t, tool).update = result;
             }
         });
     }
@@ -892,7 +960,7 @@ impl App {
                 return;
             };
             let manager = &self.manager;
-            let mut kept: Vec<Card> = Vec::new();
+            let mut kept: Vec<Arc<Card>> = Vec::new();
             let mut forget_ids: Vec<String> = Vec::new();
             let mut thumb_urls: Vec<String> = Vec::new();
             for card in cards.drain(..) {
@@ -948,7 +1016,7 @@ impl App {
                 thumbs.remove(&removed.thumbnail);
             }
         }
-        if let Some(id) = removed.job {
+        if let Some(id) = removed.job.clone() {
             match self.manager.find(&id).map(|j| j.status) {
                 Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging) => {
                     self.manager.cancel(&id);
@@ -1012,7 +1080,7 @@ impl App {
                 return;
             };
             for url in &pending {
-                cards.push(Card::new(url.clone()));
+                cards.push(Arc::new(Card::new(url.clone())));
             }
         }
 
@@ -1061,14 +1129,14 @@ impl App {
                     }
                     if let Some(pos) = cs.iter().position(|c| c.url == *url) {
                         existing.remove(url);
-                        let new_cards: Vec<Card> = list
+                        let new_cards: Vec<Arc<Card>> = list
                             .entries
                             .iter()
                             .filter(|entry| existing.insert(entry.url.clone()))
                             .map(|entry| {
                                 let mut card = Card::new(entry.url.clone());
                                 card.title = entry.title.clone();
-                                card
+                                Arc::new(card)
                             })
                             .collect();
                         cs.splice(pos..pos + 1, new_cards);
@@ -1119,6 +1187,8 @@ impl App {
 
             // 4. Lấy thông tin chi tiết cho các video trong playlist — 4 video
             //    cùng lúc.
+            let expected: HashSet<String> =
+                pending.iter().chain(targets.iter()).cloned().collect();
             let results = run_with_concurrency(targets, FETCH_CONCURRENCY, &fetch_cancel, |url| {
                 let ytdlp = ytdlp.clone();
                 let client = client.clone();
@@ -1152,6 +1222,25 @@ impl App {
                 } else {
                     failed += 1;
                 }
+            }
+
+            // 4b. URL nào không có kết quả (lỗi bên trong, task chết) thì báo lỗi
+            //     cho thẻ — không để thẻ kẹt ở "Đang lấy thông tin…".
+            let stuck: Vec<String> = match cards.lock() {
+                Ok(cs) => expected
+                    .iter()
+                    .filter(|url| {
+                        cs.iter().any(|c| {
+                            &c.url == *url && matches!(c.state, CardState::Loading)
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            for url in stuck {
+                set_card_error(&cards, &url, "Không lấy được thông tin video");
+                failed += 1;
             }
 
             // 5. Xong: cho phép bấm "Lấy thông tin" lại.
@@ -1205,7 +1294,7 @@ impl App {
             .start(url.to_string(), title.to_string(), self.mode, format_id);
         if let Ok(mut cards) = self.cards.lock() {
             if let Some(card) = cards.iter_mut().find(|c| c.url == url) {
-                card.job = Some(job_id);
+                Arc::make_mut(card).job = Some(job_id);
             }
         }
     }
@@ -1218,7 +1307,9 @@ impl App {
             };
             cards
                 .iter()
-                .filter(|c| c.state == CardState::Ready && c.job.is_none() && c.chosen)
+                .filter(|c| {
+                    c.state == CardState::Ready && c.chosen && card_needs_download(c, &self.manager)
+                })
                 .map(|c| (c.url.clone(), c.title.clone(), c.selected.clone()))
                 .collect()
         };
@@ -1245,7 +1336,9 @@ impl App {
                 .iter()
                 .skip(start)
                 .take(end - start)
-                .filter(|c| c.state == CardState::Ready && c.job.is_none())
+                .filter(|c| {
+                    c.state == CardState::Ready && c.chosen && card_needs_download(c, &self.manager)
+                })
                 .map(|c| (c.url.clone(), c.title.clone(), c.selected.clone()))
                 .collect()
         };
@@ -1255,8 +1348,9 @@ impl App {
     }
 
     /// Đổi codec sau khi đã lấy thông tin: chip cũ có thể là VP9/AV1 đã lưu
-    /// format_id cụ thể, tải thẳng sẽ thắng setting mới. Bỏ thẻ chưa có job
-    /// và lấy lại thông tin theo codec mới.
+    /// format_id cụ thể, tải thẳng sẽ thắng setting mới. Lấy lại thông tin
+    /// theo codec mới rồi ghi đè vào chính thẻ đó (giữ nguyên thẻ đang tải và
+    /// lịch sử tải của thẻ).
     fn refresh_cards_for_new_codec(&mut self) {
         if self.fetching.load(Ordering::Relaxed) {
             // Đang có đợt lấy thông tin chạy: giữ nguyên danh sách, đợt fetch
@@ -1264,26 +1358,53 @@ impl App {
             return;
         }
         let urls: Vec<String> = {
-            let Ok(mut cards) = self.cards.lock() else {
+            let Ok(cards) = self.cards.lock() else {
                 return;
             };
-            let urls: Vec<String> = cards
+            cards
                 .iter()
-                .filter(|c| c.job.is_none())
+                .filter(|c| !card_is_active(c, &self.manager))
                 .map(|c| c.url.clone())
-                .collect();
-            cards.retain(|c| c.job.is_some());
-            urls
+                .collect()
         };
-        if !urls.is_empty() {
-            self.fetch_urls(urls);
+        if urls.is_empty() {
+            return;
         }
+        let Some(ytdlp) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) else {
+            return;
+        };
+        let opts = info::FetchOptions {
+            cookie_source: self.settings.cookie_source,
+            cookies_file: Settings::trimmed(&self.settings.cookies_file),
+            vcodec_prefix: self.settings.video_codec.vcodec_prefix().map(str::to_string),
+            single: true,
+        };
+        let rt = self.rt.clone();
+        let cards = Arc::clone(&self.cards);
+        let fetch_cancel = Arc::clone(&self.fetch_cancel);
+        let fetching = Arc::clone(&self.fetching);
+        self.fetching.store(true, Ordering::Relaxed);
+        rt.spawn(async move {
+            run_with_concurrency(urls, FETCH_CONCURRENCY, &fetch_cancel, |url| {
+                let ytdlp = ytdlp.clone();
+                let cards = cards.clone();
+                let opts = opts.clone();
+                async move {
+                    match info::fetch(&ytdlp, &url, &opts).await {
+                        Ok(mi) => apply_info(&cards, &url, &mi),
+                        Err(e) => set_card_error(&cards, &url, &e.to_string()),
+                    }
+                }
+            })
+            .await;
+            fetching.store(false, Ordering::Relaxed);
+        });
     }
 
     fn set_all_chosen(&mut self, chosen: bool) {
         if let Ok(mut cards) = self.cards.lock() {
             for card in cards.iter_mut() {
-                card.chosen = chosen;
+                Arc::make_mut(card).chosen = chosen;
             }
         }
     }
@@ -1294,7 +1415,7 @@ impl App {
 
     fn jobs_snapshot(
         &self,
-        cards: &[Card],
+        cards: &[Arc<Card>],
     ) -> HashMap<String, crate::download::Job> {
         let wanted: HashSet<&str> = cards
             .iter()
@@ -1354,9 +1475,8 @@ impl App {
                     // Nhóm bên phải: dùng bố cục căn phải của egui nên không cần
                     // tính khoảng trống bằng số cố định.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (label, color) = {
-                            let tools = self.tools.lock().unwrap();
-                            match &tools.ytdlp_status {
+                        let (label, color) = match self.tools.lock() {
+                            Ok(tools) => match &tools.ytdlp_status {
                                 ToolStatus::Ready => {
                                     let version = tools.ytdlp_version.clone().unwrap_or_default();
                                     let label = if version.is_empty() {
@@ -1374,10 +1494,14 @@ impl App {
                                     ),
                                     pal.accent,
                                 ),
-                                ToolStatus::Missing => ("yt-dlp: chưa có".to_string(), pal.error),
+                                ToolStatus::Missing => {
+                                    ("yt-dlp: chưa có".to_string(), pal.error)
+                                }
                                 ToolStatus::Failed(e) => (format!("yt-dlp: {e}"), pal.error),
                                 ToolStatus::Unknown => ("yt-dlp: …".to_string(), pal.muted),
-                            }
+                            },
+                            // Khoá bị đơ (panic lúc giữ khoá) — không được làm sập app.
+                            Err(_) => ("yt-dlp: …".to_string(), pal.muted),
                         };
 
                         // Màu nút chuyển dần sang cam khi panel Cài đặt mở.
@@ -1409,7 +1533,7 @@ impl App {
     fn bottom_panel(
         &mut self,
         ui: &mut egui::Ui,
-        cards: &[Card],
+        cards: &[Arc<Card>],
         jobs: &HashMap<String, crate::download::Job>,
     ) {
         let pal = self.palette();
@@ -1484,7 +1608,7 @@ impl App {
     fn central_panel(
         &mut self,
         ui: &mut egui::Ui,
-        cards: &[Card],
+        cards: &[Arc<Card>],
         jobs: &HashMap<String, crate::download::Job>,
     ) {
         let pal = self.palette();
@@ -1766,7 +1890,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         pal: &Palette,
-        cards: &[Card],
+        cards: &[Arc<Card>],
         jobs: &HashMap<String, crate::download::Job>,
     ) {
 
@@ -1827,7 +1951,7 @@ impl App {
                                     self.set_all_chosen(false);
                                 }
                                 if ui.small_button("Xoá danh sách").clicked() {
-                                    self.clear_idle_cards();
+                                    self.clear_confirm = true;
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -1848,9 +1972,16 @@ impl App {
                         });
                 }
 
+                // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
                 let ready_count = cards
                     .iter()
-                    .filter(|c| c.state == CardState::Ready && c.job.is_none() && c.chosen)
+                    .filter(|c| {
+                        c.state == CardState::Ready
+                            && c.chosen
+                            && status_needs_download(
+                                c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
+                            )
+                    })
                     .count();
                 if ready_count > 1 {
                     ui.add_space(6.0);
@@ -1867,7 +1998,7 @@ impl App {
                 if let Some((idx, format_id)) = actions.select {
                     if let Ok(mut cs) = self.cards.lock() {
                         if let Some(card) = cs.get_mut(idx) {
-                            card.selected = Some(format_id);
+                            Arc::make_mut(card).selected = Some(format_id);
                         }
                     }
                 }
@@ -1875,15 +2006,27 @@ impl App {
                     self.remove_card(idx);
                 }
                 if let Some(url) = actions.retry_fetch {
-                    // Bỏ thẻ lỗi rồi lấy thông tin lại từ đầu.
-                    if let Ok(mut cs) = self.cards.lock() {
+                    // Bỏ thẻ lỗi rồi lấy thông tin lại từ đầu (kèm ảnh thu nhỏ
+                    // cũ, không giữ lại ảnh của thẻ đã xoá).
+                    let thumb = self.cards.lock().ok().and_then(|mut cs| {
+                        let thumb = cs
+                            .iter()
+                            .find(|c| c.url == url)
+                            .map(|c| c.thumbnail.clone());
                         cs.retain(|c| c.url != url);
+                        thumb
+                    });
+                    if let Some(thumb) = thumb.filter(|t| !t.is_empty()) {
+                        if let Ok(mut thumbs) = self.thumbs.lock() {
+                            thumbs.remove(&thumb);
+                        }
                     }
                     self.fetch_urls(vec![url]);
                 }
                 if let Some(idx) = actions.toggle_chosen {
                     if let Ok(mut cs) = self.cards.lock() {
                         if let Some(card) = cs.get_mut(idx) {
+                            let card = Arc::make_mut(card);
                             card.chosen = !card.chosen;
                         }
                     }
@@ -1903,12 +2046,25 @@ impl App {
                         .set_directory(src.parent().unwrap_or(&self.output_dir))
                         .save_file()
                     {
-                        if let Err(e) = crate::download::copy_to(&src, &dest) {
-                            self.notice.set(e.to_string(), true);
-                        } else {
-                            self.notice
-                                .set(format!("Đã lưu: {}", dest.display()), false);
-                        }
+                        // Copy ở luồng nền: file vài GB không làm treo cửa sổ.
+                        let notice = self.notice.clone();
+                        let rt = self.rt.clone();
+                        rt.spawn(async move {
+                            let src2 = src.clone();
+                            let dest2 = dest.clone();
+                            let copied =
+                                tokio::task::spawn_blocking(move || {
+                                    crate::download::copy_to(&src2, &dest2)
+                                })
+                                .await;
+                            match copied {
+                                Ok(Ok(())) => {
+                                    notice.set(format!("Đã lưu: {}", dest.display()), false);
+                                }
+                                Ok(Err(e)) => notice.set(e.to_string(), true),
+                                Err(_) => notice.set("Không lưu được file", true),
+                            }
+                        });
                     }
                 }
             });
@@ -2362,32 +2518,17 @@ impl App {
     /// "Kiểm tra cập nhật" — nút cập nhật chỉ hiện khi thật sự có bản mới.
     fn tool_section(&mut self, ui: &mut egui::Ui, tool: Tool, pal: &Palette) {
         let (name, status, version, path, update) = {
-            let Ok(t) = self.tools.lock() else {
+            let Ok(mut t) = self.tools.lock() else {
                 return;
             };
-            match tool {
-                Tool::Ytdlp => (
-                    "yt-dlp",
-                    t.ytdlp_status.clone(),
-                    t.ytdlp_version.clone(),
-                    t.ytdlp_path.clone(),
-                    t.ytdlp_update.clone(),
-                ),
-                Tool::Ffmpeg => (
-                    "ffmpeg",
-                    t.ffmpeg_status.clone(),
-                    t.ffmpeg_version.clone(),
-                    t.ffmpeg_path.clone(),
-                    t.ffmpeg_update.clone(),
-                ),
-                Tool::Js => (
-                    "JavaScript runtime",
-                    t.js_status.clone(),
-                    t.js_version.clone(),
-                    t.js_path.clone(),
-                    t.js_update.clone(),
-                ),
-            }
+            let p = tool_parts(&mut t, tool);
+            (
+                tool.name(),
+                p.status.clone(),
+                p.version.clone(),
+                p.path.clone(),
+                p.update.clone(),
+            )
         };
 
         ui.label(RichText::new(name).bold_font().color(pal.fg));
@@ -2413,16 +2554,7 @@ impl App {
                 },
                 pal.accent,
             ),
-            ToolStatus::Missing => (
-                match tool {
-                    Tool::Ytdlp => "Chưa cài — cần để tải video".to_string(),
-                    Tool::Ffmpeg => "Chưa cài — cần cho ghép video và chuyển âm thanh".to_string(),
-                    Tool::Js => {
-                        "Chưa có — YouTube cần Deno để tải đủ định dạng".to_string()
-                    }
-                },
-                pal.error,
-            ),
+            ToolStatus::Missing => (tool.missing_hint().to_string(), pal.error),
             ToolStatus::Failed(e) => (format!("Lỗi: {e}"), pal.error),
             ToolStatus::Unknown => ("Đang kiểm tra…".to_string(), pal.muted),
         };
@@ -3171,7 +3303,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Ảnh chụp dùng chung cho cả khung hình: tránh clone + quét job lặp theo từng thẻ.
-        let cards_snapshot: Vec<Card> = self
+        let cards_snapshot: Vec<Arc<Card>> = self
             .cards
             .lock()
             .map(|c| c.clone())
@@ -3220,6 +3352,36 @@ impl eframe::App for App {
         }
 
         self.central_panel(ui, &cards_snapshot, &jobs_snapshot);
+
+        // Hộp xác nhận trước khi xoá danh sách.
+        if self.clear_confirm {
+            let remove_count = cards_snapshot
+                .iter()
+                .filter(|c| !card_is_active(c, &self.manager))
+                .count();
+            let mut window_open = true;
+            let mut close = false;
+            egui::Window::new("Xoá danh sách")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut window_open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "Xoá {remove_count} thẻ khỏi danh sách? Thẻ đang tải vẫn được giữ."
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Huỷ").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Xoá").clicked() {
+                            self.clear_idle_cards();
+                            close = true;
+                        }
+                    });
+                });
+            self.clear_confirm = window_open && !close;
+        }
     }
 }
 
@@ -3805,29 +3967,17 @@ fn try_begin_install(tools: &Arc<Mutex<ToolState>>, tool: Tool) -> bool {
     let Ok(mut t) = tools.lock() else {
         return false;
     };
-    let status = match tool {
-        Tool::Ytdlp => &t.ytdlp_status,
-        Tool::Ffmpeg => &t.ffmpeg_status,
-        Tool::Js => &t.js_status,
-    };
-    if matches!(status, ToolStatus::Working(_, _)) {
+    let parts = tool_parts(&mut t, tool);
+    if matches!(&*parts.status, ToolStatus::Working(_, _)) {
         return false;
     }
-    match tool {
-        Tool::Ytdlp => t.ytdlp_status = ToolStatus::Working(0, 0),
-        Tool::Ffmpeg => t.ffmpeg_status = ToolStatus::Working(0, 0),
-        Tool::Js => t.js_status = ToolStatus::Working(0, 0),
-    }
+    *parts.status = ToolStatus::Working(0, 0);
     true
 }
 
 fn set_status(tools: &Arc<Mutex<ToolState>>, tool: Tool, status: ToolStatus) {
     if let Ok(mut t) = tools.lock() {
-        match tool {
-            Tool::Ytdlp => t.ytdlp_status = status,
-            Tool::Ffmpeg => t.ffmpeg_status = status,
-            Tool::Js => t.js_status = status,
-        }
+        *tool_parts(&mut t, tool).status = status;
     }
 }
 
@@ -3846,11 +3996,7 @@ async fn install_with_progress(
             set_status(&tools2, tool, ToolStatus::Working(done, total));
         }
     });
-    let result = match tool {
-        Tool::Ytdlp => ytdlp::install_latest(channel, Some(&tx)).await,
-        Tool::Ffmpeg => ffmpeg::install_latest(Some(&tx)).await.map(|_| String::new()),
-        Tool::Js => jsruntime::install_deno(Some(&tx)).await,
-    };
+    let result = tool.install(channel, Some(&tx)).await;
     // Phải đóng kênh trước khi chờ: còn giữ `tx` thì `rx.recv()` không bao giờ
     // trả về None, tác vụ treo mãi. Đây là lỗi khiến lần đầu mở app yt-dlp
     // không hiện phiên bản và ffmpeg đứng "Đang kiểm tra…" mãi.
@@ -4028,13 +4174,15 @@ async fn cache_thumbnail(
 }
 
 /// Ghi thông tin video vào thẻ tương ứng.
-fn apply_info(cards: &Arc<Mutex<Vec<Card>>>, url: &str, mi: &info::MediaInfo) {
+fn apply_info(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, mi: &info::MediaInfo) {
     let Ok(mut cs) = cards.lock() else {
         return;
     };
     let Some(card) = cs.iter_mut().find(|c| c.url == url) else {
         return;
     };
+    // Thẻ có thể đang được vẽ ở khung hình trước → copy-on-write.
+    let card = Arc::make_mut(card);
     card.title = mi.title.clone();
     card.thumbnail = mi.thumbnail.clone();
     card.duration = mi.duration;
@@ -4045,14 +4193,53 @@ fn apply_info(cards: &Arc<Mutex<Vec<Card>>>, url: &str, mi: &info::MediaInfo) {
 }
 
 /// Ghi lỗi lấy thông tin vào thẻ tương ứng.
-fn set_card_error(cards: &Arc<Mutex<Vec<Card>>>, url: &str, message: &str) {
+fn set_card_error(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, message: &str) {
     let Ok(mut cs) = cards.lock() else {
         return;
     };
     let Some(card) = cs.iter_mut().find(|c| c.url == url) else {
         return;
     };
-    card.state = CardState::InfoError(message.to_string());
+    Arc::make_mut(card).state = CardState::InfoError(message.to_string());
+}
+
+/// Job của thẻ còn đang chạy không (đang chờ / đang tải / đang ghép).
+fn card_is_active(card: &Card, manager: &JobManager) -> bool {
+    card.job
+        .as_ref()
+        .and_then(|id| manager.status_of(id))
+        .map(|status| {
+            matches!(
+                status,
+                JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Thẻ này còn cần tải không: chưa từ tải, hoặc tải lỗi (để thử lại).
+/// Job đã xong thì không tải lại — tránh tải trùng thứ đã có.
+fn card_needs_download(card: &Card, manager: &JobManager) -> bool {
+    let Some(id) = card.job.as_ref() else {
+        return true;
+    };
+    status_needs_download(manager.status_of(id))
+}
+
+/// Job này còn cần tải lại không.
+///
+/// `None` = không còn job nào (thẻ chưa tải, hoặc job đã bị xoá) → tải được.
+/// Lỗi → thử lại được. Đã huỷ thì để người dùng bấm "Tải lại" (không tự tải
+/// lại thứ họ vừa huỷ). Đang chạy hoặc đã xong → không tải lại.
+fn status_needs_download(status: Option<JobStatus>) -> bool {
+    match status {
+        Some(JobStatus::Done) => false,
+        Some(JobStatus::Error) => true,
+        Some(
+            JobStatus::Cancelled | JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging,
+        ) => false,
+        None => true,
+    }
 }
 
 /// Các tiền tố tìm kiếm mà yt-dlp hiểu (không phải URL).
@@ -4098,13 +4285,40 @@ fn parse_urls(text: &str) -> Vec<String> {
             continue;
         }
         for part in line.split(|c: char| c.is_whitespace() || c == ',') {
-            let t = part.trim();
-            if t.starts_with("http") && seen.insert(t.to_string()) {
-                out.push(t.to_string());
+            let Some(url) = normalize_url(part) else {
+                continue;
+            };
+            if seen.insert(url.clone()) {
+                out.push(url);
             }
         }
     }
     out
+}
+
+/// Chuẩn hoá một mảnh nhập thành URL dùng được, hoặc None nếu không phải URL.
+///
+/// Chấp nhận mọi scheme có `://` (http, https, rtmp…) và link magnet.
+/// Dạng "www.youtube.com/…" thiếu scheme thì thêm `https://` vào.
+fn normalize_url(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with("magnet:") {
+        return Some(t.to_string());
+    }
+    if let Some((scheme, rest)) = t.split_once("://") {
+        let ok_scheme = !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
+        return (ok_scheme && !rest.is_empty()).then(|| t.to_string());
+    }
+    if t.starts_with("www.") && t.len() > 4 {
+        return Some(format!("https://{t}"));
+    }
+    None
 }
 
 /// Đọc khoảng phạm vi "2-5" (đánh số từ 1) → (start, end) không bao gồm end.
@@ -4121,6 +4335,10 @@ fn parse_range(text: &str, len: usize) -> Option<(usize, usize)> {
         }
     };
     if a == 0 || b == 0 {
+        return None;
+    }
+    // Đầu vượt quá danh sách là sai — không được âm thầm lấy thẻ cuối.
+    if a > len {
         return None;
     }
     let start = a.min(len);
@@ -4387,5 +4605,88 @@ mod tests {
 
         assert!(clicked[0], "chip của thẻ đầu phải bấm được");
         assert!(!clicked[1], "chip của thẻ sau không được bấm theo");
+    }
+
+    #[test]
+    fn parse_range_rejects_start_past_the_end() {
+        // Đầu vượt quá danh sách → báo sai, không âm thầm lấy thẻ cuối.
+        assert_eq!(parse_range("20-30", 5), None);
+        assert_eq!(parse_range("6", 5), None);
+        // Đuôi vượt thì vẫn lấy tới cuối.
+        assert_eq!(parse_range("3-30", 5), Some((2, 5)));
+    }
+
+    #[test]
+    fn parse_urls_keeps_magnet_and_other_schemes() {
+        let magnet = "magnet:?xt=urn:btih:abc123";
+        assert_eq!(parse_urls(magnet), vec![magnet.to_string()]);
+        assert_eq!(
+            parse_urls("rtmp://a.com/live"),
+            vec!["rtmp://a.com/live".to_string()]
+        );
+        // Thiếu scheme → thêm https://.
+        assert_eq!(
+            parse_urls("www.a.com/x"),
+            vec!["https://www.a.com/x".to_string()]
+        );
+        // Không phải URL thì vẫn bỏ.
+        assert!(parse_urls("không phải url").is_empty());
+    }
+
+    #[test]
+    fn apply_info_fills_the_card_and_ignores_unknown_url() {
+        let cards = Arc::new(Mutex::new(vec![Arc::new(Card::new(
+            "https://a.com/x".to_string(),
+        ))]));
+        let mi = info::MediaInfo {
+            title: "Tiêu đề".into(),
+            thumbnail: "https://img".into(),
+            duration: Some(10.0),
+            uploader: "Kênh".into(),
+            formats: vec![info::FormatOption {
+                id: "137".into(),
+                label: "1080p".into(),
+                height: 1080,
+                fps: Some(30.0),
+                size_bytes: Some(123),
+            }],
+            size_bytes: None,
+        };
+        // URL lạ → không đụng gì.
+        apply_info(&cards, "https://khong-co.com/y", &mi);
+        assert_eq!(cards.lock().unwrap().len(), 1);
+        // URL có thật → ghi vào thẻ.
+        apply_info(&cards, "https://a.com/x", &mi);
+        let cs = cards.lock().unwrap();
+        let card = &cs[0];
+        assert_eq!(card.title, "Tiêu đề");
+        assert_eq!(card.selected.as_deref(), Some("137"));
+        assert_eq!(card.formats.len(), 1);
+        assert!(matches!(card.state, CardState::Ready));
+    }
+
+    #[test]
+    fn set_card_error_marks_the_card() {
+        let cards = Arc::new(Mutex::new(vec![Arc::new(Card::new(
+            "https://a.com/x".to_string(),
+        ))]));
+        set_card_error(&cards, "https://a.com/x", "hỏng rồi");
+        let cs = cards.lock().unwrap();
+        assert!(matches!(&cs[0].state, CardState::InfoError(m) if m == "hỏng rồi"));
+    }
+
+    #[test]
+    fn failed_card_can_be_retried_but_finished_one_cannot() {
+        // Chưa tải → cần tải.
+        assert!(status_needs_download(None));
+        // Lỗi → thử lại được.
+        assert!(status_needs_download(Some(JobStatus::Error)));
+        // Đã huỷ thì không tự tải lại (người dùng bấm "Tải lại").
+        assert!(!status_needs_download(Some(JobStatus::Cancelled)));
+        // Đang chạy hoặc đã xong → không tải lại.
+        assert!(!status_needs_download(Some(JobStatus::Queued)));
+        assert!(!status_needs_download(Some(JobStatus::Downloading)));
+        assert!(!status_needs_download(Some(JobStatus::Merging)));
+        assert!(!status_needs_download(Some(JobStatus::Done)));
     }
 }

@@ -278,8 +278,10 @@ pub async fn install_latest(
     let target = managed_path();
     let tmp = paths::tools_dir().join(format!("{}.new", binary_name()));
 
+    // Trần cao hơn dung lượng GitHub báo một chút: Content-Length từ CDN có
+    // thể lệch vài byte, không nên vì thế bỏ cả file tải về.
     let max_bytes = if release.size > 0 {
-        release.size
+        release.size + release.size / 10
     } else {
         100 * 1024 * 1024
     };

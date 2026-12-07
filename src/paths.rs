@@ -44,6 +44,69 @@ pub fn tmp_dir() -> PathBuf {
     app_data_dir().join("tmp")
 }
 
+/// Thư mục tạm riêng của tiến trình này.
+///
+/// Tách theo pid để hai bản app chạy cùng lúc không xoá file của nhau.
+pub fn session_tmp_dir() -> PathBuf {
+    tmp_dir().join(std::process::id().to_string())
+}
+
+/// Giữ khoá thư mục tạm của phiên này suốt vòng đời app.
+///
+/// Khi app bị tắt đột ngột, khoá vẫn còn trên đĩa nhưng không ai giữ nữa —
+/// đó là cách phân biệt "phiên còn sống" với "phiên đã chết".
+pub struct SessionLock {
+    _file: std::fs::File,
+}
+
+impl SessionLock {
+    /// Mở file khoá không chia sẻ (Windows) — thất bại nghĩa là phiên khác đang giữ.
+    fn open(path: &Path) -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
+        opts.open(path)
+    }
+
+    /// Tạo thư mục tạm của phiên này và giữ khoá.
+    pub fn start() -> std::io::Result<Self> {
+        let dir = session_tmp_dir();
+        std::fs::create_dir_all(&dir)?;
+        let file = Self::open(&dir.join(".lock"))?;
+        Ok(Self { _file: file })
+    }
+
+    /// Phiên tạo thư mục này còn sống không.
+    fn is_alive(dir: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            Self::open(&dir.join(".lock")).is_err()
+        }
+        #[cfg(not(windows))]
+        {
+            dir.join(".lock").exists()
+        }
+    }
+}
+
+/// Dọn thư mục tạm của các phiên đã chết (app bị tắt đột ngột).
+pub fn clear_dead_sessions() {
+    let Ok(entries) = std::fs::read_dir(tmp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || SessionLock::is_alive(&path) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 pub fn settings_file() -> PathBuf {
     app_data_dir().join("settings.json")
 }
@@ -100,10 +163,13 @@ pub fn clear_dir_contents(dir: &Path) {
     }
 }
 
-/// Dọn thư mục tmp. Chỉ gọi lúc khởi động, trước khi có job nào chạy —
-// `ensure_dirs` cũng được gọi mỗi lần lưu settings giữa lúc đang tải.
+/// Dọn thư mục tạm của phiên này.
+///
+/// Chỉ gọi lúc khởi động, trước khi có job nào chạy — `ensure_dirs` cũng được
+/// gọi mỗi lần lưu settings giữa lúc đang tải. Thư mục tách theo pid nên
+/// bản app khác đang chạy không bị đụng.
 pub fn clear_tmp_dir() {
-    clear_dir_contents(&tmp_dir());
+    clear_dir_contents(&session_tmp_dir());
 }
 
 /// Thử ghi một file tạm để biết thư mục có dùng được không.
@@ -111,7 +177,7 @@ fn is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(".yt-dlp-gui-write-test");
+    let probe = dir.join(format!(".yt-dlp-gui-write-test-{}", std::process::id()));
     match std::fs::write(&probe, b"ok") {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);
@@ -122,7 +188,14 @@ fn is_writable(dir: &Path) -> bool {
 }
 
 /// Mang cấu hình cũ trong %APPDATA% sang thư mục portable (nếu chưa có).
+///
+/// Chỉ chạy một lần mỗi phiên: `ensure_dirs` được gọi mỗi lần lưu settings.
 fn migrate_legacy_settings() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    if DONE.get().is_some() {
+        return;
+    }
+    let _ = DONE.set(());
     let Some(data_dir) = dirs::data_dir() else {
         return;
     };
@@ -252,6 +325,37 @@ pub fn open_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_tmp_dir_is_separated_by_process() {
+        let session = session_tmp_dir();
+        assert!(session.starts_with(tmp_dir()));
+        assert!(session.ends_with(std::process::id().to_string()));
+    }
+
+    #[test]
+    fn clear_tmp_dir_only_touches_the_session_folder() {
+        // Thư mục của "một bản app khác" — không được đụng.
+        let other = tmp_dir().join("ban-app-khac");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("giau.txt"), b"ok").unwrap();
+
+        let session = session_tmp_dir();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("xoa.txt"), b"ok").unwrap();
+
+        clear_tmp_dir();
+
+        assert!(
+            !session.join("xoa.txt").exists(),
+            "file cua phien nay phai bi xoa"
+        );
+        assert!(
+            other.join("giau.txt").exists(),
+            "thu muc cua phien khac phai con nguyen"
+        );
+        let _ = std::fs::remove_dir_all(&other);
+    }
 
     #[test]
     fn shorten_path_keeps_head_and_tail() {

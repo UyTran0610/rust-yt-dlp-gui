@@ -162,6 +162,9 @@ pub async fn install_latest(
     #[cfg(target_os = "windows")]
     {
         let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
+        // Lấy hash TRƯỚC khi tải: hash phải là của đúng bản mirror đang phục vụ,
+        // lấy sau khi tải thì mirror đổi bản là không phát hiện được.
+        let expected_sha = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await;
         crate::ytdlp::download_file(
             WINDOWS_BUILD_URL,
             &zip_path,
@@ -172,7 +175,6 @@ pub async fn install_latest(
         .await
         .context("Tải bản dựng ffmpeg thất bại")?;
 
-        let expected_sha = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await;
         let verified = match &expected_sha {
             Ok(hex) => crate::ytdlp::verify_sha256(&zip_path, hex).await,
             Err(e) => Err(anyhow::anyhow!("{e:#}")),

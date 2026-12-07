@@ -205,7 +205,10 @@ impl DownloadOptions {
             FormatMode::Video => {
                 let audio = self.video_codec.audio_selector();
                 let selector = match format_id {
-                    Some(fid) => format!("{fid}+{audio}/best"),
+                    // Ngoặc nhóm: ghép video + âm thanh, nếu ghép không được
+                    // (format đã có sẵn âm thanh) thì lấy đúng format đã chọn
+                    // — không rơi về "best" và tải nhầm chất lượng khác.
+                    Some(fid) => format!("({fid}+{audio})/{fid}"),
                     None => format!("bestvideo+{audio}/best"),
                 };
                 args.push("-f".into());
@@ -456,6 +459,14 @@ impl JobManager {
             .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned())
     }
 
+    /// Trạng thái của một job (không copy cả job — gọi mỗi khung hình).
+    pub fn status_of(&self, id: &str) -> Option<JobStatus> {
+        self.jobs
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.iter().find(|j| j.id == id).map(|j| j.status))
+    }
+
     /// Quên một job đã kết thúc (Done/Error/Cancelled) để danh sách job không phình mãi.
     pub fn forget(&self, id: &str) {
         let terminal = match self.find(id) {
@@ -669,7 +680,7 @@ async fn run_job(
     mode: FormatMode,
     format_id: Option<String>,
 ) {
-    let tmp_dir = paths::tmp_dir().join(&id);
+    let tmp_dir = paths::session_tmp_dir().join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
@@ -1684,7 +1695,7 @@ mod tests {
                 ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
                 ffmpeg: None,
                 ytdlp_version: None,
-                output_dir: paths::tmp_dir().join("selftest-output"),
+                output_dir: paths::session_tmp_dir().join("selftest-output"),
             });
 
             let ids: Vec<String> = (0..5)
