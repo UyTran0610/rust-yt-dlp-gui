@@ -23,7 +23,7 @@ hay quyền quản trị.
 - Xuất **MP4** (ghép video và âm thanh) hoặc âm thanh ở nhiều định dạng: **MP3**, M4A, Opus, FLAC, WAV, hoặc giữ nguyên bản gốc (không mã hoá lại). Chất lượng MP3 chọn được: tốt nhất, 320, 192 hoặc 128 kbps.
 - Chọn chất lượng theo độ phân giải (2160p, 1440p, 1080p, 720p...). Mỗi mức hiển thị kèm dung lượng ước tính, và hậu tố fps khi video từ 50 fps trở lên (ví dụ `1080p60`).
 - Chế độ codec: **chất lượng cao nhất** (có thể AV1/VP9) hoặc **tương thích** (H.264 + AAC) để mở được trên iPhone, Smart TV, Premiere…
-- Dán nhiều URL cùng lúc, tự loại bỏ URL trùng. Nhập danh sách URL từ file `.txt` bằng nút **Nhập từ file .txt**.
+- Dán nhiều URL cùng lúc, tự loại bỏ URL trùng. Nhập danh sách URL từ file `.txt` bằng nút **Nhập file .txt**.
 - Tìm kiếm trực tiếp bằng cú pháp của yt-dlp, ví dụ `ytsearch5:tên bài hát` (mỗi từ khoá một dòng).
 - Tự mở rộng **playlist, kênh YouTube, album, trang cá nhân** — app hỏi trực tiếp yt-dlp nên không chỉ nhận diện được URL có `list=`. Có thể chọn từng video, chọn tất cả hoặc tải theo phạm vi (ví dụ `2-5`).
 - Chế độ xử lý URL: **tự động** (URL có mã video → đúng video đó; kênh/playlist → bung toàn bộ), **luôn bung** hoặc **chỉ video này**.
@@ -55,7 +55,7 @@ hay quyền quản trị.
 
 **Thao tác ô nhập URL**
 
-- Dán, chép, cắt, chọn tất cả và xóa hết bằng menu chuột phải hoặc nút **Dán link** / **Xoá hết** / **Nhập từ file .txt**.
+- Dán, chép, cắt, chọn tất cả và xóa hết bằng menu chuột phải hoặc nút **Dán link** / **Xoá hết** / **Nhập file .txt**.
 - Phím tắt: `Ctrl+V`, `Ctrl+C`, `Ctrl+X`, `Ctrl+A`.
 - Dán link sẽ tự lấy thông tin. Có thể bấm `Ctrl+Enter` để lấy thông tin thủ công.
 
@@ -88,7 +88,7 @@ thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến m
 ## Sử dụng
 
 1. Dán một hoặc nhiều URL vào ô nhập (mỗi dòng một mục). Ô nhập cũng nhận từ khoá tìm kiếm kiểu
-   `ytsearch5:...` và có nút **Nhập từ file .txt** để nạp danh sách URL từ file.
+   `ytsearch5:...` và có nút **Nhập file .txt** để nạp danh sách URL từ file.
 2. Chọn **Video MP4** hoặc **Âm thanh MP3**.
 3. Bấm **Lấy thông tin** (hoặc dán link để ứng dụng tự lấy).
 4. Chọn chất lượng nếu cần, rồi bấm nút tải trên từng thẻ hoặc **Tải tất cả**.

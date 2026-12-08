@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Color32, RichText, Stroke, Vec2};
+use egui::{Color32, Rect, RichText, Stroke, Vec2, pos2};
 use tokio::task::JoinSet;
 
 use crate::download::{DownloadOptions, FormatMode, JobManager, JobStatus, ToolConfig};
@@ -46,6 +46,14 @@ const HISTORY_ROW_HEIGHT: f32 = 94.0;
 const HISTORY_THUMB_SIZE: Vec2 = Vec2::new(66.0, 44.0);
 /// Số ảnh thumbnail của file đã tải được nạp lại khi mở app (mục mới nhất).
 const HISTORY_THUMB_PRELOAD: usize = 100;
+/// Bo góc khung nhập liệu liền khối (ô gõ + dải nút đáy).
+const INPUT_BOX_RADIUS: f32 = 10.0;
+/// Khoảng đệm ngang bên trong khung nhập liệu.
+const INPUT_BOX_PAD_X: f32 = 12.0;
+/// Khoảng đệm phía trên khung nhập liệu.
+const INPUT_BOX_PAD_TOP: f32 = 10.0;
+/// Chiều cao dải nút đáy (Dán link · Nhập file .txt · Xoá hết).
+const INPUT_FOOTER_H: f32 = 38.0;
 
 // ----------------------------------------------------------------------
 // Hiệu ứng chuyển động
@@ -142,6 +150,8 @@ struct Palette {
     shadow: Color32,
     /// Nền ô nhập liệu.
     input_bg: Color32,
+    /// Nền dải nút đáy của khung nhập liệu (tách nhẹ khỏi vùng gõ).
+    footer_bg: Color32,
     /// Nền nhạt cho trạng thái thành công / lỗi.
     success_soft: Color32,
     error_soft: Color32,
@@ -190,6 +200,7 @@ impl Palette {
             chip_selected_border: Color32::from_rgb(232, 93, 42),
             shadow: Color32::from_black_alpha(16),
             input_bg: Color32::from_rgb(255, 255, 255),
+            footer_bg: Color32::from_rgb(247, 245, 240),
             success_soft: Color32::from_rgb(228, 244, 234),
             error_soft: Color32::from_rgb(252, 233, 233),
             strong_bg: Color32::from_rgb(58, 58, 56),
@@ -218,6 +229,7 @@ impl Palette {
             chip_selected_border: Color32::from_rgb(240, 122, 72),
             shadow: Color32::from_black_alpha(90),
             input_bg: Color32::from_rgb(31, 31, 34),
+            footer_bg: Color32::from_rgb(37, 37, 42),
             success_soft: Color32::from_rgb(30, 56, 40),
             error_soft: Color32::from_rgb(66, 36, 36),
             strong_bg: Color32::from_rgb(232, 232, 236),
@@ -1625,6 +1637,24 @@ impl App {
             .show(ui, |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
+                    // Nút "Đã tải" ở mép trái — ngay trên panel "Đã tải".
+                    // `history_visible` tự ẩn panel khi cửa sổ hẹp, nên nút
+                    // cũng tự đồng bộ theo.
+                    let shown = self.history_visible(ui.ctx());
+                    let count = self.history.items.len();
+                    if history_toggle_button(ui, shown, count, &pal)
+                        .on_hover_text("Hiện/ẩn các file đã tải")
+                        .clicked()
+                    {
+                        self.toggle_history(ui.ctx());
+                    }
+
+                    // Vạch chia dọc mảnh tách nút khỏi logo.
+                    let (sep, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, 30.0), egui::Sense::hover());
+                    ui.painter()
+                        .vline(sep.center().x, sep.y_range(), Stroke::new(1.0, pal.border));
+
                     // Logo: ô vuông bo góc màu nhấn với mũi tên tải xuống.
                     let (logo_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
@@ -1684,7 +1714,8 @@ impl App {
                             Err(_) => ("yt-dlp: …".to_string(), pal.muted),
                         };
 
-                        // Màu nút chuyển dần sang cam khi panel Cài đặt mở.
+                        // Màu nút chuyển dần sang cam khi panel Cài đặt mở —
+                        // cùng ngôn ngữ tô nền dịu với nút "Đã tải".
                         let open_t = ui.ctx().animate_bool_with_time(
                             egui::Id::unique("settings_gear_anim"),
                             self.show_settings,
@@ -1692,31 +1723,12 @@ impl App {
                         );
                         let gear = egui::Button::new(
                             RichText::new("⚙  Cài đặt")
-                                .color(pal.fg.lerp_to_gamma(pal.accent, open_t)),
+                                .color(pal.fg.lerp_to_gamma(pal.chip_selected_fg, open_t)),
                         )
-                        .fill(pal.card_bg)
+                        .fill(pal.card_bg.lerp_to_gamma(pal.accent_soft, open_t))
                         .stroke(Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)));
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
-                        }
-                        let shown = self.history_visible(ui.ctx());
-                        let count = self.history.items.len();
-                        let history_button = egui::Button::new(
-                            RichText::new(if count > 0 {
-                                format!("Đã tải ({count})")
-                            } else {
-                                "Đã tải".to_string()
-                            })
-                            .color(if shown { pal.accent } else { pal.fg }),
-                        )
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0, if shown { pal.accent } else { pal.border }));
-                        if ui
-                            .add(history_button)
-                            .on_hover_text("Hiện/ẩn các file đã tải")
-                            .clicked()
-                        {
-                            self.toggle_history(ui.ctx());
                         }
                         // Chấm trạng thái + nhãn phiên bản yt-dlp.
                         ui.label(RichText::new(label).size(SIZE_SECONDARY).color(color));
@@ -1852,8 +1864,8 @@ impl App {
 
         let mut fetch_clicked = false;
 
-        // Ô nhập URL. Rộng hết hàng; các nút phụ nằm ngay dưới để người mới
-        // thấy được mà không phải đoán cột nút bên phải.
+        // Khung nhập liệu liền khối: ô gõ và dải nút đáy dính liền trong
+        // một khung bo góc, viền ngoài sáng lên màu nhấn khi ô gõ có focus.
         //
         // egui-winit đổi Ctrl+C/X/V thành Event::Copy/Cut/Paste rồi bỏ
         // luôn Event::Key, nên ta để egui tự xử lý: copy/cắt/dán trong
@@ -1862,47 +1874,40 @@ impl App {
         // Id của TextEdit lấy thẳng từ response để chắc chắn trùng với
         // id mà egui dùng lưu TextEditState — dùng để biết vùng đang bôi
         // đen khi Dán/Chép/Cắt/Chọn tất cả.
-        let area = show_url_input(
+        let CompositeInput {
+            response: edit_resp,
+            rect: edit_rect,
+            action,
+        } = composite_input_box(
             ui,
             &mut self.url_input,
             Some(
                 RichText::new("Dán URL, từ khoá tìm kiếm (ytsearch5:…) — mỗi dòng một mục")
                     .color(pal.placeholder),
             ),
+            pal,
         );
-        let edit_resp = area.inner.response;
         let edit_state_id = edit_resp.id;
-        // Rect response của TextEdit tràn quá viewport khi nội dung dài:
-        // giao với viewport của ScrollArea để menu chuột phải (url_context_menu)
-        // không mở khi bấm vào thẻ/nút nằm dưới ô nhập.
-        let edit_rect = edit_resp.rect.intersect(area.inner_rect);
 
-        ui.horizontal_wrapped(|ui| {
-            if action_button(ui, "Dán link", pal)
-                .on_hover_text("Dán từ bộ nhớ tạm và tự lấy thông tin")
-                .clicked()
-            {
+        // Thao tác của dải nút đáy.
+        match action {
+            Some(CompositeAction::Paste) => {
                 if let Some(text) = clipboard::get_text() {
                     clipboard::paste(&mut self.url_input, &edit_state_id, ui.ctx(), &text);
                     edit_resp.request_focus();
                     self.pending_fetch = true;
                 }
             }
-            if action_button(ui, "Xoá hết", pal)
-                .on_hover_text("Xoá toàn bộ nội dung ô nhập")
-                .clicked()
-            {
+            Some(CompositeAction::Clear) => {
                 self.url_input.clear();
                 self.last_url_input.clear();
                 edit_resp.request_focus();
             }
-            if action_button(ui, "Nhập từ file .txt", pal)
-                .on_hover_text("Thêm danh sách link từ file .txt (mỗi dòng một link)")
-                .clicked()
-            {
+            Some(CompositeAction::ImportFile) => {
                 self.import_urls_from_file();
             }
-        });
+            None => {}
+        }
 
         self.url_context_menu(ui, edit_state_id, edit_rect);
 
@@ -4002,30 +4007,85 @@ fn secondary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, pal.border))
 }
 
-/// Ô nhập URL nhiều dòng trong ScrollArea giới hạn 1/5 chiều cao khả dụng:
-/// nội dung thừa cuộn bên trong ô thay vì tràn màn hình. `id_salt` riêng để
-/// không dùng chung offset với ScrollArea danh sách thẻ bên dưới (cả hai là
-/// anh em trong cùng cột, mặc định dùng chung id).
+/// Hành động của dải nút đáy trong khung nhập liệu.
+#[derive(Clone, Copy, PartialEq)]
+enum CompositeAction {
+    /// Dán nội dung từ bộ nhớ tạm.
+    Paste,
+    /// Xoá toàn bộ nội dung ô nhập.
+    Clear,
+    /// Nhập danh sách link từ file `.txt`.
+    ImportFile,
+}
+
+/// Kết quả vẽ khung nhập liệu liền khối.
+struct CompositeInput {
+    /// Response của ô gõ (focus, đặt con trỏ, menu ngữ cảnh).
+    response: egui::Response,
+    /// Vùng gõ đã cắt vào trong ScrollArea (dùng cho menu chuột phải).
+    rect: egui::Rect,
+    /// Nút nào ở dải đáy được bấm.
+    action: Option<CompositeAction>,
+}
+
+/// Khung nhập liệu liền khối: ô gõ và dải nút đáy dính liền trong một khung
+/// bo góc 10 px.
+///
+/// - Ô gõ không có viền/nền riêng, nằm chung trong khung hộp.
+/// - Dải đáy có nền riêng (`footer_bg`) và đường ngăn 1 px mờ, cho thấy rõ
+///   đây là thanh tiện ích nội bộ của ô nhập.
+/// - Viền ngoài sáng lên màu nhấn `pal.accent` khi ô gõ được focus.
+///
+/// Nội dung thừa cuộn bên trong ô (ScrollArea giới hạn 1/5 chiều cao khả
+/// dụng) thay vì tràn màn hình. `id_salt` riêng để không dùng chung offset
+/// với ScrollArea danh sách thẻ bên dưới (cả hai là anh em trong cùng cột,
+/// mặc định dùng chung id).
 ///
 /// Khi egui đã thấy touch screen, TextEdit dùng Sense::click khi chưa có
 /// focus nên click chỉ nhận focus mà không đặt con trỏ theo điểm click
 /// (con trỏ cũ có thể nằm ngoài viewport này). Click-only sense thì tự đặt
 /// con trỏ theo điểm click — kể cả khi đã có con trỏ cũ (vừa click lại sau
 /// khi mất focus); double/triple click do egui tự chọn từ/dòng nên giữ nguyên.
-fn show_url_input(
+fn composite_input_box(
     ui: &mut egui::Ui,
     text: &mut String,
     hint: Option<RichText>,
-) -> egui::containers::scroll_area::ScrollAreaOutput<
-    egui::widgets::text_edit::TextEditOutput,
-> {
-    let max_h = ui.available_height() / 5.0;
-    egui::ScrollArea::vertical()
+    pal: &Palette,
+) -> CompositeInput {
+    let pad_x = INPUT_BOX_PAD_X;
+    let pad_top = INPUT_BOX_PAD_TOP;
+    let box_w = ui.available_width();
+    let text_w = (box_w - 2.0 * pad_x).max(40.0);
+    // Cao vùng gõ co giãn theo cửa sổ nhưng luôn đủ 3 dòng.
+    let text_h = (ui.available_height() / 5.0).clamp(76.0, 150.0);
+
+    // Nền hộp, nền dải đáy, đường ngăn và viền ngoài: đặt chỗ trống trước
+    // rồi điền hình sau, để nội dung nằm đè lên nền hộp.
+    let fill_idx = ui.painter().add(egui::Shape::Noop);
+    let footer_idx = ui.painter().add(egui::Shape::Noop);
+    let sep_idx = ui.painter().add(egui::Shape::Noop);
+    let border_idx = ui.painter().add(egui::Shape::Noop);
+
+    let origin = ui.available_rect_before_wrap().min;
+    let text_rect = Rect::from_min_size(
+        origin + Vec2::new(pad_x, pad_top),
+        Vec2::new(text_w, text_h),
+    );
+
+    // Ô gõ: TextEdit không viền/nền riêng, cuộn bên trong khung hộp.
+    let mut edit_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("url_input_area")
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    let area = egui::ScrollArea::vertical()
         .id_salt("url_input_scroll")
-        .max_height(max_h)
-        .show(ui, |ui| {
+        .max_height(text_h)
+        .show(&mut edit_ui, |ui| {
             let mut edit = egui::TextEdit::multiline(text)
                 .id_salt("url_input_edit")
+                .frame(egui::Frame::NONE)
                 .desired_width(f32::INFINITY)
                 .desired_rows(3);
             if let Some(hint) = hint {
@@ -4053,50 +4113,310 @@ fn show_url_input(
                 }
             }
             edit_out
-        })
+        });
+    let edit_resp = area.inner.response.response;
+    // Rect response của TextEdit tràn quá viewport khi nội dung dài:
+    // giao với viewport của ScrollArea để menu chuột phải (url_context_menu)
+    // không mở khi bấm vào thẻ/nút nằm dưới ô nhập.
+    let edit_rect = edit_resp.rect.intersect(area.inner_rect);
+
+    // Dải nút đáy: bên trái là nút thêm link, bên phải là nút dọn ô.
+    // Vùng gõ co theo nội dung (tối đa `text_h`), nên chiều cao thật của nó
+    // mới biết được sau khi vẽ xong ô gõ.
+    let text_h_used = text_h.min(area.content_size.y).max(1.0);
+    let footer_top = text_rect.min.y + text_h_used;
+    let footer_rect = Rect::from_min_size(
+        pos2(text_rect.min.x, footer_top),
+        Vec2::new(text_w, INPUT_FOOTER_H),
+    );
+    let mut footer_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("url_input_footer")
+            .max_rect(footer_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    // Cột giữa hẹp (panel "Đã tải" kéo rộng + Cài đặt ở cửa sổ tối thiểu)
+    // không đủ chỗ cho cả ba nhãn đầy đủ: rút gọn nhãn, tooltip vẫn đủ nghĩa.
+    let compact = text_w < 285.0;
+    let (paste_label, import_label, clear_label) = if compact {
+        ("Dán", "File .txt", "Xoá")
+    } else {
+        ("Dán link", "Nhập file .txt", "✕  Xoá hết")
+    };
+    let mut action = None;
+    if footer_button(&mut footer_ui, paste_label, true, pal.accent_soft, None, pal)
+        .on_hover_text("Dán từ bộ nhớ tạm và tự lấy thông tin")
+        .clicked()
+    {
+        action = Some(CompositeAction::Paste);
+    }
+    if footer_button(&mut footer_ui, import_label, true, pal.accent_soft, None, pal)
+        .on_hover_text("Thêm danh sách link từ file .txt (mỗi dòng một link)")
+        .clicked()
+    {
+        action = Some(CompositeAction::ImportFile);
+    }
+    footer_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if footer_button(ui, clear_label, !text.is_empty(), pal.error_soft, Some(pal.error), pal)
+            .on_hover_text("Xoá toàn bộ nội dung ô nhập")
+            .clicked()
+        {
+            action = Some(CompositeAction::Clear);
+        }
+    });
+
+    // Viền ngoài sáng lên màu nhấn khi ô gó đang có focus.
+    let border = if edit_resp.has_focus() {
+        pal.accent
+    } else {
+        pal.border
+    };
+    let box_rect = Rect::from_min_max(
+        pos2(origin.x, text_rect.min.y - pad_top),
+        pos2(origin.x + box_w, footer_rect.max.y),
+    );
+    ui.painter().set(
+        fill_idx,
+        egui::Shape::rect_filled(box_rect, INPUT_BOX_RADIUS, pal.input_bg),
+    );
+    ui.painter().set(
+        footer_idx,
+        egui::Shape::rect_filled(
+            Rect::from_min_max(pos2(box_rect.min.x, footer_top), box_rect.max),
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: INPUT_BOX_RADIUS as u8,
+                se: INPUT_BOX_RADIUS as u8,
+            },
+            pal.footer_bg,
+        ),
+    );
+    ui.painter().set(
+        sep_idx,
+        egui::Shape::hline(
+            box_rect.x_range(),
+            footer_top,
+            Stroke::new(1.0, pal.border),
+        ),
+    );
+    ui.painter().set(
+        border_idx,
+        egui::Shape::rect_stroke(
+            box_rect,
+            INPUT_BOX_RADIUS,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        ),
+    );
+
+    // Đẩy con trỏ xuống dưới khung để các widget sau nằm bên dưới hộp.
+    ui.advance_cursor_after_rect(Rect::from_min_max(text_rect.min, footer_rect.max));
+
+    CompositeInput {
+        response: edit_resp,
+        rect: edit_rect,
+        action,
+    }
 }
 
-/// Nút phụ có hiệu ứng rê chuột: nền và viền chuyển dần sang màu nhấn.
+/// Nút trong dải đáy: chữ nhỏ, nền trong suốt không viền để không tranh chấp
+/// với nút "Lấy thông tin" bên dưới; chỉ hiện nền nhạt khi rê chuột.
 ///
-/// `egui::Button::fill` ghi đè trọn vẹn hiệu ứng hover mặc định của egui
-/// ("fill sẽ ghi đè mọi hiệu ứng khi rê chuột"), nên nút này được vẽ tay để
-/// có được hiệu ứng mượt giống phần chip và nút gạt MP4/MP3. Khi bật "Giảm
-/// hiệu ứng chuyển động" thì màu đổi thẳng, không mềm. Màu chữ không đổi khi
-/// rê chuột, giống chip chất lượng.
-fn action_button(ui: &mut egui::Ui, text: &str, pal: &Palette) -> egui::Response {
+/// `enabled = false` (chỉ nút Xoá khi ô trống): làm mờ chữ, không có hiệu ứng
+/// rê chuột và không bấm được. `hover_fg` đổi màu chữ khi rê chuột (nút Xoá
+/// chuyển sang tông đỏ); `None` thì chữ giữ nguyên `pal.fg`.
+fn footer_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    enabled: bool,
+    hover_bg: Color32,
+    hover_fg: Option<Color32>,
+    pal: &Palette,
+) -> egui::Response {
+    let font = egui::FontId::new(SIZE_SECONDARY, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let pad = Vec2::new(9.0, 5.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, sense);
+    if ui.is_rect_visible(rect) {
+        if enabled {
+            let hot = hover_progress(ui, &resp);
+            if hot > 0.0 {
+                ui.painter()
+                    .rect_filled(rect, 6.0, pal.footer_bg.lerp_to_gamma(hover_bg, hot));
+            }
+            let fg = hover_fg.map_or(pal.fg, |c| pal.fg.lerp_to_gamma(c, hot));
+            ui.painter()
+                .galley_with_override_text_color(rect.left_top() + pad, galley, fg);
+        } else {
+            // Mờ đi, không có hiệu ứng rê chuột.
+            ui.painter().galley_with_override_text_color(
+                rect.left_top() + pad,
+                galley,
+                pal.muted.gamma_multiply(0.55),
+            );
+        }
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Nút bật/tắt panel "Đã tải" — đặt ở mép trái của thanh trên, ngay trên
+/// panel mà nó điều khiển.
+///
+/// - Icon sidebar vector 14×12 px: cột trái bên trong được tô đặc bằng
+///   `pal.accent` khi panel đang mở, rỗng khi panel đang ẩn.
+/// - Panel đang mở: nền lún (trầm dịu), chữ `pal.fg`, badge số lượng trung
+///   tính (`card_bg` + `muted`) — điềm tĩnh vì panel đã hiện ngay bên dưới.
+/// - Panel đang ẩn: nền nổi (`card_bg`); nếu còn file đã tải thì badge chuyển
+///   sang nền cam nhạt `pal.accent_soft` + chữ đậm `pal.chip_selected_fg` để
+///   nhắc khéo người dùng.
+///
+/// `egui::Button::fill` ghi đè trọn vẹn hiệu ứng hover mặc định của egui,
+/// nên nút này được vẽ tay để có được hiệu ứng mượt giống phần chip và nút
+/// gạt MP4/MP3.
+fn history_toggle_button(
+    ui: &mut egui::Ui,
+    shown: bool,
+    count: usize,
+    pal: &Palette,
+) -> egui::Response {
+    let open_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("history_button_anim"),
+        shown,
+        motion_time(ui, MOTION_TIME),
+    );
     let font = ui
         .style()
         .text_styles
         .get(&egui::TextStyle::Button)
         .cloned()
         .unwrap_or_else(|| egui::FontId::proportional(14.0));
-    // Chữ vẽ bằng màu PLACEHOLDER để màu thực do ta chọn lúc vẽ (đổi theo hover).
-    let galley = ui
+    let label_galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let pad = ui.spacing().button_padding;
-    let (rect, resp) =
-        ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::click());
+        .layout_no_wrap("Đã tải".to_owned(), font, Color32::PLACEHOLDER);
+    // Số đo badge luôn dùng font đậm để bề rộng không nhảy khi đổi trạng
+    // thái; chữ vẽ thì theo trạng thái (đậm khi panel đang ẩn — dùng lại
+    // đúng galley đã đo, không layout lần hai; không có file thì không đo).
+    let badge_measure = (count > 0).then(|| {
+        ui.painter().layout_no_wrap(
+            count.to_string(),
+            egui::FontId::new(SIZE_SECONDARY, bold_family()),
+            Color32::PLACEHOLDER,
+        )
+    });
+    let badge_w = badge_measure.as_ref().map_or(0.0, |g| g.size().x + 12.0);
+    let badge_h = badge_measure.as_ref().map_or(0.0, |g| (g.size().y + 4.0).max(18.0));
+    let badge_galley = if shown {
+        (count > 0).then(|| {
+            ui.painter().layout_no_wrap(
+                count.to_string(),
+                egui::FontId::new(SIZE_SECONDARY, egui::FontFamily::Proportional),
+                Color32::PLACEHOLDER,
+            )
+        })
+    } else {
+        badge_measure
+    };
+
+    let icon_size = Vec2::new(14.0, 12.0);
+    let gap = 6.0;
+    let pad = Vec2::new(9.0, 6.0);
+    let width = pad.x * 2.0
+        + icon_size.x
+        + gap
+        + label_galley.size().x
+        + if count > 0 { gap + badge_w } else { 0.0 };
+    let height = (icon_size.y.max(badge_h) + pad.y * 2.0).max(30.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
     let hot = hover_progress(ui, &resp);
-    if ui.is_rect_visible(rect) {
-        // Nhấn xuống thì nền đậm thêm một chút.
-        let pressed = if resp.is_pointer_button_down_on() { 0.5 } else { 0.0 };
-        let bg = pal
-            .card_bg
-            .lerp_to_gamma(pal.accent_soft, hot)
-            .lerp_to_gamma(pal.border, pressed);
-        let border = pal.border.lerp_to_gamma(pal.accent, hot);
-        ui.painter().rect(
-            rect,
-            8.0,
-            bg,
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-        // Chữ giữ nguyên màu khi rê chuột (giống chip chất lượng).
-        ui.painter()
-            .galley_with_override_text_color(rect.left_top() + pad, galley, pal.fg);
+    if !ui.is_rect_visible(rect) {
+        return resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+
+    // Nền: panel đang mở thì lún xuống, panel đang ẩn thì nổi lên.
+    let base_bg = pal.card_bg.lerp_to_gamma(pal.chip_bg, open_t);
+    let hot_target = pal.accent_soft.lerp_to_gamma(pal.border, open_t);
+    let bg = base_bg.lerp_to_gamma(hot_target, hot);
+    ui.painter().rect_filled(rect, 8.0, bg);
+
+    // Icon sidebar: cột trái tô đặc khi panel đang mở.
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.min.x + pad.x, rect.center().y - icon_size.y / 2.0),
+        icon_size,
+    );
+    let column_rect = Rect::from_min_max(
+        icon_rect.min,
+        pos2(icon_rect.min.x + 4.0, icon_rect.max.y),
+    );
+    ui.painter().rect_filled(
+        column_rect,
+        egui::CornerRadius {
+            nw: 2,
+            ne: 0,
+            sw: 2,
+            se: 0,
+        },
+        bg.lerp_to_gamma(pal.accent, open_t),
+    );
+    let icon_line = pal.muted.lerp_to_gamma(pal.accent, open_t);
+    ui.painter().rect_stroke(
+        icon_rect,
+        3.0,
+        Stroke::new(1.0, icon_line),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().vline(
+        icon_rect.min.x + 4.0,
+        icon_rect.y_range(),
+        Stroke::new(1.0, icon_line),
+    );
+
+    // Nhãn.
+    ui.painter().galley_with_override_text_color(
+        pos2(
+            icon_rect.max.x + gap,
+            rect.center().y - label_galley.size().y / 2.0,
+        ),
+        label_galley,
+        pal.fg,
+    );
+
+    // Badge số lượng: trung tính khi panel mở, cam nhạt khi panel đang ẩn.
+    if let Some(badge_galley) = badge_galley {
+        let badge_rect = Rect::from_min_size(
+            pos2(
+                rect.max.x - pad.x - badge_w,
+                rect.center().y - badge_h / 2.0,
+            ),
+            Vec2::new(badge_w, badge_h),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            9.0,
+            pal.accent_soft.lerp_to_gamma(pal.card_bg, open_t),
+        );
+        ui.painter().galley_with_override_text_color(
+            badge_rect.left_top()
+                + Vec2::new(
+                    (badge_rect.width() - badge_galley.size().x) / 2.0,
+                    (badge_rect.height() - badge_galley.size().y) / 2.0,
+                ),
+            badge_galley,
+            pal.chip_selected_fg.lerp_to_gamma(pal.muted, open_t),
+        );
+    }
+
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -5209,7 +5529,7 @@ mod tests {
         assert!(!clicked[1], "chip của thẻ sau không được bấm theo");
     }
 
-    /// Vẽ ô nhập link qua đúng helper production `show_url_input`
+    /// Vẽ ô nhập link qua đúng helper production `composite_input_box`
     /// (không hint) và ghi lại rect/focus của TextEdit.
     fn draw_url_input(
         ui: &mut egui::Ui,
@@ -5217,9 +5537,95 @@ mod tests {
         rect: &mut egui::Rect,
         focused: &mut bool,
     ) {
-        let out = show_url_input(ui, text, None).inner;
-        *rect = out.response.rect;
-        *focused = out.response.has_focus();
+        let pal = Palette::light();
+        let comp = composite_input_box(ui, text, None, &pal);
+        *rect = comp.rect;
+        *focused = comp.response.has_focus();
+    }
+
+    /// Khung nhập liệu liền khối: dải nút đáy được ngăn bởi đường 1 px, và nút
+    /// "Xoá hết" phải mờ khi ô nhập trống, bật lên khi ô nhập có nội dung.
+    #[test]
+    fn composite_box_footer_separates_and_clear_button_follows_content() {
+        let pal = Palette::light();
+        // Màu riêng của trạng thái mờ (chỉ dùng ở nút "Xoá hết").
+        let dimmed = pal.muted.gamma_multiply(0.55);
+
+        fn render(
+            ctx: &egui::Context,
+            text: &mut String,
+            pal: &Palette,
+            width: f32,
+        ) -> (Vec<egui::epaint::ClippedShape>, egui::Rect) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                rect = composite_input_box(ui, text, None, pal).rect;
+            });
+            out.textures_delta.clear();
+            (out.shapes, rect)
+        }
+
+        let ctx = egui::Context::default();
+        let mut empty = String::new();
+        let (shapes, edit_rect) = render(&ctx, &mut empty, &pal, 800.0);
+        // Đường ngăn giữa vùng gõ và dải nút: một đoạn ngang trải hết bề rộng
+        // hộp, và phải nằm đúng đáy vùng gõ (dải nút không lấn lên chữ).
+        let sep_y = shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::LineSegment { points, .. }
+                if (points[1].x - points[0].x).abs() > 400.0 =>
+            {
+                Some(points[0].y)
+            }
+            _ => None,
+        });
+        let sep_y = sep_y.expect("phải có đường ngăn 1 px giữa ô gõ và dải nút đáy");
+        assert!(
+            (sep_y - edit_rect.max.y).abs() <= 2.0,
+            "đường ngăn phải ở đáy vùng gõ: y={sep_y}, đáy vùng gõ={}",
+            edit_rect.max.y
+        );
+        assert!(
+            shapes.iter().any(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => t.override_text_color == Some(dimmed),
+                _ => false,
+            }),
+            "ô nhập trống thì nút Xoá hết phải mờ đi"
+        );
+
+        let mut filled = String::from("https://example.com/video");
+        let (shapes, _) = render(&ctx, &mut filled, &pal, 800.0);
+        assert!(
+            !shapes.iter().any(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => t.override_text_color == Some(dimmed),
+                _ => false,
+            }),
+            "ô nhập có nội dung thì nút Xoá hết phải bật lên"
+        );
+
+        // Cột giữa hẹp (240 px như khi cả hai panel mở ở cửa sổ tối thiểu):
+        // nhãn nút phải rút gọn để ba nút không chồng lên nhau.
+        let (shapes, _) = render(&ctx, &mut filled, &pal, 240.0);
+        let text_of = |pred: &dyn Fn(&str) -> bool| {
+            shapes.iter().any(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => pred(t.galley.text()),
+                _ => false,
+            })
+        };
+        assert!(
+            text_of(&|t| t.contains("File .txt")) && !text_of(&|t| t.contains("Nhập file .txt")),
+            "cột hẹp thì nút nhập file phải dùng nhãn rút gọn"
+        );
+        assert!(
+            text_of(&|t| t == "Xoá"),
+            "cột hẹp thì nút xoá phải dùng nhãn rút gọn"
+        );
     }
 
     /// Click vào ô nhập phải đặt con trỏ tại điểm click và nhìn thấy được,
