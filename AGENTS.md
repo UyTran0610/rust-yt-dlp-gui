@@ -11,6 +11,7 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 - `src/app.rs` — main `egui` UI, state, and event wiring.
 - `src/clipboard.rs` — system clipboard (`arboard`) and `egui::TextEdit` cursor/selection helpers.
 - `src/download.rs` — `JobManager` queue, progress, cancel, output move.
+- `src/history.rs` — UI-free history of finished downloads (`history.json`), shown in the left panel.
 - `src/{info,ytdlp,ffmpeg,jsruntime,paths,settings,proc}.rs` — probing, tool/JS-runtime management, paths/settings, Windows console hiding.
 
 ## Working on the Project
@@ -19,4 +20,4 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 - **Toolchain & `eframe` 0.37:** Requires Rust 1.95+ (despite `Cargo.toml` declaring `1.80`). `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`, not `update` (`README`'s `0.38` is outdated).
 - **Formatting & CI:** No CI; repo is not `rustfmt`-clean, so avoid whole-repo `cargo fmt`.
 - **Runtime & Windows:** Run async work on `rt.spawn` (`tokio::spawn` inside existing tasks or `JobManager::new_current` in `selftest`) with `Arc<Mutex<_>>` state; spawn Windows child processes via `proc::hide_console` / `hide_console_async`.
-- **Portable data:** `settings.json`, `download-archive.txt`, `tools\`, and `tmp\` live beside the exe (`target\debug\` under `cargo run`) if writable, else `%APPDATA%\rust-yt-dlp-gui`.
+- **Portable data:** `settings.json`, `history.json`, `download-archive.txt`, `tools\`, and `tmp\` live beside the exe (`target\debug\` under `cargo run`) if writable, else `%APPDATA%\rust-yt-dlp-gui`.

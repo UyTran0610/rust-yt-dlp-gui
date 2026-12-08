@@ -77,12 +77,12 @@ pub enum AudioFormat {
 impl AudioFormat {
     pub fn label(self) -> &'static str {
         match self {
-            AudioFormat::Mp3 => "MP3 (mã hoá lại)",
+            AudioFormat::Mp3 => "MP3 (phổ biến nhất)",
             AudioFormat::M4a => "M4A (AAC)",
             AudioFormat::Opus => "Opus",
             AudioFormat::Flac => "FLAC (không tổn hao)",
             AudioFormat::Wav => "WAV (không nén)",
-            AudioFormat::Original => "Bản gốc (không mã hoá)",
+            AudioFormat::Original => "Giữ nguyên bản gốc",
         }
     }
 
@@ -429,6 +429,9 @@ pub struct Settings {
     /// Cỡ giao diện.
     #[serde(default)]
     pub ui_scale: UiScale,
+    /// Ẩn panel "Đã tải" bên trái (mặc định: hiện).
+    #[serde(default)]
+    pub hide_history: bool,
     /// Mẫu tên file của yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
     #[serde(default)]
     pub filename_template: Option<String>,
@@ -519,7 +522,7 @@ pub enum SponsorBlockMode {
 impl SponsorBlockMode {
     pub fn label(self) -> &'static str {
         match self {
-            SponsorBlockMode::Off => "Không",
+            SponsorBlockMode::Off => "Không xử lý",
             SponsorBlockMode::Remove => "Cắt bỏ đoạn quảng cáo",
             SponsorBlockMode::Mark => "Đánh dấu thành chapter",
         }
@@ -632,6 +635,7 @@ mod tests {
         assert_eq!(s.update_channel, UpdateChannel::Stable);
         assert!(!s.reduce_motion);
         assert_eq!(s.ui_scale, UiScale::Normal);
+        assert!(!s.hide_history);
     }
 
     #[test]

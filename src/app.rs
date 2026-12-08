@@ -1,4 +1,5 @@
-//! Giao diện người dùng (egui): nhập URL, xem thẻ video, tải về, cài đặt công cụ.
+//! Giao diện người dùng (egui): nhập URL, xem thẻ video, tải về, quản lý file
+//! đã tải, cài đặt công cụ.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use egui::{Color32, RichText, Stroke, Vec2};
 use tokio::task::JoinSet;
 
 use crate::download::{DownloadOptions, FormatMode, JobManager, JobStatus, ToolConfig};
+use crate::history::{self, DownloadedItem, History};
 use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
     SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
@@ -30,6 +32,20 @@ const MOTION_TIME: f32 = 0.25;
 /// Khoảng thẻ video trượt lên khi mới xuất hiện (px). Không vượt khoảng cách
 /// giữa hai thẻ (6 px) để thẻ bên dưới không bị xô lệch.
 const CARD_RISE: f32 = 6.0;
+/// Bề rộng panel Cài đặt.
+const SETTINGS_WIDTH: f32 = 320.0;
+/// Bề rộng mặc định / tối thiểu / tối đa của panel "Đã tải".
+const HISTORY_WIDTH: f32 = 280.0;
+const HISTORY_MIN_WIDTH: f32 = 240.0;
+const HISTORY_MAX_WIDTH: f32 = 420.0;
+/// Cửa sổ hẹp hơn mức này không đủ chỗ cho cả hai panel bên cạnh cột giữa.
+const TWO_PANELS_MIN_WINDOW: f32 = 980.0;
+/// Chiều cao một mục trong panel "Đã tải" (cố định để chỉ vẽ phần đang thấy).
+const HISTORY_ROW_HEIGHT: f32 = 94.0;
+/// Kích thước ảnh thumbnail trong panel "Đã tải".
+const HISTORY_THUMB_SIZE: Vec2 = Vec2::new(66.0, 44.0);
+/// Số ảnh thumbnail của file đã tải được nạp lại khi mở app (mục mới nhất).
+const HISTORY_THUMB_PRELOAD: usize = 100;
 
 // ----------------------------------------------------------------------
 // Hiệu ứng chuyển động
@@ -259,6 +275,8 @@ struct Card {
     selected: Option<String>,
     state: CardState,
     job: Option<String>,
+    /// Chế độ (video / âm thanh) lúc bấm tải.
+    job_mode: FormatMode,
     /// Được tick trong danh sách playlist hay không.
     chosen: bool,
 }
@@ -277,9 +295,19 @@ impl Card {
             selected: None,
             state: CardState::Loading,
             job: None,
+            job_mode: FormatMode::Video,
             chosen: true,
         }
     }
+}
+
+/// Thao tác trên một mục của panel "Đã tải".
+enum HistoryAction {
+    Open(PathBuf),
+    Reveal(PathBuf),
+    SaveAs(PathBuf, String),
+    Redownload(String),
+    Remove(PathBuf),
 }
 
 /// Các hành động thu thập trong lúc vẽ danh sách thẻ, áp dụng sau khi vẽ xong
@@ -477,6 +505,14 @@ pub struct App {
     _session_lock: Option<paths::SessionLock>,
     /// Đang chờ người dùng xác nhận xoá danh sách.
     clear_confirm: bool,
+    /// Các file đã tải xong (panel bên trái).
+    history: History,
+    /// File lưu danh sách đã tải.
+    history_path: PathBuf,
+    /// Nội dung ô tìm trong panel "Đã tải".
+    history_search: String,
+    /// Đang chờ người dùng xác nhận xoá lịch sử tải.
+    history_confirm: bool,
 }
 
 impl App {
@@ -571,6 +607,13 @@ impl App {
             .build()
             .unwrap_or_default();
 
+        let history_path = History::file();
+        let notice = Notice::default();
+        let history = History::load_from(&history_path).unwrap_or_else(|e| {
+            notice.set(format!("Không đọc được danh sách đã tải: {e}"), true);
+            History::default()
+        });
+
         let mut app = Self {
             rt,
             client,
@@ -585,7 +628,7 @@ impl App {
             show_settings: false,
             fetching: Arc::new(AtomicBool::new(false)),
             fetch_cancel: Arc::new(AtomicBool::new(false)),
-            notice: Notice::default(),
+            notice,
             ctx_menu_open: false,
             ctx_menu_pos: egui::Pos2::ZERO,
             last_url_input: String::new(),
@@ -597,6 +640,10 @@ impl App {
             tools_auto_opened: false,
             _session_lock: session_lock,
             clear_confirm: false,
+            history,
+            history_path,
+            history_search: String::new(),
+            history_confirm: false,
         };
         app.apply_theme(cc.egui_ctx.clone());
         app.effective_theme = cc.egui_ctx.theme();
@@ -604,6 +651,7 @@ impl App {
             .set_zoom_factor(app.settings.ui_scale.zoom_factor());
         app.apply_download_options();
         app.resolve_tools();
+        app.load_history_thumbnails();
         app
     }
 
@@ -911,6 +959,140 @@ impl App {
     }
 
     // ------------------------------------------------------------------
+    // File đã tải
+    // ------------------------------------------------------------------
+
+    /// Chuyển thẻ đã tải xong sang danh sách "Đã tải".
+    fn collect_finished(&mut self) {
+        let finished = {
+            // Thứ tự khoá cards → jobs, giống `clear_idle_cards`.
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let Ok(jobs) = self.manager.jobs.lock() else {
+                return;
+            };
+            let outcome = |id: &str| {
+                jobs.iter()
+                    .find(|j| j.id.as_str() == id)
+                    .map(|j| (j.status, j.path.clone()))
+            };
+            take_finished(&mut cards, outcome, history::now_secs())
+        };
+        if finished.is_empty() {
+            return;
+        }
+
+        let mut items = Vec::with_capacity(finished.len());
+        for (job_id, mut item) in finished {
+            item.size_bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
+            self.manager.forget(&job_id);
+            items.push(item);
+        }
+        let message = match items.as_slice() {
+            [item] => format!("Đã tải xong \"{}\" — xem ở mục Đã tải", item.title),
+            _ => format!("Đã tải xong {} file — xem ở mục Đã tải", items.len()),
+        };
+        let saved = self.history.update(&self.history_path, |history| {
+            for item in items {
+                history.add(item);
+            }
+        });
+        match saved {
+            Ok(()) => self.notice.set(message, false),
+            Err(e) => self
+                .notice
+                .set(format!("Không lưu được danh sách đã tải: {e}"), true),
+        }
+    }
+
+    /// Nạp lại ảnh thumbnail của các file đã tải ở những lần mở trước.
+    fn load_history_thumbnails(&self) {
+        let urls: Vec<String> = self
+            .history
+            .items
+            .iter()
+            .filter(|i| !i.thumbnail.is_empty())
+            .take(HISTORY_THUMB_PRELOAD)
+            .map(|i| i.thumbnail.clone())
+            .collect();
+        let client = self.client.clone();
+        let thumbs = Arc::clone(&self.thumbs);
+        self.rt.spawn(async move {
+            let never = AtomicBool::new(false);
+            run_with_concurrency(urls, FETCH_CONCURRENCY, &never, |url| {
+                let client = client.clone();
+                let thumbs = thumbs.clone();
+                async move { cache_thumbnail(&client, &thumbs, url).await }
+            })
+            .await;
+        });
+    }
+
+    /// Bỏ ảnh khỏi cache khi xoá thẻ — trừ ảnh mà mục "Đã tải" còn dùng.
+    fn drop_thumbnail(&self, url: &str) {
+        if url.is_empty() || self.history.items.iter().any(|i| i.thumbnail == url) {
+            return;
+        }
+        if let Ok(mut thumbs) = self.thumbs.lock() {
+            thumbs.remove(url);
+        }
+    }
+
+    fn update_history(&mut self, change: impl FnOnce(&mut History)) {
+        if let Err(e) = self.history.update(&self.history_path, change) {
+            self.notice
+                .set(format!("Không lưu được danh sách đã tải: {e}"), true);
+        }
+    }
+
+    /// Panel "Đã tải" có đang hiện không. Cửa sổ hẹp thì nhường chỗ cho Cài đặt.
+    fn history_visible(&self, ctx: &egui::Context) -> bool {
+        !self.settings.hide_history
+            && !(self.show_settings && ctx.content_rect().width() < TWO_PANELS_MIN_WINDOW)
+    }
+
+    fn set_history_hidden(&mut self, hidden: bool) {
+        self.settings.hide_history = hidden;
+        let _ = self.settings.save();
+    }
+
+    fn toggle_history(&mut self, ctx: &egui::Context) {
+        if self.history_visible(ctx) {
+            self.set_history_hidden(true);
+        } else {
+            self.set_history_hidden(false);
+            if !self.history_visible(ctx) {
+                self.show_settings = false;
+            }
+        }
+    }
+
+    /// Chọn nơi lưu bản sao của một file đã tải.
+    fn save_copy(&self, src: PathBuf, name: &str) {
+        let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(name)
+            .set_directory(src.parent().unwrap_or(&self.output_dir))
+            .save_file()
+        else {
+            return;
+        };
+        // Copy ở luồng nền: file vài GB không làm treo cửa sổ.
+        let notice = self.notice.clone();
+        self.rt.spawn(async move {
+            let src2 = src.clone();
+            let dest2 = dest.clone();
+            let copied =
+                tokio::task::spawn_blocking(move || crate::download::copy_to(&src2, &dest2)).await;
+            match copied {
+                Ok(Ok(())) => notice.set(format!("Đã lưu: {}", dest.display()), false),
+                Ok(Err(e)) => notice.set(e.to_string(), true),
+                Err(_) => notice.set("Không lưu được file", true),
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
     // Tải thông tin video
     // ------------------------------------------------------------------
 
@@ -990,10 +1172,8 @@ impl App {
             *cards = kept;
             (forget_ids, thumb_urls)
         };
-        if let Ok(mut thumbs) = self.thumbs.lock() {
-            for url in &thumb_urls {
-                thumbs.remove(url);
-            }
+        for url in &thumb_urls {
+            self.drop_thumbnail(url);
         }
         for id in &forget_ids {
             self.manager.forget(id);
@@ -1011,11 +1191,7 @@ impl App {
             }
             cards.remove(idx)
         };
-        if !removed.thumbnail.is_empty() {
-            if let Ok(mut thumbs) = self.thumbs.lock() {
-                thumbs.remove(&removed.thumbnail);
-            }
-        }
+        self.drop_thumbnail(&removed.thumbnail);
         if let Some(id) = removed.job.clone() {
             match self.manager.find(&id).map(|j| j.status) {
                 Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging) => {
@@ -1267,6 +1443,8 @@ impl App {
             FormatMode::Video => true,
             FormatMode::Audio => self.settings.audio_format.needs_ffmpeg(),
         } || self.settings.embed_subtitles
+            || (self.settings.subtitle_separate
+                && Settings::trimmed(&self.settings.convert_subs).is_some())
             || self.settings.embed_thumbnail
             || self.settings.embed_metadata
             || self.settings.embed_chapters
@@ -1294,7 +1472,9 @@ impl App {
             .start(url.to_string(), title.to_string(), self.mode, format_id);
         if let Ok(mut cards) = self.cards.lock() {
             if let Some(card) = cards.iter_mut().find(|c| c.url == url) {
-                Arc::make_mut(card).job = Some(job_id);
+                let card = Arc::make_mut(card);
+                card.job = Some(job_id);
+                card.job_mode = self.mode;
             }
         }
     }
@@ -1519,6 +1699,25 @@ impl App {
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
                         }
+                        let shown = self.history_visible(ui.ctx());
+                        let count = self.history.items.len();
+                        let history_button = egui::Button::new(
+                            RichText::new(if count > 0 {
+                                format!("Đã tải ({count})")
+                            } else {
+                                "Đã tải".to_string()
+                            })
+                            .color(if shown { pal.accent } else { pal.fg }),
+                        )
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0, if shown { pal.accent } else { pal.border }));
+                        if ui
+                            .add(history_button)
+                            .on_hover_text("Hiện/ẩn các file đã tải")
+                            .clicked()
+                        {
+                            self.toggle_history(ui.ctx());
+                        }
                         // Chấm trạng thái + nhãn phiên bản yt-dlp.
                         ui.label(RichText::new(label).size(SIZE_SECONDARY).color(color));
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
@@ -1537,7 +1736,7 @@ impl App {
         jobs: &HashMap<String, crate::download::Job>,
     ) {
         let pal = self.palette();
-        let (mut waiting, mut active, mut done, mut failed) = (0usize, 0usize, 0usize, 0usize);
+        let (mut waiting, mut active, mut failed) = (0usize, 0usize, 0usize);
         let total = {
             for card in cards {
                 if let Some(job) = card
@@ -1548,9 +1747,8 @@ impl App {
                     match job.status {
                         JobStatus::Queued => waiting += 1,
                         JobStatus::Downloading | JobStatus::Merging => active += 1,
-                        JobStatus::Done => done += 1,
                         JobStatus::Error => failed += 1,
-                        JobStatus::Cancelled => {}
+                        JobStatus::Done | JobStatus::Cancelled => {}
                     }
                 }
             }
@@ -1566,7 +1764,7 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let summary = format!(
-                        "{total} video · {active} đang tải · {waiting} chờ · {done} xong{}",
+                        "{total} trong danh sách · {active} đang tải · {waiting} chờ{}",
                         if failed > 0 {
                             format!(" · {failed} lỗi")
                         } else {
@@ -2021,10 +2219,8 @@ impl App {
                         cs.retain(|c| c.url != url);
                         thumb
                     });
-                    if let Some(thumb) = thumb.filter(|t| !t.is_empty()) {
-                        if let Ok(mut thumbs) = self.thumbs.lock() {
-                            thumbs.remove(&thumb);
-                        }
+                    if let Some(thumb) = thumb {
+                        self.drop_thumbnail(&thumb);
                     }
                     self.fetch_urls(vec![url]);
                 }
@@ -2046,31 +2242,7 @@ impl App {
                     paths::reveal_in_file_manager(&path);
                 }
                 if let Some((src, name)) = actions.save_as {
-                    if let Some(dest) = rfd::FileDialog::new()
-                        .set_file_name(&name)
-                        .set_directory(src.parent().unwrap_or(&self.output_dir))
-                        .save_file()
-                    {
-                        // Copy ở luồng nền: file vài GB không làm treo cửa sổ.
-                        let notice = self.notice.clone();
-                        let rt = self.rt.clone();
-                        rt.spawn(async move {
-                            let src2 = src.clone();
-                            let dest2 = dest.clone();
-                            let copied =
-                                tokio::task::spawn_blocking(move || {
-                                    crate::download::copy_to(&src2, &dest2)
-                                })
-                                .await;
-                            match copied {
-                                Ok(Ok(())) => {
-                                    notice.set(format!("Đã lưu: {}", dest.display()), false);
-                                }
-                                Ok(Err(e)) => notice.set(e.to_string(), true),
-                                Err(_) => notice.set("Không lưu được file", true),
-                            }
-                        });
-                    }
+                    self.save_copy(src, &name);
                 }
             });
     }
@@ -2092,13 +2264,18 @@ impl App {
                 pal.accent,
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Chưa có video nào").size(17.0).bold_font().color(pal.fg));
+            let heading = if self.history.items.is_empty() {
+                "Chưa có video nào"
+            } else {
+                "Không còn video nào chờ tải"
+            };
+            ui.label(RichText::new(heading).size(17.0).bold_font().color(pal.fg));
             ui.add_space(12.0);
 
             let steps = [
                 ("1", "Dán link video hoặc playlist vào ô phía trên"),
                 ("2", "Chọn MP4 (video) hoặc âm thanh, rồi bấm “Lấy thông tin”"),
-                ("3", "Chọn chất lượng rồi bấm “Tải”"),
+                ("3", "Bấm “Tải” — file tải xong chuyển sang mục “Đã tải”"),
             ];
             for (num, text) in steps {
                 egui::Frame::new()
@@ -2516,6 +2693,229 @@ impl App {
     }
 
     // ------------------------------------------------------------------
+    // Panel "Đã tải"
+    // ------------------------------------------------------------------
+
+    fn history_panel(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Đã tải").size(16.0).bold_font().color(pal.fg));
+            ui.label(
+                RichText::new(format!("{} file", self.history.items.len()))
+                    .size(SIZE_SECONDARY)
+                    .color(pal.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if close_button(ui, 26.0, &pal)
+                    .on_hover_text("Ẩn panel (bấm \"Đã tải\" để mở lại)")
+                    .clicked()
+                {
+                    self.set_history_hidden(true);
+                }
+            });
+        });
+
+        if self.history.items.is_empty() {
+            ui.separator();
+            ui.add(
+                egui::Label::new(
+                    RichText::new("File tải xong sẽ nằm ở đây.")
+                        .size(SIZE_SECONDARY)
+                        .color(pal.muted),
+                )
+                .wrap(),
+            );
+            return;
+        }
+
+        ui.add(
+            egui::TextEdit::singleline(&mut self.history_search)
+                .desired_width(f32::INFINITY)
+                .hint_text(RichText::new("Tìm theo tên…").color(pal.placeholder)),
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Mở thư mục lưu").clicked() {
+                paths::open_dir(&self.output_dir);
+            }
+            if ui
+                .small_button("Xoá lịch sử…")
+                .on_hover_text("Làm trống danh sách này, file trên máy vẫn giữ nguyên")
+                .clicked()
+            {
+                self.history_confirm = true;
+            }
+        });
+        ui.separator();
+
+        let matches: Vec<DownloadedItem> = self
+            .history
+            .items
+            .iter()
+            .filter(|i| i.matches(&self.history_search))
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            ui.label(
+                RichText::new("Không tìm thấy file nào")
+                    .size(SIZE_SECONDARY)
+                    .color(pal.muted),
+            );
+            return;
+        }
+
+        let now = history::now_secs();
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .id_salt("history_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, HISTORY_ROW_HEIGHT, matches.len(), |ui, rows| {
+                for item in &matches[rows] {
+                    ui.push_id(("downloaded", &item.path), |ui| {
+                        self.history_row(ui, item, now, &pal, &mut action);
+                    });
+                }
+            });
+
+        match action {
+            Some(HistoryAction::Open(path)) => {
+                if let Err(e) = history::open_file(&path) {
+                    self.notice.set(format!("Không mở được file: {e}"), true);
+                }
+            }
+            Some(HistoryAction::Reveal(path)) => paths::reveal_in_file_manager(&path),
+            Some(HistoryAction::SaveAs(path, name)) => self.save_copy(path, &name),
+            Some(HistoryAction::Redownload(url)) => self.fetch_urls(vec![url]),
+            Some(HistoryAction::Remove(path)) => self.update_history(|history| history.remove(&path)),
+            None => {}
+        }
+    }
+
+    /// Một mục trong panel "Đã tải", cao đúng `HISTORY_ROW_HEIGHT`.
+    fn history_row(
+        &self,
+        ui: &mut egui::Ui,
+        item: &DownloadedItem,
+        now: u64,
+        pal: &Palette,
+        action: &mut Option<HistoryAction>,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), HISTORY_ROW_HEIGHT),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect(
+            rect,
+            10.0,
+            pal.bg,
+            Stroke::new(1.0, pal.border),
+            egui::StrokeKind::Inside,
+        );
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(8.0))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let ui = &mut row;
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+        let exists = item.path.is_file();
+
+        ui.horizontal(|ui| {
+            let bytes = self
+                .thumbs
+                .lock()
+                .ok()
+                .and_then(|t| t.get(&item.thumbnail).cloned());
+            match bytes {
+                Some(bytes) => {
+                    let uri = format!("bytes://thumb_{}", stable_hash(&item.thumbnail));
+                    ui.add(
+                        egui::Image::from_bytes(uri, bytes)
+                            .fit_to_exact_size(HISTORY_THUMB_SIZE)
+                            .corner_radius(6.0),
+                    );
+                }
+                None => {
+                    let (thumb, _) =
+                        ui.allocate_exact_size(HISTORY_THUMB_SIZE, egui::Sense::hover());
+                    ui.painter().rect_filled(thumb, 6.0, pal.accent_soft);
+                    ui.painter().text(
+                        thumb.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if item.audio { "♪" } else { "▶" },
+                        egui::FontId::proportional(18.0),
+                        pal.accent,
+                    );
+                }
+            }
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&item.title)
+                            .size(13.0)
+                            .bold_font()
+                            .color(pal.fg),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(item.path.display().to_string());
+                let (meta, color) = if exists {
+                    let mut parts = vec![item.format_label()];
+                    if item.size_bytes > 0 {
+                        parts.push(format_bytes_short(item.size_bytes as f64));
+                    }
+                    parts.push(history::age_label(now, item.finished_at));
+                    parts.retain(|p| !p.is_empty());
+                    (parts.join(" · "), pal.muted)
+                } else {
+                    ("Không còn thấy file".to_string(), pal.error)
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(meta).size(12.0).color(color)).truncate(),
+                );
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if exists {
+                if ui.small_button("Mở").clicked() {
+                    *action = Some(HistoryAction::Open(item.path.clone()));
+                }
+                if ui.small_button("Thư mục").clicked() {
+                    *action = Some(HistoryAction::Reveal(item.path.clone()));
+                }
+            } else if ui.small_button("Tải lại").clicked() {
+                *action = Some(HistoryAction::Redownload(item.url.clone()));
+            }
+            let more = egui::Button::new("Thêm…").small();
+            egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                if exists {
+                    if ui.button("Lưu thành…").clicked() {
+                        *action = Some(HistoryAction::SaveAs(item.path.clone(), item.file_name()));
+                        ui.close();
+                    }
+                    if ui.button("Tải lại").clicked() {
+                        *action = Some(HistoryAction::Redownload(item.url.clone()));
+                        ui.close();
+                    }
+                }
+                if ui.button("Chép link").clicked() {
+                    ui.ctx().copy_text(item.url.clone());
+                    ui.close();
+                }
+                if ui
+                    .button("Bỏ khỏi danh sách")
+                    .on_hover_text("File trên máy vẫn được giữ")
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::Remove(item.path.clone()));
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------
     // Panel Cài đặt
     // ------------------------------------------------------------------
 
@@ -2538,6 +2938,14 @@ impl App {
 
         ui.label(RichText::new(name).bold_font().color(pal.fg));
 
+        // App chỉ cài/cập nhật được Deno, không cài được Node.js.
+        let node_only = tool == Tool::Js && self.settings.js_runtime == JsRuntimeChoice::Node;
+        let other_runtime = tool == Tool::Js
+            && !matches!(
+                self.tools.lock().ok().and_then(|t| t.js_kind),
+                Some(jsruntime::JsRuntimeKind::Deno)
+            );
+
         // Dòng trạng thái.
         let (text, color) = match &status {
             ToolStatus::Ready => (
@@ -2559,6 +2967,10 @@ impl App {
                 },
                 pal.accent,
             ),
+            ToolStatus::Missing if node_only => (
+                "Chưa tìm thấy Node.js — cài từ nodejs.org hoặc chọn Tự động".to_string(),
+                pal.error,
+            ),
             ToolStatus::Missing => (tool.missing_hint().to_string(), pal.error),
             ToolStatus::Failed(e) => (format!("Lỗi: {e}"), pal.error),
             ToolStatus::Unknown => ("Đang kiểm tra…".to_string(), pal.muted),
@@ -2578,6 +2990,8 @@ impl App {
         let mut check = false;
         match &status {
             ToolStatus::Unknown => {}
+            ToolStatus::Missing if node_only => {}
+            ToolStatus::Ready if other_runtime => {}
             ToolStatus::Working(done, total) => {
                 let pct = if *total > 0 {
                     (*done as f32 / *total as f32).clamp(0.0, 1.0)
@@ -2668,11 +3082,11 @@ impl App {
     /// Panel Cài đặt: tiêu đề cố định ở trên, các nhóm cuộn bên dưới.
     ///
     /// Thứ tự nhóm đi từ việc người dùng hay chỉnh nhất (nơi lưu, định dạng,
-    /// phụ đề) tới việc ít khi đụng tới (mạng, công cụ, giao diện). Mỗi nhóm là
+    /// playlist) tới việc ít khi đụng tới (mạng, công cụ, giao diện). Mỗi nhóm là
     /// một hàm riêng để dễ đổi chỗ hoặc thêm cài đặt mới.
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.palette();
-        // Panel hẹp (320px) nên mọi nhãn phải xuống dòng.
+        // Panel hẹp (SETTINGS_WIDTH) nên mọi nhãn phải xuống dòng.
         //
         // Nếu không, một nhãn dài (ví dụ "Bản tải cho Windows khoảng 114 MB…")
         // sẽ tràn ra ngoài mép phải của panel. egui cỡ khung theo vùng nội
@@ -2700,9 +3114,9 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.settings_downloads(ui, &pal, &mut delta);
+                self.settings_playlist(ui, &pal, &mut delta);
                 self.settings_subtitles(ui, &pal, &mut delta);
                 self.settings_cutting(ui, &pal, &mut delta);
-                self.settings_playlist(ui, &pal, &mut delta);
                 self.settings_network(ui, &pal, &mut delta);
                 self.settings_tools(ui, &pal, &mut delta);
                 self.settings_appearance(ui, &pal);
@@ -2747,9 +3161,9 @@ impl App {
         }
     }
 
-    /// Nhóm 1 — Tải về: nơi lưu, định dạng âm thanh, codec video, tên file.
+    /// Nhóm 1 — Nơi lưu & định dạng: thư mục, tên file, video, âm thanh.
     fn settings_downloads(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
-        settings_section(ui, "Tải về", pal.fg, true, None, |ui| {
+        settings_section(ui, "Nơi lưu & định dạng", pal.fg, true, None, |ui| {
             setting_label(ui, "Lưu file vào", pal);
             path_line(ui, &self.output_dir, pal);
             ui.horizontal(|ui| {
@@ -2769,59 +3183,7 @@ impl App {
                 }
             });
 
-            setting_label(ui, "Định dạng âm thanh", pal);
-            let new_audio = enum_combo(
-                ui,
-                "audio_format",
-                self.settings.audio_format,
-                &AudioFormat::all(),
-                |f| f.label(),
-            );
-            if let Some(f) = new_audio {
-                self.settings.audio_format = f;
-                d.changed = true;
-            }
-            // Chất lượng chỉ có ý nghĩa với MP3.
-            if self.settings.audio_format == AudioFormat::Mp3 {
-                setting_label(ui, "Chất lượng MP3", pal);
-                let new_quality = enum_combo(
-                    ui,
-                    "mp3_quality",
-                    self.settings.mp3_quality,
-                    &Mp3Quality::all(),
-                    |q| q.label(),
-                );
-                if let Some(q) = new_quality {
-                    self.settings.mp3_quality = q;
-                    d.changed = true;
-                }
-            }
-            setting_hint(
-                ui,
-                "Dùng khi chọn nút âm thanh (bên cạnh MP4) ở màn hình chính.",
-                pal,
-            );
-
-            setting_label(ui, "Codec video", pal);
-            let new_codec = enum_combo(
-                ui,
-                "video_codec",
-                self.settings.video_codec,
-                &VideoCodec::all(),
-                |c| c.label(),
-            );
-            if let Some(c) = new_codec {
-                self.settings.video_codec = c;
-                d.changed = true;
-                d.codec_changed = true;
-            }
-            setting_hint(
-                ui,
-                "Chọn \"Ưu tiên tương thích\" nếu video không mở được trên TV hoặc điện thoại cũ.",
-                pal,
-            );
-
-            setting_label(ui, "Mẫu tên file", pal);
+            setting_label(ui, "Mẫu đặt tên file", pal);
             // Để trống = dùng mẫu mặc định. Trước đây ô luôn điền sẵn mẫu mặc
             // định nên không phân biệt được với giá trị người dùng nhập.
             let mut template = self.settings.filename_template.clone().unwrap_or_default();
@@ -2839,13 +3201,137 @@ impl App {
             }
             setting_hint(
                 ui,
-                "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s, %(ext)s.",
+                "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s; \
+                 nên giữ .%(ext)s ở cuối.",
                 pal,
             );
+
+            setting_label(ui, "Ưu tiên khi tải video (MP4)", pal);
+            let new_codec = enum_combo(
+                ui,
+                "video_codec",
+                self.settings.video_codec,
+                &VideoCodec::all(),
+                |c| c.label(),
+            );
+            if let Some(c) = new_codec {
+                self.settings.video_codec = c;
+                d.changed = true;
+                d.codec_changed = true;
+            }
+            setting_hint(
+                ui,
+                "Chọn \"Ưu tiên tương thích\" nếu video không mở được trên TV hoặc điện thoại cũ. \
+                 Đổi lại, YouTube thường chỉ có H.264 tới 1080p.",
+                pal,
+            );
+
+            setting_label(ui, "Định dạng âm thanh", pal);
+            let new_audio = enum_combo(
+                ui,
+                "audio_format",
+                self.settings.audio_format,
+                &AudioFormat::all(),
+                |f| f.label(),
+            );
+            if let Some(f) = new_audio {
+                self.settings.audio_format = f;
+                d.changed = true;
+            }
+            setting_hint(
+                ui,
+                "Dùng khi chọn nút âm thanh (bên cạnh MP4) ở màn hình chính.",
+                pal,
+            );
+            // Chất lượng chỉ có ý nghĩa với MP3.
+            if self.settings.audio_format == AudioFormat::Mp3 {
+                setting_label(ui, "Chất lượng MP3", pal);
+                let new_quality = enum_combo(
+                    ui,
+                    "mp3_quality",
+                    self.settings.mp3_quality,
+                    &Mp3Quality::all(),
+                    |q| q.label(),
+                );
+                if let Some(q) = new_quality {
+                    self.settings.mp3_quality = q;
+                    d.changed = true;
+                }
+            }
         });
     }
 
-    /// Nhóm 2 — Phụ đề và thông tin nhúng vào file. Tuỳ chọn phụ đề chi tiết
+    /// Nhóm 2 — Playlist, kênh và livestream.
+    fn settings_playlist(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
+        settings_section(ui, "Playlist & livestream", pal.fg, false, None, |ui| {
+            setting_label(ui, "Khi link là playlist hoặc kênh", pal);
+            let new_playlist = enum_combo(
+                ui,
+                "playlist_mode",
+                self.settings.playlist_mode,
+                &PlaylistMode::all(),
+                |m| m.label(),
+            );
+            if let Some(m) = new_playlist {
+                self.settings.playlist_mode = m;
+                d.changed = true;
+            }
+            setting_hint(
+                ui,
+                "Tự động: link video tải một video, link playlist/kênh tải cả danh sách.",
+                pal,
+            );
+
+            ui.add_space(10.0);
+            d.changed |= checkbox(
+                ui,
+                &mut self.settings.download_archive,
+                "Bỏ qua video đã tải trước đây",
+                pal,
+            )
+            .changed();
+            setting_hint(
+                ui,
+                "Dùng để tải lại playlist/kênh mà chỉ lấy video mới. Bỏ mục khỏi danh sách \
+                 \"Đã tải\" không xoá ghi nhớ này.",
+                pal,
+            );
+
+            setting_label(ui, "Nghỉ giữa các video (giây)", pal);
+            d.changed |=
+                opt_text_field(ui, &mut self.settings.sleep_interval, "5-10", pal).changed();
+            setting_hint(ui, "Để trống = không nghỉ.", pal);
+
+            setting_label(ui, "Bộ lọc video", pal);
+            d.changed |=
+                opt_text_field(ui, &mut self.settings.match_filters, "!is_live", pal).changed();
+            setting_hint(
+                ui,
+                "Cú pháp yt-dlp: !is_live = bỏ qua livestream đang phát; duration > 60 = \
+                 chỉ video dài hơn 1 phút. Để trống nếu không rõ.",
+                pal,
+            );
+
+            setting_label(ui, "Livestream", pal);
+            d.changed |= checkbox(
+                ui,
+                &mut self.settings.live_from_start,
+                "Tải livestream từ đầu buổi phát",
+                pal,
+            )
+            .changed();
+            d.changed |= checkbox(
+                ui,
+                &mut self.settings.wait_for_video,
+                "Chờ nếu livestream/premiere chưa bắt đầu",
+                pal,
+            )
+            .changed();
+            setting_hint(ui, "Tải từ đầu chỉ hỗ trợ một số trang như YouTube, Twitch.", pal);
+        });
+    }
+
+    /// Nhóm 3 — Phụ đề và thông tin nhúng vào file. Tuỳ chọn phụ đề chi tiết
     /// chỉ hiện khi đã bật nhúng hoặc lưu phụ đề.
     fn settings_subtitles(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
         settings_section(ui, "Phụ đề & thông tin file", pal.fg, false, None, |ui| {
@@ -2881,7 +3367,7 @@ impl App {
                 setting_label(ui, "Chuyển phụ đề sang định dạng", pal);
                 d.changed |=
                     opt_text_field(ui, &mut self.settings.convert_subs, "srt", pal).changed();
-                setting_hint(ui, "Để trống = giữ định dạng gốc của nguồn.", pal);
+                setting_hint(ui, "Để trống = giữ định dạng gốc. Chuyển định dạng cần ffmpeg.", pal);
             }
 
             setting_label(ui, "Thông tin đi kèm", pal);
@@ -2895,17 +3381,17 @@ impl App {
             d.changed |= checkbox(
                 ui,
                 &mut self.settings.embed_metadata,
-                "Nhúng thông tin (tên, tác giả, album…) vào file",
+                "Nhúng thông tin (tên, tác giả, album…) vào file (cần ffmpeg)",
                 pal,
             )
             .changed();
         });
     }
 
-    /// Nhóm 3 — Cắt đoạn: quảng cáo SponsorBlock, một đoạn thời gian, chapter.
+    /// Nhóm 4 — Cắt đoạn: quảng cáo SponsorBlock, một đoạn thời gian, chapter.
     fn settings_cutting(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
         settings_section(ui, "Cắt đoạn & chapter", pal.fg, false, None, |ui| {
-            setting_label(ui, "Cắt quảng cáo (SponsorBlock)", pal);
+            setting_label(ui, "Đoạn quảng cáo (SponsorBlock)", pal);
             let new_sb = enum_combo(
                 ui,
                 "sponsorblock",
@@ -2919,7 +3405,7 @@ impl App {
             }
             setting_hint(
                 ui,
-                "Tự động bỏ hoặc đánh dấu đoạn quảng cáo trong video. Cần ffmpeg.",
+                "Chỉ áp dụng cho YouTube, theo dữ liệu do cộng đồng đóng góp. Cần ffmpeg.",
                 pal,
             );
 
@@ -2934,7 +3420,7 @@ impl App {
                 .changed();
                 setting_hint(
                     ui,
-                    "Để trống nếu không rõ (mặc định chỉ bỏ đoạn tài trợ chính).",
+                    "Cách nhau bằng dấu phẩy. Để trống = chỉ đoạn tài trợ (sponsor).",
                     pal,
                 );
             }
@@ -2943,78 +3429,25 @@ impl App {
             d.changed |=
                 opt_text_field(ui, &mut self.settings.download_sections, "*01:20-03:45", pal)
                     .changed();
-            setting_hint(ui, "Để trống = tải cả video. Cần ffmpeg.", pal);
+            setting_hint(
+                ui,
+                "Dấu * ở đầu nghĩa là khoảng thời gian. Áp dụng cho mọi video tải sau đó \
+                 nên nhớ xoá khi xong. Để trống = tải cả video. Cần ffmpeg.",
+                pal,
+            );
 
             setting_label(ui, "Chapter", pal);
             d.changed |= checkbox(
                 ui,
                 &mut self.settings.embed_chapters,
-                "Giữ các mốc chapter trong file",
+                "Giữ các mốc chapter trong file (cần ffmpeg)",
                 pal,
             )
             .changed();
             d.changed |= checkbox(
                 ui,
                 &mut self.settings.split_chapters,
-                "Tách video thành nhiều file theo chapter",
-                pal,
-            )
-            .changed();
-        });
-    }
-
-    /// Nhóm 4 — Playlist, kênh và livestream.
-    fn settings_playlist(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
-        settings_section(ui, "Playlist & livestream", pal.fg, false, None, |ui| {
-            setting_label(ui, "Khi link là playlist hoặc kênh", pal);
-            let new_playlist = enum_combo(
-                ui,
-                "playlist_mode",
-                self.settings.playlist_mode,
-                &PlaylistMode::all(),
-                |m| m.label(),
-            );
-            if let Some(m) = new_playlist {
-                self.settings.playlist_mode = m;
-                d.changed = true;
-            }
-            setting_hint(
-                ui,
-                "Tự động: link video tải một video, link playlist/kênh tải cả danh sách.",
-                pal,
-            );
-
-            ui.add_space(10.0);
-            d.changed |= checkbox(
-                ui,
-                &mut self.settings.download_archive,
-                "Nhớ video đã tải — bỏ qua khi tải lại cùng playlist",
-                pal,
-            )
-            .changed();
-
-            setting_label(ui, "Nghỉ giữa các video (giây)", pal);
-            d.changed |=
-                opt_text_field(ui, &mut self.settings.sleep_interval, "5-10", pal).changed();
-            setting_hint(ui, "Để trống = không nghỉ.", pal);
-
-            setting_label(ui, "Bộ lọc video", pal);
-            d.changed |=
-                opt_text_field(ui, &mut self.settings.match_filters, "!is_live", pal).changed();
-            setting_hint(ui, "Cú pháp của yt-dlp. Để trống nếu không rõ.", pal);
-
-            setting_label(ui, "Livestream", pal);
-            d.changed |= checkbox(
-                ui,
-                &mut self.settings.live_from_start,
-                "Tải livestream từ đầu buổi phát",
-                pal,
-            )
-            .changed();
-            d.changed |= checkbox(
-                ui,
-                &mut self.settings.wait_for_video,
-                "Chờ tới khi livestream mở màn",
+                "Tách thành nhiều file theo chapter (cần ffmpeg)",
                 pal,
             )
             .changed();
@@ -3024,7 +3457,7 @@ impl App {
     /// Nhóm 5 — Mạng và đăng nhập: cookie, proxy, tốc độ, số luồng.
     fn settings_network(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
         settings_section(ui, "Mạng & đăng nhập", pal.fg, false, None, |ui| {
-            setting_label(ui, "Đăng nhập bằng cookie trình duyệt", pal);
+            setting_label(ui, "Cookie đăng nhập từ trình duyệt", pal);
             let new_cookie = enum_combo(
                 ui,
                 "cookie_source",
@@ -3046,7 +3479,7 @@ impl App {
             let edit = path_field(
                 ui,
                 &mut self.settings.cookies_file,
-                "đường dẫn cookies.txt",
+                r"C:\Users\ten\cookies.txt",
                 "cookies.txt",
                 &["txt"],
                 pal,
@@ -3071,7 +3504,7 @@ impl App {
 
             setting_label(ui, "Giới hạn tốc độ", pal);
             d.changed |=
-                opt_text_field(ui, &mut self.settings.rate_limit, "2M = 2 MB/giây", pal).changed();
+                opt_text_field(ui, &mut self.settings.rate_limit, "2M", pal).changed();
             setting_hint(
                 ui,
                 "Ví dụ 2M = 2 MB/giây, 500K = 500 KB/giây. Chỉ điền số thì hiểu là MB/giây. \
@@ -3079,13 +3512,14 @@ impl App {
                 pal,
             );
 
-            setting_label(ui, "Số luồng tải song song", pal);
-            const FRAGMENT_OPTIONS: [u32; 5] = [0, 1, 2, 4, 8];
+            setting_label(ui, "Số mảnh tải cùng lúc (mỗi video)", pal);
+            // 0 (mặc định) đã là 1 mảnh nên không liệt kê thêm lựa chọn "1".
+            const FRAGMENT_OPTIONS: [u32; 4] = [0, 2, 4, 8];
             let fragment_label = |n: u32| {
                 if n == 0 {
-                    "Mặc định (1)".to_string()
+                    "Mặc định (1 mảnh)".to_string()
                 } else {
-                    format!("{n} luồng")
+                    format!("{n} mảnh")
                 }
             };
             let current_frag = self.settings.concurrent_fragments;
@@ -3107,7 +3541,12 @@ impl App {
                 self.settings.concurrent_fragments = n;
                 d.changed = true;
             }
-            setting_hint(ui, "Để Mặc định nếu mạng yếu.", pal);
+            setting_hint(
+                ui,
+                "Tăng tốc video chia mảnh, không phải số video tải cùng lúc. \
+                 Để Mặc định nếu mạng yếu.",
+                pal,
+            );
         });
     }
 
@@ -3175,7 +3614,7 @@ impl App {
                 );
             }
 
-            setting_label(ui, "Bản cập nhật của yt-dlp", pal);
+            setting_label(ui, "Kênh cập nhật yt-dlp", pal);
             let new_channel = enum_combo(
                 ui,
                 "update_channel",
@@ -3237,8 +3676,13 @@ impl App {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Hỗ trợ YouTube").bold_font().color(pal.fg));
-            setting_label(ui, "JavaScript runtime", pal);
+            // `tool_section` đã có tiêu đề; khi tắt runtime thì tự vẽ tiêu đề.
+            if self.settings.js_runtime == JsRuntimeChoice::None {
+                ui.label(RichText::new(Tool::Js.name()).bold_font().color(pal.fg));
+            } else {
+                self.tool_section(ui, Tool::Js, pal);
+            }
+            setting_label(ui, "Runtime sử dụng", pal);
             let new_js = enum_combo(
                 ui,
                 "js_runtime",
@@ -3257,7 +3701,6 @@ impl App {
                     pal,
                 );
             } else {
-                self.tool_section(ui, Tool::Js, pal);
                 setting_hint(
                     ui,
                     "Giúp tải video YouTube chất lượng cao. Cứ để Tự động.",
@@ -3306,6 +3749,30 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Chạy trước `ui`, kể cả khi cửa sổ đang ẩn — file tải xong lúc thu nhỏ
+    /// vẫn được ghi vào danh sách.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.collect_finished();
+        // Còn phiên tải nào gắn với thẻ thì phải chạy tiếp để thu kết quả (kể
+        // cả job vừa xong ngay sau lần thu ở trên).
+        let pending = match (self.cards.lock(), self.manager.jobs.lock()) {
+            (Ok(cards), Ok(jobs)) => cards.iter().filter_map(|c| c.job.as_deref()).any(|id| {
+                jobs.iter().any(|j| {
+                    j.id.as_str() == id
+                        && match j.status {
+                            JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging => true,
+                            JobStatus::Done => j.path.is_some(),
+                            JobStatus::Error | JobStatus::Cancelled => false,
+                        }
+                })
+            }),
+            _ => false,
+        };
+        if pending {
+            ctx.request_repaint_after(REPAINT_INTERVAL);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Ảnh chụp dùng chung cho cả khung hình: tránh clone + quét job lặp theo từng thẻ.
         let cards_snapshot: Vec<Arc<Card>> = self
@@ -3345,9 +3812,23 @@ impl eframe::App for App {
         self.bottom_panel(ui, &cards_snapshot, &jobs_snapshot);
 
         // Panel Cài đặt trượt vào/ra từ mép phải (tức thì khi giảm hiệu ứng).
+        // Panel "Đã tải" bên trái, tách hẳn khỏi danh sách chờ tải ở giữa.
+        let show_history = self.history_visible(ui.ctx());
+        let mut history_open = show_history;
+        egui::Panel::left("downloaded")
+            .default_size(HISTORY_WIDTH)
+            .size_range(HISTORY_MIN_WIDTH..=HISTORY_MAX_WIDTH)
+            .resizable(true)
+            .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
+            .show_collapsible(ui, &mut history_open, |ui| self.history_panel(ui));
+        // Người dùng kéo mép panel để thu lại.
+        if show_history && !history_open {
+            self.set_history_hidden(true);
+        }
+
         let mut settings_open = self.show_settings;
         egui::Panel::right("settings")
-            .exact_size(320.0)
+            .exact_size(SETTINGS_WIDTH)
             .resizable(false)
             .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
             .show_collapsible(ui, &mut settings_open, |ui| self.side_panel(ui));
@@ -3357,6 +3838,33 @@ impl eframe::App for App {
         }
 
         self.central_panel(ui, &cards_snapshot, &jobs_snapshot);
+
+        // Hộp xác nhận trước khi xoá lịch sử tải.
+        if self.history_confirm {
+            let mut window_open = true;
+            let mut close = false;
+            egui::Window::new("Xoá lịch sử tải")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut window_open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!(
+                        "Xoá {} mục khỏi danh sách Đã tải? File trên máy vẫn được giữ.",
+                        self.history.items.len()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Huỷ").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Xoá").clicked() {
+                            self.update_history(|history| history.items.clear());
+                            close = true;
+                        }
+                    });
+                });
+            self.history_confirm = window_open && !close;
+        }
 
         // Hộp xác nhận trước khi xoá danh sách.
         if self.clear_confirm {
@@ -4262,6 +4770,41 @@ fn set_card_error(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, message: &str) 
     Arc::make_mut(card).state = CardState::InfoError(message.to_string());
 }
 
+/// Rút các thẻ đã tải xong khỏi danh sách chờ, trả về `(mã job, mục đã tải)`.
+///
+/// `outcome` cho biết trạng thái và file kết quả của một job. Thẻ có job xong
+/// nhưng không rõ file nằm đâu thì giữ nguyên tại chỗ.
+fn take_finished(
+    cards: &mut Vec<Arc<Card>>,
+    outcome: impl Fn(&str) -> Option<(JobStatus, Option<PathBuf>)>,
+    now: u64,
+) -> Vec<(String, DownloadedItem)> {
+    let mut finished = Vec::new();
+    cards.retain(|card| {
+        let Some(job_id) = card.job.as_ref() else {
+            return true;
+        };
+        let Some((JobStatus::Done, Some(path))) = outcome(job_id) else {
+            return true;
+        };
+        let mut item = DownloadedItem {
+            path,
+            title: card.title.clone(),
+            url: card.url.clone(),
+            thumbnail: card.thumbnail.clone(),
+            audio: card.job_mode == FormatMode::Audio,
+            size_bytes: 0,
+            finished_at: now,
+        };
+        if item.title.is_empty() {
+            item.title = item.file_name();
+        }
+        finished.push((job_id.clone(), item));
+        false
+    });
+    finished
+}
+
 /// Job của thẻ còn đang chạy không (đang chờ / đang tải / đang ghép).
 fn card_is_active(card: &Card, manager: &JobManager) -> bool {
     card.job
@@ -4942,6 +5485,37 @@ mod tests {
         assert_eq!(card.selected.as_deref(), Some("137"));
         assert_eq!(card.formats.len(), 1);
         assert!(matches!(card.state, CardState::Ready));
+    }
+
+    #[test]
+    fn only_finished_cards_move_to_history() {
+        let card = |url: &str, id: Option<&str>| {
+            let mut c = Card::new(url.to_string());
+            c.job = id.map(str::to_string);
+            c.job_mode = FormatMode::Audio;
+            Arc::new(c)
+        };
+        let outcome = |id: &str| match id {
+            "done" => Some((JobStatus::Done, Some(PathBuf::from("out/bai.mp3")))),
+            "busy" => Some((JobStatus::Downloading, None)),
+            "nopath" => Some((JobStatus::Done, None)),
+            _ => None,
+        };
+        let mut cards = vec![
+            card("u1", Some("done")),
+            card("u2", Some("busy")),
+            card("u3", Some("nopath")),
+            card("u4", None),
+        ];
+        let finished = take_finished(&mut cards, outcome, 42);
+        let left: Vec<&str> = cards.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(left, ["u2", "u3", "u4"]);
+        assert_eq!(finished.len(), 1);
+        let (id, item) = &finished[0];
+        assert_eq!(id, "done");
+        assert_eq!(item.title, "bai.mp3");
+        assert!(item.audio);
+        assert_eq!(item.finished_at, 42);
     }
 
     #[test]

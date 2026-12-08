@@ -4,6 +4,7 @@ pub mod app;
 pub mod clipboard;
 pub mod download;
 pub mod ffmpeg;
+pub mod history;
 pub mod info;
 pub mod jsruntime;
 pub mod paths;
