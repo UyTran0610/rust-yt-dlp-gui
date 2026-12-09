@@ -68,6 +68,9 @@ pub struct Job {
     pub title: String,
     pub mode: FormatMode,
     pub format_id: Option<String>,
+    /// Tuỳ chọn lúc bấm tải — chụp tại thời điểm xếp hàng, không đọc lại
+    /// cài đặt mới khi phiên tới lượt chạy.
+    pub options: DownloadOptions,
     pub status: JobStatus,
     pub percent: f32,
     /// Tổng số byte đã tải (cộng dồn qua các luồng).
@@ -122,7 +125,7 @@ pub struct ToolConfig {
 }
 
 /// Tuỳ chọn tải xuống do người dùng chọn (không phải cấu hình đường dẫn).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DownloadOptions {
     pub mp3_quality: Mp3Quality,
     /// Định dạng file âm thanh ở chế độ chỉ tải âm thanh.
@@ -499,12 +502,18 @@ impl JobManager {
         format_id: Option<String>,
     ) -> String {
         let id = new_id();
+        let options = self
+            .options
+            .lock()
+            .map(|o| o.clone())
+            .unwrap_or_default();
         let job = Job {
             id: id.clone(),
             url: url.clone(),
             title: title.clone(),
             mode,
             format_id: format_id.clone(),
+            options,
             status: JobStatus::Queued,
             percent: 0.0,
             downloaded: 0,
@@ -578,7 +587,6 @@ impl JobManager {
             children: Arc::clone(&self.children),
             cancelled: Arc::clone(&self.cancelled),
             config: Arc::clone(&self.config),
-            options: Arc::clone(&self.options),
             sched: Arc::clone(&self.sched),
             spawner: self.spawner.clone(),
         };
@@ -592,7 +600,6 @@ struct RunCtx {
     children: Arc<Mutex<HashMap<String, Child>>>,
     cancelled: Arc<Mutex<HashSet<String>>>,
     config: Arc<Mutex<ToolConfig>>,
-    options: Arc<Mutex<DownloadOptions>>,
     sched: Arc<Mutex<SchedulerState>>,
     spawner: Spawner,
 }
@@ -614,11 +621,20 @@ impl RunCtx {
     }
 
     /// Lấy thông tin cần để chạy một phiên đang chờ.
-    fn job_params(&self, id: &str) -> Option<(String, String, FormatMode, Option<String>)> {
+    fn job_params(
+        &self,
+        id: &str,
+    ) -> Option<(String, String, FormatMode, Option<String>, DownloadOptions)> {
         let jobs = self.jobs.lock().ok()?;
-        jobs.iter()
-            .find(|j| j.id == id)
-            .map(|j| (j.url.clone(), j.title.clone(), j.mode, j.format_id.clone()))
+        jobs.iter().find(|j| j.id == id).map(|j| {
+            (
+                j.url.clone(),
+                j.title.clone(),
+                j.mode,
+                j.format_id.clone(),
+                j.options.clone(),
+            )
+        })
     }
 
     /// Chạy các phiên đang chờ, tối đa `MAX_CONCURRENT_DOWNLOADS` phiên cùng lúc.
@@ -649,7 +665,7 @@ impl RunCtx {
                 continue;
             }
 
-            let Some((url, title, mode, format_id)) = self.job_params(&id) else {
+            let Some((url, title, mode, format_id, options)) = self.job_params(&id) else {
                 self.release_slot();
                 continue;
             };
@@ -657,7 +673,7 @@ impl RunCtx {
             let ctx = self.clone();
             let task_id = id.clone();
             self.spawner.spawn(async move {
-                run_job(ctx.clone(), task_id, url, title, mode, format_id).await;
+                run_job(ctx.clone(), task_id, url, title, mode, format_id, options).await;
                 ctx.release_slot();
                 ctx.schedule();
             });
@@ -679,6 +695,7 @@ async fn run_job(
     title: String,
     mode: FormatMode,
     format_id: Option<String>,
+    options: DownloadOptions,
 ) {
     let tmp_dir = paths::session_tmp_dir().join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
@@ -699,14 +716,11 @@ async fn run_job(
             ytdlp_version: None,
             output_dir: paths::default_output_dir(),
         });
-    let options = ctx
-        .options
-        .lock()
-        .map(|o| o.clone())
-        .unwrap_or_default();
-
     let mut cmd = Command::new(&config.ytdlp);
     cmd.arg("--no-playlist")
+        // Bỏ qua file cấu hình yt-dlp của người dùng: cài đặt trong app phải
+        // là nguồn sự thật duy nhất (giống hệt `info::probe`).
+        .arg("--ignore-config")
         .arg("--newline")
         .arg("--no-warnings")
         .arg("--progress-template")
@@ -1347,6 +1361,7 @@ mod tests {
             title: "t".into(),
             mode,
             format_id: None,
+            options: DownloadOptions::default(),
             status: JobStatus::Downloading,
             percent: 0.0,
             downloaded: 0,
@@ -1740,5 +1755,41 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Job phải giữ tuỳ chọn lúc bấm tải, không lấy tuỳ chọn mới khi hết
+    /// lượt chờ (đổi cài đặt giữa lúc xếp hàng không được đổi phiên đã hẹn).
+    #[test]
+    fn job_keeps_options_from_start_time() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        let manager = JobManager::new(
+            Arc::new(rt),
+            ToolConfig {
+                ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: paths::session_tmp_dir().join("selftest-output"),
+            },
+        );
+        manager.set_options(DownloadOptions {
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            ..Default::default()
+        });
+        let id = manager.start(
+            "https://example.com/x".into(),
+            "video".into(),
+            FormatMode::Video,
+            None,
+        );
+        manager.set_options(DownloadOptions {
+            proxy: Some("socks5://127.0.0.1:9999".into()),
+            ..Default::default()
+        });
+        let job = manager.find(&id).expect("job không còn tồn tại");
+        assert_eq!(job.options.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
     }
 }

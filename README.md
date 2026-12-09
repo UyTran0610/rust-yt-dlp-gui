@@ -147,7 +147,8 @@ RustYtDlpGui-0.1.0-win64\
 ├─ tools\            yt-dlp.exe, ffmpeg.exe và deno.exe do ứng dụng tải về
 ├─ tmp\              file đang tải dở, tự xóa sau khi chuyển sang thư mục lưu
 ├─ download-archive.txt   danh sách video đã tải (nếu bật "Nhớ video đã tải")
-└─ settings.json     tùy chọn của bạn
+├─ settings.json     tùy chọn của bạn
+└─ history.json      danh sách file đã tải (panel "Đã tải")
 ```
 
 Có thể sao chép nguyên thư mục này sang máy khác để dùng ngay. Nếu thư mục chứa file `.exe` không ghi được

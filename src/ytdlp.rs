@@ -347,4 +347,102 @@ mod tests {
         assert!(verify_sha256(&path, &"0".repeat(64)).await.is_err());
         let _ = tokio::fs::remove_file(&path).await;
     }
+
+    fn replace_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-replace-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), dir.join("yt-dlp.exe.new"), dir.join("yt-dlp.exe"))
+    }
+
+    #[test]
+    fn replace_file_installs_when_target_missing() {
+        let (dir, new, target) = replace_fixture("missing");
+        std::fs::write(&new, b"new").unwrap();
+        replace_file(&new, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!new.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_replaces_existing_and_removes_backup() {
+        let (dir, new, target) = replace_fixture("existing");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&new, b"new2").unwrap();
+        replace_file(&new, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new2");
+        assert!(!new.exists());
+        assert!(!target.with_file_name("yt-dlp.exe.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Máy chủ HTTP tối giản phục vụ đúng một body cố định.
+    async fn serve_once(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+        format!("http://{addr}/file")
+    }
+
+    fn download_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-download-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        (dir, dest)
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_body_over_cap_and_removes_dest() {
+        let url = serve_once(b"0123456789").await;
+        let (dir, dest) = download_fixture("over-cap");
+        let result = download_file(
+            &url,
+            &dest,
+            4,
+            std::time::Duration::from_secs(30),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_file_writes_body_under_cap() {
+        let url = serve_once(b"abc").await;
+        let (dir, dest) = download_fixture("under-cap");
+        let written = download_file(
+            &url,
+            &dest,
+            100,
+            std::time::Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 3);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

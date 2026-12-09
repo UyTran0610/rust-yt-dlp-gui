@@ -57,6 +57,10 @@ pub fn session_tmp_dir() -> PathBuf {
 /// đó là cách phân biệt "phiên còn sống" với "phiên đã chết".
 pub struct SessionLock {
     _file: std::fs::File,
+    /// Khoá chung cho toàn bộ tiến trình (một bản GUI duy nhất được chạy).
+    /// Hai bản app cùng lúc sẽ tranh nhau file tạm cài công cụ và
+    /// `settings.json.tmp` dùng tên cố định nên phải chặn từ đầu.
+    _instance: std::fs::File,
 }
 
 impl SessionLock {
@@ -72,12 +76,19 @@ impl SessionLock {
         opts.open(path)
     }
 
-    /// Tạo thư mục tạm của phiên này và giữ khoá.
+    /// Tạo thư mục tạm của phiên này và giữ cả khoá phiên lẫn khoá chung
+    /// toàn tiến trình. Trên Windows `share_mode(0)` làm khoá chung chỉ mở
+    /// được một lần; các hệ điều hành khác không cưỡng chế được bằng std —
+    /// chấp nhận chạy nhiều bản ở đó (app chính thức là Windows).
     pub fn start() -> std::io::Result<Self> {
         let dir = session_tmp_dir();
         std::fs::create_dir_all(&dir)?;
         let file = Self::open(&dir.join(".lock"))?;
-        Ok(Self { _file: file })
+        let instance = Self::open(&tmp_dir().join(".instance.lock"))?;
+        Ok(Self {
+            _file: file,
+            _instance: instance,
+        })
     }
 
     /// Phiên tạo thư mục này còn sống không.
@@ -331,6 +342,16 @@ mod tests {
         let session = session_tmp_dir();
         assert!(session.starts_with(tmp_dir()));
         assert!(session.ends_with(std::process::id().to_string()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_session_lock_is_rejected() {
+        // Khoá chung toàn tiến trình: bản app thứ hai phải bị từ chối.
+        let first = SessionLock::start().expect("khoá đầu phải mở được");
+        assert!(tmp_dir().join(".instance.lock").is_file());
+        assert!(SessionLock::start().is_err());
+        drop(first);
     }
 
     #[test]

@@ -27,6 +27,12 @@ const MAX_CONTENT_WIDTH: f32 = 760.0;
 const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Số video lấy thông tin song song.
 const FETCH_CONCURRENCY: usize = 4;
+/// Số ảnh thumbnail giữ trong bộ nhớ đệm (mỗi ảnh tối đa 5 MB).
+const MAX_THUMB_CACHE_ENTRIES: usize = 500;
+/// Số video trong playlist được lấy thông tin chi tiết trong một đợt.
+/// Kênh lớn có hàng nghìn video: không dò từng video (mỗi lần gọi yt-dlp
+/// tốn hàng giây), phần vượt sẽ báo lỗi rõ ràng thay vì treo đợt lấy tin.
+const MAX_INFO_PROBES: usize = 500;
 /// Thời lượng hiệu ứng chuẩn của egui (mở/đóng mục, trượt panel Cài đặt).
 const MOTION_TIME: f32 = 0.25;
 /// Khoảng thẻ video trượt lên khi mới xuất hiện (px). Không vượt khoảng cách
@@ -450,6 +456,22 @@ fn tool_parts<'a>(state: &'a mut ToolState, tool: Tool) -> ToolParts<'a> {
     }
 }
 
+/// Người dùng đã đặt đường dẫn riêng cho công cụ này chưa? Khi đã đặt, app
+/// không được cài/cập nhật bản quản lý: khởi động sau sẽ ưu tiên đường dẫn
+/// riêng nên bản quản lý vừa cài sẽ không bao giờ được dùng.
+fn has_custom_tool_path(
+    tool: Tool,
+    ytdlp_path: &Option<String>,
+    ffmpeg_path: &Option<String>,
+) -> bool {
+    let raw = match tool {
+        Tool::Ytdlp => ytdlp_path,
+        Tool::Ffmpeg => ffmpeg_path,
+        Tool::Js => return false,
+    };
+    Settings::trimmed(raw).is_some()
+}
+
 struct ToolState {
     ytdlp_path: Option<PathBuf>,
     ytdlp_version: Option<String>,
@@ -540,10 +562,25 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let _ = paths::ensure_dirs();
-        // Dọn thư mục tạm của các phiên đã chết, rồi giữ khoá cho phiên này
-        // để bản app khác không xoá file đang tải.
+        // Chỉ một bản GUI được chạy: hai bản cùng lúc tranh nhau file tạm
+        // cài công cụ (`yt-dlp.exe.new`) và file tạm lưu cài đặt.
+        let session_lock = match paths::SessionLock::start() {
+            Ok(lock) => lock,
+            Err(_) => {
+                let _ = rfd::MessageDialog::new()
+                    .set_title(paths::APP_TITLE)
+                    .set_description(
+                        "Ứng dụng có vẻ đang chạy (hoặc thư mục tạm không dùng được). \
+                         Hãy dùng cửa sổ đang mở thay vì mở thêm bản nữa.",
+                    )
+                    .show();
+                std::process::exit(0);
+            }
+        };
+        // Dọn thư mục tạm của các phiên đã chết (khoá phiên này đã giữ ở trên
+        // nên bản khác — nếu có — không bị đụng).
         paths::clear_dead_sessions();
-        let session_lock = paths::SessionLock::start().ok();
+        let session_lock = Some(session_lock);
         // Dọn file tải dở sót lại của chính phiên này (chưa có job nào chạy).
         paths::clear_tmp_dir();
 
@@ -707,21 +744,21 @@ impl App {
     /// Bật/tắt "Giảm hiệu ứng chuyển động".
     fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
         self.settings.reduce_motion = reduce;
-        let _ = self.settings.save();
+        self.save_settings();
         ctx.all_styles_mut(|s| apply_motion(s, reduce));
     }
 
     /// Đổi cỡ giao diện.
     fn set_ui_scale(&mut self, scale: UiScale, ctx: egui::Context) {
         self.settings.ui_scale = scale;
-        let _ = self.settings.save();
+        self.save_settings();
         ctx.set_zoom_factor(scale.zoom_factor());
     }
 
     fn set_theme(&mut self, theme: ThemeMode, ctx: egui::Context) {
         self.theme = theme;
         self.settings.theme = theme;
-        let _ = self.settings.save();
+        self.save_settings();
         self.apply_theme(ctx);
     }
 
@@ -1060,6 +1097,14 @@ impl App {
         }
     }
 
+    /// Lưu cài đặt; lỗi phải báo cho người dùng thay vì nuốt im lặng
+    /// (thay đổi vẫn áp dụng trong phiên này, nhưng sẽ mất khi mở lại app).
+    fn save_settings(&self) {
+        if let Err(e) = self.settings.save() {
+            self.notice.set(format!("Không lưu được cài đặt: {e}"), true);
+        }
+    }
+
     fn update_history(&mut self, change: impl FnOnce(&mut History)) {
         if let Err(e) = self.history.update(&self.history_path, change) {
             self.notice
@@ -1075,7 +1120,7 @@ impl App {
 
     fn set_history_hidden(&mut self, hidden: bool) {
         self.settings.hide_history = hidden;
-        let _ = self.settings.save();
+        self.save_settings();
     }
 
     fn toggle_history(&mut self, ctx: &egui::Context) {
@@ -1383,7 +1428,19 @@ impl App {
             }
 
             // 4. Lấy thông tin chi tiết cho các video trong playlist — 4 video
-            //    cùng lúc.
+            //    cùng lúc, tối đa `MAX_INFO_PROBES` video mỗi đợt.
+            let (targets, skipped) = split_probe_targets(targets, MAX_INFO_PROBES);
+            let skipped_count = skipped.len();
+            for url in &skipped {
+                set_card_error(
+                    &cards,
+                    url,
+                    &format!(
+                        "Đợt này chỉ lấy thông tin {MAX_INFO_PROBES} video đầu — \
+                         hãy thu hẹp danh sách rồi lấy lại phần còn lại"
+                    ),
+                );
+            }
             let expected: HashSet<String> =
                 pending.iter().chain(targets.iter()).cloned().collect();
             let results = run_with_concurrency(targets, FETCH_CONCURRENCY, &fetch_cancel, |url| {
@@ -1420,6 +1477,7 @@ impl App {
                     failed += 1;
                 }
             }
+            failed += skipped_count;
 
             // 4b. URL nào không có kết quả (lỗi bên trong, task chết) thì báo lỗi
             //     cho thẻ — không để thẻ kẹt ở "Đang lấy thông tin…".
@@ -2813,7 +2871,18 @@ impl App {
             Some(HistoryAction::Reveal(path)) => paths::reveal_in_file_manager(&path),
             Some(HistoryAction::SaveAs(path, name)) => self.save_copy(path, &name),
             Some(HistoryAction::Redownload(url)) => self.fetch_urls(vec![url]),
-            Some(HistoryAction::Remove(path)) => self.update_history(|history| history.remove(&path)),
+            Some(HistoryAction::Remove(path)) => {
+                let thumb = self
+                    .history
+                    .items
+                    .iter()
+                    .find(|i| i.path == path)
+                    .map(|i| i.thumbnail.clone());
+                self.update_history(|history| history.remove(&path));
+                if let Some(thumb) = thumb {
+                    self.drop_thumbnail(&thumb);
+                }
+            }
             None => {}
         }
     }
@@ -2968,6 +3037,10 @@ impl App {
 
         // App chỉ cài/cập nhật được Deno, không cài được Node.js.
         let node_only = tool == Tool::Js && self.settings.js_runtime == JsRuntimeChoice::Node;
+        // Đã đặt đường dẫn riêng thì nút cài bản quản lý là vô ích (xem
+        // `has_custom_tool_path`) — hiện gợi ý thay cho nút.
+        let custom_path =
+            has_custom_tool_path(tool, &self.settings.ytdlp_path, &self.settings.ffmpeg_path);
         let other_runtime = tool == Tool::Js
             && !matches!(
                 self.tools.lock().ok().and_then(|t| t.js_kind),
@@ -3040,16 +3113,33 @@ impl App {
                 ui.add(bar);
             }
             ToolStatus::Missing | ToolStatus::Failed(_) => {
-                let label = if matches!(status, ToolStatus::Failed(_)) {
-                    "Thử tải lại".to_string()
-                } else if tool == Tool::Js {
-                    "Tải Deno".to_string()
+                if custom_path {
+                    ui.label(
+                        RichText::new(
+                            "Đang dùng đường dẫn riêng — sửa hoặc xoá đường dẫn đó để app tự tải",
+                        )
+                        .color(pal.muted)
+                        .size(SIZE_SECONDARY),
+                    );
                 } else {
-                    format!("Tải {name}")
-                };
-                if ui.add(primary_button(&label, pal)).clicked() {
-                    install = true;
+                    let label = if matches!(status, ToolStatus::Failed(_)) {
+                        "Thử tải lại".to_string()
+                    } else if tool == Tool::Js {
+                        "Tải Deno".to_string()
+                    } else {
+                        format!("Tải {name}")
+                    };
+                    if ui.add(primary_button(&label, pal)).clicked() {
+                        install = true;
+                    }
                 }
+            }
+            ToolStatus::Ready if custom_path => {
+                ui.label(
+                    RichText::new("Đang dùng đường dẫn riêng — hãy tự cập nhật file đó")
+                        .color(pal.muted)
+                        .size(SIZE_SECONDARY),
+                );
             }
             ToolStatus::Ready => {
                 ui.horizontal(|ui| match &update {
@@ -3174,7 +3264,7 @@ impl App {
             });
 
         if delta.changed {
-            let _ = self.settings.save();
+            self.save_settings();
             self.apply_download_options();
             if self.settings.js_runtime != js_before {
                 self.refresh_js_runtime();
@@ -3202,7 +3292,7 @@ impl App {
                     {
                         self.output_dir = dir;
                         self.settings.set_output_dir(self.output_dir.clone());
-                        let _ = self.settings.save();
+                        self.save_settings();
                         self.manager.set_output_dir(self.output_dir.clone());
                     }
                 }
@@ -3890,7 +3980,16 @@ impl eframe::App for App {
                             close = true;
                         }
                         if ui.button("Xoá").clicked() {
+                            let thumbs: Vec<String> = self
+                                .history
+                                .items
+                                .iter()
+                                .map(|i| i.thumbnail.clone())
+                                .collect();
                             self.update_history(|history| history.items.clear());
+                            for thumb in &thumbs {
+                                self.drop_thumbnail(thumb);
+                            }
                             close = true;
                         }
                     });
@@ -5034,6 +5133,15 @@ where
     out
 }
 
+/// Tách danh sách mục tiêu lấy thông tin thành phần được dò (đầu danh sách,
+/// tối đa `cap`) và phần bị bỏ qua vì vượt giới hạn.
+fn split_probe_targets(targets: Vec<String>, cap: usize) -> (Vec<String>, Vec<String>) {
+    let mut iter = targets.into_iter();
+    let probe: Vec<String> = iter.by_ref().take(cap).collect();
+    let skipped: Vec<String> = iter.collect();
+    (probe, skipped)
+}
+
 /// Dò mỗi URL xem là video đơn hay playlist/kênh (tối đa 4 lệnh cùng lúc).
 ///
 /// Nhờ hỏi trực tiếp yt-dlp nên nhận diện được cả kênh YouTube, album
@@ -5090,6 +5198,17 @@ fn has_video_id(url: &str) -> bool {
 /// Tải ảnh thumbnail và lưu vào cache để thẻ video hiển thị.
 /// URL thumbnail do nguồn bên ngoài cấp: đọc theo chunk và bỏ nếu quá 5 MB,
 /// không nạp toàn bộ thân trả lời vào RAM.
+/// Giới hạn số ảnh trong bộ nhớ đệm thumbnail. Vượt quá thì bỏ bớt
+/// (ảnh nào cũng tải lại được khi cần) thay vì phình mãi theo phiên.
+fn trim_thumb_cache(cache: &mut HashMap<String, Arc<[u8]>>, cap: usize) {
+    while cache.len() > cap {
+        let Some(key) = cache.keys().next().cloned() else {
+            break;
+        };
+        cache.remove(&key);
+    }
+}
+
 async fn cache_thumbnail(
     client: &reqwest::Client,
     thumbs: &ThumbCache,
@@ -5120,6 +5239,7 @@ async fn cache_thumbnail(
     }
     if let Ok(mut t) = thumbs.lock() {
         t.insert(url, bytes.into());
+        trim_thumb_cache(&mut t, MAX_THUMB_CACHE_ENTRIES);
     }
 }
 
@@ -5269,7 +5389,10 @@ fn parse_urls(text: &str) -> Vec<String> {
             }
             continue;
         }
-        for part in line.split(|c: char| c.is_whitespace() || c == ',') {
+        for part in line.split_whitespace() {
+            // Dấu phẩy cuối token là dấu phân cách ("url1, url2"), không phải
+            // một phần của URL — nhưng dấu phẩy trong URL thì giữ nguyên.
+            let part = part.trim_end_matches(',');
             let Some(url) = normalize_url(part) else {
                 continue;
             };
@@ -5373,7 +5496,15 @@ mod tests {
     fn parse_urls_splits_on_whitespace_and_comma() {
         let urls = parse_urls("https://a.com/x, https://b.com/y\nhttps://c.com/z");
         assert_eq!(urls.len(), 3);
-        assert!(urls[0].starts_with("https://a.com"));
+        assert_eq!(urls[0], "https://a.com/x");
+        assert_eq!(urls[1], "https://b.com/y");
+        assert_eq!(urls[2], "https://c.com/z");
+    }
+
+    #[test]
+    fn parse_urls_keeps_commas_inside_url() {
+        let urls = parse_urls("https://a.com/watch?ids=1,2,3");
+        assert_eq!(urls, vec!["https://a.com/watch?ids=1,2,3".to_string()]);
     }
 
     #[test]
@@ -5995,6 +6126,46 @@ mod tests {
         set_card_error(&cards, "https://a.com/x", "hỏng rồi");
         let cs = cards.lock().unwrap();
         assert!(matches!(&cs[0].state, CardState::InfoError(m) if m == "hỏng rồi"));
+    }
+
+    #[test]
+    fn probe_targets_split_at_cap() {
+        let all = vec!["a".to_string(), "b".into(), "c".into()];
+        let (probe, skipped) = split_probe_targets(all.clone(), 2);
+        assert_eq!(probe, ["a", "b"]);
+        assert_eq!(skipped, ["c"]);
+        let (probe, skipped) = split_probe_targets(all.clone(), 10);
+        assert_eq!(probe.len(), 3);
+        assert!(skipped.is_empty());
+        let (probe, skipped) = split_probe_targets(all, 0);
+        assert!(probe.is_empty());
+        assert_eq!(skipped.len(), 3);
+    }
+
+    #[test]
+    fn thumb_cache_trim_evicts_down_to_cap() {
+        let mut cache: HashMap<String, Arc<[u8]>> = HashMap::new();
+        for i in 0..5 {
+            cache.insert(format!("u{i}"), Arc::from(vec![1u8].into_boxed_slice()));
+        }
+        trim_thumb_cache(&mut cache, 2);
+        assert_eq!(cache.len(), 2);
+        trim_thumb_cache(&mut cache, 10);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn custom_tool_path_blocks_managed_install() {
+        let custom = Some("C:/my/yt-dlp.exe".to_string());
+        let blank = Some("   ".to_string());
+        // Đường dẫn riêng đã điền → không được cài bản app quản lý đè lên.
+        assert!(has_custom_tool_path(Tool::Ytdlp, &custom, &None));
+        assert!(has_custom_tool_path(Tool::Ffmpeg, &None, &custom));
+        // Trống / toàn khoảng trắng → coi như không đặt đường dẫn riêng.
+        assert!(!has_custom_tool_path(Tool::Ytdlp, &None, &None));
+        assert!(!has_custom_tool_path(Tool::Ytdlp, &blank, &None));
+        // JS runtime không có đường dẫn riêng trong cài đặt.
+        assert!(!has_custom_tool_path(Tool::Js, &custom, &custom));
     }
 
     #[test]
