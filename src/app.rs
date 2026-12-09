@@ -34,6 +34,15 @@ const MOTION_TIME: f32 = 0.25;
 const CARD_RISE: f32 = 6.0;
 /// Bề rộng panel Cài đặt.
 const SETTINGS_WIDTH: f32 = 320.0;
+/// Giới hạn khi kéo mép panel Cài đặt; kéo hẹp quá mức tối thiểu thì đóng panel.
+const SETTINGS_MIN_WIDTH: f32 = 300.0;
+const SETTINGS_MAX_WIDTH: f32 = 420.0;
+/// Chiều cao hàng nội dung của thanh trên.
+const TOP_BAR_HEIGHT: f32 = 40.0;
+/// Chiều cao hàng tiêu đề của hai panel bên (bằng cỡ nút ✕).
+const PANEL_HEADER_HEIGHT: f32 = 26.0;
+/// Chiều cao nút nhỏ hình viên thuốc.
+const PILL_HEIGHT: f32 = 26.0;
 /// Bề rộng mặc định / tối thiểu / tối đa của panel "Đã tải".
 const HISTORY_WIDTH: f32 = 280.0;
 const HISTORY_MIN_WIDTH: f32 = 240.0;
@@ -41,7 +50,7 @@ const HISTORY_MAX_WIDTH: f32 = 420.0;
 /// Cửa sổ hẹp hơn mức này không đủ chỗ cho cả hai panel bên cạnh cột giữa.
 const TWO_PANELS_MIN_WINDOW: f32 = 980.0;
 /// Chiều cao một mục trong panel "Đã tải" (cố định để chỉ vẽ phần đang thấy).
-const HISTORY_ROW_HEIGHT: f32 = 94.0;
+const HISTORY_ROW_HEIGHT: f32 = 96.0;
 /// Kích thước ảnh thumbnail trong panel "Đã tải".
 const HISTORY_THUMB_SIZE: Vec2 = Vec2::new(66.0, 44.0);
 /// Số ảnh thumbnail của file đã tải được nạp lại khi mở app (mục mới nhất).
@@ -1631,12 +1640,16 @@ impl App {
             // Đường kẻ dưới header dùng màu viền tường minh thay vì đen đậm.
             .frame(
                 egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 8))
                     .fill(pal.bg)
                     .stroke(Stroke::new(1.0, pal.border)),
             )
             .show(ui, |ui| {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
+                // Chiều cao hàng phải biết trước: `ui.horizontal` chỉ nới dần theo
+                // từng mục, nên mục thêm trước bị lệch lên so với mục cao thêm sau.
+                let row = Vec2::new(ui.available_width(), TOP_BAR_HEIGHT);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
                     // Nút "Đã tải" ở mép trái — ngay trên panel "Đã tải".
                     // `history_visible` tự ẩn panel khi cửa sổ hẹp, nên nút
                     // cũng tự đồng bộ theo.
@@ -1667,19 +1680,31 @@ impl App {
                         Color32::WHITE,
                     );
 
-                    ui.vertical(|ui| {
+                    // Khối hai dòng: đo trước kích thước để egui canh giữa được cả khối.
+                    let title = RichText::new("Tải video")
+                        .size(18.0)
+                        .bold_font()
+                        .color(pal.fg);
+                    let subtitle = RichText::new("yt-dlp · hỗ trợ 1000+ nguồn")
+                        .size(SIZE_SECONDARY)
+                        .color(pal.muted);
+                    let measure = |text: &RichText| {
+                        egui::WidgetText::from(text.clone())
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Body,
+                            )
+                            .size()
+                    };
+                    let (a, b) = (measure(&title), measure(&subtitle));
+                    let block = Vec2::new(a.x.max(b.x), a.y + b.y);
+                    let top_down = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(block, top_down, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("Tải video")
-                                .size(18.0)
-                                .bold_font()
-                                .color(pal.fg),
-                        );
-                        ui.label(
-                            RichText::new("yt-dlp · hỗ trợ 1000+ nguồn")
-                                .size(SIZE_SECONDARY)
-                                .color(pal.muted),
-                        );
+                        ui.label(title);
+                        ui.label(subtitle);
                     });
 
                     // Nhóm bên phải: dùng bố cục căn phải của egui nên không cần
@@ -1736,7 +1761,6 @@ impl App {
                         ui.painter().circle_filled(dot.center(), 4.0, color);
                     });
                 });
-                ui.add_space(2.0);
             });
     }
 
@@ -2152,13 +2176,13 @@ impl App {
                                     .size(SIZE_SECONDARY)
                                     .color(pal.fg),
                                 );
-                                if ui.small_button("Chọn tất cả").clicked() {
+                                if ui.add(pill_button("Chọn tất cả")).clicked() {
                                     self.set_all_chosen(true);
                                 }
-                                if ui.small_button("Bỏ chọn").clicked() {
+                                if ui.add(pill_button("Bỏ chọn")).clicked() {
                                     self.set_all_chosen(false);
                                 }
-                                if ui.small_button("Xoá danh sách").clicked() {
+                                if ui.add(pill_button("Xoá danh sách")).clicked() {
                                     self.clear_confirm = true;
                                 }
                             });
@@ -2439,7 +2463,7 @@ impl App {
                                         .color(pal.muted)
                                         .size(SIZE_SECONDARY),
                                 );
-                                if ui.small_button("Bỏ khỏi danh sách").clicked() {
+                                if ui.add(pill_button("Bỏ khỏi danh sách")).clicked() {
                                     actions.remove = Some(idx);
                                 }
                             }
@@ -2458,10 +2482,10 @@ impl App {
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Thử lại").clicked() {
+                                    if ui.add(pill_button("Thử lại")).clicked() {
                                         actions.retry_fetch = Some(card.url.clone());
                                     }
-                                    if ui.small_button("Bỏ khỏi danh sách").clicked() {
+                                    if ui.add(pill_button("Bỏ khỏi danh sách")).clicked() {
                                         actions.remove = Some(idx);
                                     }
                                 });
@@ -2619,12 +2643,12 @@ impl App {
                                 );
                             });
                             ui.horizontal(|ui| {
-                                if ui.small_button("Mở thư mục").clicked() {
+                                if ui.add(pill_button("Mở thư mục")).clicked() {
                                     if let Some(p) = &job.path {
                                         actions.reveal = Some(p.clone());
                                     }
                                 }
-                                if ui.small_button("Lưu thành…").clicked() {
+                                if ui.add(pill_button("Lưu thành…")).clicked() {
                                     if let Some(p) = &job.path {
                                         actions.save_as = Some((
                                             p.clone(),
@@ -2641,7 +2665,7 @@ impl App {
                             .color(pal.error)
                             .size(SIZE_SECONDARY),
                     );
-                    if ui.small_button("Thử lại").clicked() {
+                    if ui.add(pill_button("Thử lại")).clicked() {
                         actions.start = Some((
                             card.url.clone(),
                             card.title.clone(),
@@ -2654,7 +2678,7 @@ impl App {
                         ui.label(
                             RichText::new("Đã hủy").color(pal.muted).size(SIZE_SECONDARY),
                         );
-                        if ui.small_button("Tải lại").clicked() {
+                        if ui.add(pill_button("Tải lại")).clicked() {
                             actions.start = Some((
                                 card.url.clone(),
                                 card.title.clone(),
@@ -2687,7 +2711,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(status_line(job)).color(pal.muted).size(SIZE_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Hủy").clicked() {
+                            if ui.add(pill_button("Hủy")).clicked() {
                                 actions.cancel = Some(job_id.clone());
                             }
                         });
@@ -2703,7 +2727,7 @@ impl App {
 
     fn history_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.palette();
-        ui.horizontal(|ui| {
+        panel_header(ui, |ui| {
             ui.label(RichText::new("Đã tải").size(16.0).bold_font().color(pal.fg));
             ui.label(
                 RichText::new(format!("{} file", self.history.items.len()))
@@ -2739,11 +2763,10 @@ impl App {
                 .hint_text(RichText::new("Tìm theo tên…").color(pal.placeholder)),
         );
         ui.horizontal(|ui| {
-            if ui.small_button("Mở thư mục lưu").clicked() {
+            if ui.add(pill_button("Mở thư mục lưu")).clicked() {
                 paths::open_dir(&self.output_dir);
             }
-            if ui
-                .small_button("Xoá lịch sử…")
+            if ui.add(pill_button("Xoá lịch sử…"))
                 .on_hover_text("Làm trống danh sách này, file trên máy vẫn giữ nguyên")
                 .clicked()
             {
@@ -2883,16 +2906,16 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if exists {
-                if ui.small_button("Mở").clicked() {
+                if ui.add(pill_button("Mở")).clicked() {
                     *action = Some(HistoryAction::Open(item.path.clone()));
                 }
-                if ui.small_button("Thư mục").clicked() {
+                if ui.add(pill_button("Thư mục")).clicked() {
                     *action = Some(HistoryAction::Reveal(item.path.clone()));
                 }
-            } else if ui.small_button("Tải lại").clicked() {
+            } else if ui.add(pill_button("Tải lại")).clicked() {
                 *action = Some(HistoryAction::Redownload(item.url.clone()));
             }
-            let more = egui::Button::new("Thêm…").small();
+            let more = pill_button("Thêm…");
             egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
                 if exists {
                     if ui.button("Lưu thành…").clicked() {
@@ -3100,7 +3123,7 @@ impl App {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
         // Tiêu đề nằm ngoài vùng cuộn: nút đóng luôn thấy được dù đang cuộn xuống cuối.
-        ui.horizontal(|ui| {
+        panel_header(ui, |ui| {
             ui.label(RichText::new("Cài đặt").size(16.0).bold_font().color(pal.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if close_button(ui, 26.0, &pal).on_hover_text("Đóng (Esc)").clicked() {
@@ -3108,8 +3131,8 @@ impl App {
                 }
             });
         });
-        ui.add_space(4.0);
-        ui.separator();
+        // Khoảng cách tới đường kẻ gần bằng lề trên, để tiêu đề nằm giữa.
+        ui.add(egui::Separator::default().spacing(1.0));
 
         let js_before = self.settings.js_runtime;
         let mut delta = SettingsDelta::default();
@@ -3824,7 +3847,7 @@ impl eframe::App for App {
             .default_size(HISTORY_WIDTH)
             .size_range(HISTORY_MIN_WIDTH..=HISTORY_MAX_WIDTH)
             .resizable(true)
-            .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
+            .frame(side_frame(ui.style(), &self.palette()))
             .show_collapsible(ui, &mut history_open, |ui| self.history_panel(ui));
         // Người dùng kéo mép panel để thu lại.
         if show_history && !history_open {
@@ -3833,11 +3856,15 @@ impl eframe::App for App {
 
         let mut settings_open = self.show_settings;
         egui::Panel::right("settings")
-            .exact_size(SETTINGS_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::side_top_panel(ui.style()).fill(self.palette().card_bg))
+            .default_size(SETTINGS_WIDTH)
+            .size_range(SETTINGS_MIN_WIDTH..=SETTINGS_MAX_WIDTH)
+            .resizable(true)
+            // Mở lại bằng nút "Cài đặt", không kéo từ mép cửa sổ.
+            .drag_to_open(false)
+            .frame(side_frame(ui.style(), &self.palette()))
             .show_collapsible(ui, &mut settings_open, |ui| self.side_panel(ui));
-        // Nút đóng trong panel có thể đã đổi `show_settings` trong lúc vẽ.
+        // Người dùng kéo mép panel để thu lại. Chỉ ghi chiều đóng, vì nút ✕ trong
+        // panel có thể đã đổi `show_settings` trong lúc vẽ.
         if !settings_open {
             self.show_settings = false;
         }
@@ -3962,8 +3989,27 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.interaction.selectable_labels = true;
 }
 
+/// Hàng tiêu đề của panel bên: cao cố định để chữ và nút ✕ cùng canh giữa.
+fn panel_header(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let row = Vec2::new(ui.available_width(), PANEL_HEADER_HEIGHT);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, add_contents);
+}
+
+/// Khung của panel bên: lề trên bằng khoảng cách dưới tiêu đề.
+fn side_frame(style: &egui::Style, pal: &Palette) -> egui::Frame {
+    egui::Frame::side_top_panel(style)
+        .inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 8,
+            bottom: 2,
+        })
+        .fill(pal.card_bg)
+}
+
 /// Nút đóng "✕" dạng biểu tượng: không viền, chỉ hiện nền vuông bo góc nhẹ khi
-/// rê chuột (nút `small_button` mặc định có padding rộng nên viền thành hình
+/// rê chuột (nút nhỏ mặc định có padding rộng nên viền thành hình
 /// bầu dục trông rất kỳ).
 fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
@@ -3984,6 +4030,14 @@ fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
             .line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Nút nhỏ hình viên thuốc. `small()` của egui bỏ hết đệm trên/dưới nên viền
+/// ôm sát chữ; đặt chiều cao tối thiểu để chữ có khoảng thở và nằm giữa.
+fn pill_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text)
+        .small()
+        .min_size(Vec2::new(0.0, PILL_HEIGHT))
 }
 
 /// Nút hành động chính (cam).
@@ -4337,7 +4391,9 @@ fn history_toggle_button(
         + gap
         + label_galley.size().x
         + if count > 0 { gap + badge_w } else { 0.0 };
-    let height = (icon_size.y.max(badge_h) + pad.y * 2.0).max(30.0);
+    // Cao bằng nút "Cài đặt" (chữ + đệm nút mặc định) để hai viền đều nhau.
+    let height = (label_galley.size().y + ui.spacing().button_padding.y * 2.0)
+        .max(icon_size.y.max(badge_h) + pad.y * 2.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
     let hot = hover_progress(ui, &resp);
     if !ui.is_rect_visible(rect) {
@@ -4348,7 +4404,14 @@ fn history_toggle_button(
     let base_bg = pal.card_bg.lerp_to_gamma(pal.chip_bg, open_t);
     let hot_target = pal.accent_soft.lerp_to_gamma(pal.border, open_t);
     let bg = base_bg.lerp_to_gamma(hot_target, hot);
-    ui.painter().rect_filled(rect, 8.0, bg);
+    // Viền cùng kiểu nút "Cài đặt": xám khi panel ẩn, cam khi panel mở.
+    ui.painter().rect(
+        rect,
+        8.0,
+        bg,
+        Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)),
+        egui::StrokeKind::Inside,
+    );
 
     // Icon sidebar: cột trái tô đặc khi panel đang mở.
     let icon_rect = Rect::from_min_size(
@@ -4672,7 +4735,7 @@ fn path_field(
         changed: resp.changed(),
         committed: resp.lost_focus(),
     };
-    if ui.small_button("Chọn file…").clicked() {
+    if ui.add(pill_button("Chọn file…")).clicked() {
         let mut dialog = rfd::FileDialog::new();
         if !exts.is_empty() {
             dialog = dialog.add_filter(filter_name, exts);
