@@ -20,7 +20,7 @@ pub async fn run(
 ) -> Result<()> {
     paths::ensure_dirs()?;
     paths::clear_tmp_dir();
-    println!("== Rust yt-dlp GUI — self test ==");
+    println!("== Rust yt-dlp GUI: self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 
     // 1. yt-dlp: dùng bản app quản lý, nếu chưa có thì tải bản mới nhất.

@@ -396,9 +396,9 @@ impl Tool {
     /// Nhắc nhở khi công cụ chưa cài.
     fn missing_hint(self) -> &'static str {
         match self {
-            Tool::Ytdlp => "Chưa cài — cần để tải video",
-            Tool::Ffmpeg => "Chưa cài — cần cho ghép video và chuyển âm thanh",
-            Tool::Js => "Chưa có — YouTube cần Deno để tải đủ định dạng",
+            Tool::Ytdlp => "Chưa cài. Cần để tải video",
+            Tool::Ffmpeg => "Chưa cài. Cần cho ghép video và chuyển âm thanh",
+            Tool::Js => "Chưa có. YouTube cần Deno để tải đủ định dạng",
         }
     }
 
@@ -1048,8 +1048,8 @@ impl App {
             items.push(item);
         }
         let message = match items.as_slice() {
-            [item] => format!("Đã tải xong \"{}\" — xem ở mục Đã tải", item.title),
-            _ => format!("Đã tải xong {} file — xem ở mục Đã tải", items.len()),
+            [item] => format!("Đã tải xong \"{}\". Xem ở mục Đã tải", item.title),
+            _ => format!("Đã tải xong {} file. Xem ở mục Đã tải", items.len()),
         };
         let saved = self.history.update(&self.history_path, |history| {
             for item in items {
@@ -1275,7 +1275,7 @@ impl App {
             return;
         }
         if self.fetching.load(Ordering::Relaxed) {
-            self.notice.set("Đang lấy thông tin — đợi đợt này xong rồi lấy tiếp", false);
+            self.notice.set("Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp", false);
             return;
         }
 
@@ -1288,9 +1288,9 @@ impl App {
                 .unwrap_or(false);
             self.notice.set(
                 if downloading {
-                    "Đang chuẩn bị yt-dlp — vui lòng đợi vài giây rồi thử lại"
+                    "Đang chuẩn bị yt-dlp. Vui lòng đợi vài giây rồi thử lại"
                 } else {
-                    "yt-dlp chưa sẵn sàng — mở Cài đặt và bấm \"Tải yt-dlp\""
+                    "yt-dlp chưa sẵn sàng. Mở Cài đặt và bấm \"Tải yt-dlp\""
                 },
                 true,
             );
@@ -1436,8 +1436,8 @@ impl App {
                     &cards,
                     url,
                     &format!(
-                        "Đợt này chỉ lấy thông tin {MAX_INFO_PROBES} video đầu — \
-                         hãy thu hẹp danh sách rồi lấy lại phần còn lại"
+                        "Đợt này chỉ lấy thông tin {MAX_INFO_PROBES} video đầu. \
+                         Hãy thu hẹp danh sách rồi lấy lại phần còn lại"
                     ),
                 );
             }
@@ -1540,7 +1540,7 @@ impl App {
                 .unwrap_or(true);
             if !ready {
                 self.notice.set(
-                    "Cần ffmpeg cho việc này — mở Cài đặt và bấm \"Tải ffmpeg\" rồi tải lại",
+                    "Cần ffmpeg cho việc này. Mở Cài đặt và bấm \"Tải ffmpeg\" rồi tải lại",
                     true,
                 );
                 return;
@@ -1582,7 +1582,7 @@ impl App {
         let count = self.cards.lock().map(|c| c.len()).unwrap_or(0);
         let Some((start, end)) = parse_range(&self.range_input, count) else {
             self.notice.set(
-                "Phạm vi không hợp lệ — ví dụ: 2-5 (đánh số từ 1)",
+                "Phạm vi không hợp lệ. Ví dụ: 2-5 (đánh số từ 1)",
                 true,
             );
             return;
@@ -1964,7 +1964,7 @@ impl App {
             ui,
             &mut self.url_input,
             Some(
-                RichText::new("Dán URL, từ khoá tìm kiếm (ytsearch5:…) — mỗi dòng một mục")
+                RichText::new("Dán URL, từ khoá tìm kiếm (ytsearch5:…). Mỗi dòng một mục")
                     .color(pal.placeholder),
             ),
             pal,
@@ -2362,7 +2362,7 @@ impl App {
             let steps = [
                 ("1", "Dán link video hoặc playlist vào ô phía trên"),
                 ("2", "Chọn MP4 (video) hoặc âm thanh, rồi bấm “Lấy thông tin”"),
-                ("3", "Bấm “Tải” — file tải xong chuyển sang mục “Đã tải”"),
+                ("3", "Bấm “Tải”. File tải xong sẽ chuyển sang mục “Đã tải”"),
             ];
             for (num, text) in steps {
                 egui::Frame::new()
@@ -3051,7 +3051,7 @@ impl App {
         let (text, color) = match &status {
             ToolStatus::Ready => (
                 match &version {
-                    Some(v) => format!("Đã cài — phiên bản {v}"),
+                    Some(v) => format!("Đã cài, phiên bản {v}"),
                     None => "Đã cài".to_string(),
                 },
                 pal.success,
@@ -3069,7 +3069,7 @@ impl App {
                 pal.accent,
             ),
             ToolStatus::Missing if node_only => (
-                "Chưa tìm thấy Node.js — cài từ nodejs.org hoặc chọn Tự động".to_string(),
+                "Chưa tìm thấy Node.js. Cài từ nodejs.org hoặc chọn Tự động".to_string(),
                 pal.error,
             ),
             ToolStatus::Missing => (tool.missing_hint().to_string(), pal.error),
@@ -3116,7 +3116,7 @@ impl App {
                 if custom_path {
                     ui.label(
                         RichText::new(
-                            "Đang dùng đường dẫn riêng — sửa hoặc xoá đường dẫn đó để app tự tải",
+                            "Đang dùng đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải",
                         )
                         .color(pal.muted)
                         .size(SIZE_SECONDARY),
@@ -3136,7 +3136,7 @@ impl App {
             }
             ToolStatus::Ready if custom_path => {
                 ui.label(
-                    RichText::new("Đang dùng đường dẫn riêng — hãy tự cập nhật file đó")
+                    RichText::new("Đang dùng đường dẫn riêng. Hãy tự cập nhật file đó")
                         .color(pal.muted)
                         .size(SIZE_SECONDARY),
                 );
@@ -3168,7 +3168,7 @@ impl App {
                     }
                     UpdateCheck::Available(_) => {
                         ui.label(
-                            RichText::new("Có bản mới — bấm để cập nhật")
+                            RichText::new("Có bản mới. Bấm để cập nhật")
                                 .color(pal.accent)
                                 .size(SIZE_SECONDARY),
                         );
@@ -3772,7 +3772,7 @@ impl App {
                 setting_hint(
                     ui,
                     format!(
-                        "Bản cho Windows khoảng {} MB — cần để ghép video và chuyển âm thanh.",
+                        "Bản cho Windows khoảng {} MB. Cần để ghép video và chuyển âm thanh.",
                         ffmpeg::WINDOWS_BUILD_SIZE_MB
                     ),
                     pal,
@@ -3815,7 +3815,7 @@ impl App {
             if self.settings.js_runtime == JsRuntimeChoice::None {
                 setting_hint(
                     ui,
-                    "Đã tắt — video YouTube có thể thiếu định dạng chất lượng cao.",
+                    "Đã tắt. Video YouTube có thể thiếu định dạng chất lượng cao.",
                     pal,
                 );
             } else {
@@ -3859,7 +3859,7 @@ impl App {
             }
             setting_hint(
                 ui,
-                "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ — giao diện đổi ngay lập tức.",
+                "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ. Giao diện đổi ngay lập tức.",
                 pal,
             );
         });

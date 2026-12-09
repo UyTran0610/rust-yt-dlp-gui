@@ -248,7 +248,7 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
         // File đang bị dùng (đang chạy) — thử xoá trực tiếp.
         std::fs::remove_file(target).with_context(|| {
             format!(
-                "Không ghi đè được {} — hãy đóng app hoặc tắt tiến trình yt-dlp đang chạy",
+                "Không ghi đè được {}. Hãy đóng app hoặc tắt tiến trình yt-dlp đang chạy",
                 target.display()
             )
         })?;

@@ -117,27 +117,27 @@ pub fn friendly_error(raw: &str) -> String {
         return "Video không khả dụng ở khu vực của bạn".into();
     }
     if lower.contains("timed out") || lower.contains("timeout") {
-        return "Yêu cầu quá thời gian chờ — hãy thử lại".into();
+        return "Yêu cầu quá thời gian chờ. Hãy thử lại".into();
     }
     if lower.contains("network") || lower.contains("connection") {
-        return "Lỗi mạng — hãy kiểm tra kết nối".into();
+        return "Lỗi mạng. Hãy kiểm tra kết nối".into();
     }
     if lower.contains("sign in")
         || lower.contains("login required")
         || lower.contains("confirm you are not a bot")
         || lower.contains("confirm you're not a bot")
     {
-        return "Cần đăng nhập để xem video này — mở Cài đặt và chọn trình duyệt để dùng cookie"
+        return "Cần đăng nhập để xem video này. Mở Cài đặt và chọn trình duyệt để dùng cookie"
             .into();
     }
     if lower.contains("cookies database")
         || (lower.contains("could not find") && lower.contains("cookie"))
     {
-        return "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn — hãy thử trình duyệt khác trong Cài đặt"
+        return "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn. Hãy thử trình duyệt khác trong Cài đặt"
             .into();
     }
     if lower.contains("unable to download") && lower.contains("javascript") {
-        return "Cần JavaScript runtime (Deno) cho YouTube — mở Cài đặt và cài Deno".into();
+        return "Cần JavaScript runtime (Deno) cho YouTube. Mở Cài đặt và cài Deno".into();
     }
 
     // Chỉ lấy dòng cuối cùng (yt-dlp hay in nhiều dòng log)

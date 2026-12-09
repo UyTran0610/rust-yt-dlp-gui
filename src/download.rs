@@ -887,7 +887,7 @@ async fn run_job(
             && (stderr_text.to_lowercase().contains("not found")
                 || stderr_text.to_lowercase().contains("not installed"))
         {
-            "Cần ffmpeg để ghép video hoặc chuyển MP3 — hãy cài ffmpeg trong phần Cài đặt".to_string()
+            "Cần ffmpeg để ghép video hoặc chuyển MP3. Hãy cài ffmpeg trong phần Cài đặt".to_string()
         } else {
             friendly_error(&stderr_text)
         };
@@ -906,7 +906,7 @@ async fn run_job(
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
                 j.error = Some(
-                    "Video và âm thanh chưa được ghép — cần ffmpeg. Hãy cài ffmpeg trong phần Cài đặt."
+                    "Video và âm thanh chưa được ghép vì thiếu ffmpeg. Hãy cài ffmpeg trong phần Cài đặt."
                         .to_string(),
                 );
             });
