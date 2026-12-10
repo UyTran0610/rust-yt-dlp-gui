@@ -2,7 +2,6 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 use crate::paths;
 
@@ -36,16 +35,7 @@ pub fn find_existing() -> Option<PathBuf> {
 
 /// Đọc phiên bản ffmpeg đang cài (ví dụ "7.1 (essentials)").
 pub async fn version(path: &Path) -> Result<String> {
-    let mut cmd = Command::new(path);
-    cmd.arg("-version");
-    cmd.kill_on_drop(true);
-    crate::proc::hide_console_async(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("{} không phản hồi trong 15 giây", path.display()))?
-        .with_context(|| format!("Không chạy được {}", path.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().next().unwrap_or_default();
+    let first = crate::ytdlp::first_line_version(path, "-version").await?;
     // "ffmpeg version 7.1.1-essentials_build-www.gyan.dev Copyright ..."
     let raw = first.split_whitespace().nth(2).unwrap_or_default();
     let ver = short_version(raw);
@@ -173,39 +163,16 @@ pub async fn install_latest(
         .await
         .context("Tải bản dựng ffmpeg thất bại")?;
 
-        let verified = match &expected_sha {
-            Ok(hex) => crate::ytdlp::verify_sha256(&zip_path, hex).await,
-            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        let digest = match expected_sha {
+            Ok(hex) => hex,
+            Err(e) => {
+                let _ = std::fs::remove_file(&zip_path);
+                return Err(e).context("File ffmpeg vừa tải không khớp SHA-256");
+            }
         };
-        if let Err(e) = verified {
-            let _ = std::fs::remove_file(&zip_path);
-            return Err(e).context("File ffmpeg vừa tải không khớp SHA-256");
-        }
-
-        let file = std::fs::File::open(&zip_path)
-            .with_context(|| format!("Không mở được {}", zip_path.display()))?;
-        let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
-
         let target = managed_path();
         let tmp_target =
-            paths::tools_dir().join(format!("{}.new", binary_name()));
-        let mut extracted = false;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name().unwrap_or_default().to_string();
-            if name.ends_with(binary_name()) {
-                let mut out = std::fs::File::create(&tmp_target)
-                    .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
-                std::io::copy(&mut entry, &mut out)?;
-                extracted = true;
-                break;
-            }
-        }
-
-        let _ = std::fs::remove_file(&zip_path);
-        if !extracted {
-            bail!("Không tìm thấy ffmpeg trong file tải về");
-        }
+            crate::ytdlp::verify_and_extract_exe(&zip_path, &digest, binary_name()).await?;
         // Chạy thử từ file tạm trước khi thay bản đang dùng.
         if let Err(e) = version(&tmp_target).await {
             let _ = std::fs::remove_file(&tmp_target);

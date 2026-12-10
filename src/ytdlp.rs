@@ -34,16 +34,61 @@ pub fn find_existing() -> Option<PathBuf> {
     paths::find_tool_binary(binary_name())
 }
 
-pub async fn version(path: &Path) -> Result<String> {
+/// Chạy `<tool> <arg>` và lấy dòng đầu của stdout (đã cắt khoảng trắng).
+/// Dùng chung cho yt-dlp/ffmpeg/JS runtime: cùng một cách chạy thử và
+/// cùng một giới hạn thời gian.
+pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String> {
     let mut cmd = Command::new(path);
-    cmd.arg("--version");
+    cmd.arg(arg);
     cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
         .map_err(|_| anyhow!("{} không phản hồi trong 15 giây", path.display()))?
         .with_context(|| format!("Không chạy được {}", path.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().next().unwrap_or_default().trim().to_string())
+}
+
+/// Kiểm SHA-256 của file zip vừa tải rồi trích đúng exe theo tên file
+/// gốc (khớp theo phần tử cuối của đường dẫn trong zip) vào
+/// `tools\<exe>.new`. Xoá file zip ở mọi kết quả. Trả về đường dẫn file
+/// tạm để người gọi chạy thử rồi thay bản đang dùng bằng `replace_file`.
+pub(crate) async fn verify_and_extract_exe(
+    zip_path: &Path,
+    digest: &str,
+    exe_name: &str,
+) -> Result<PathBuf> {
+    if let Err(e) = verify_sha256(zip_path, digest).await {
+        let _ = std::fs::remove_file(zip_path);
+        return Err(e).context("File vừa tải không khớp SHA-256");
+    }
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("Không mở được {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
+    let tmp_target = paths::tools_dir().join(format!("{exe_name}.new"));
+    let mut extracted = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name().unwrap_or_default().to_string();
+        let base = name.rsplit('/').next().unwrap_or_default();
+        if base == exe_name {
+            let mut out = std::fs::File::create(&tmp_target)
+                .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
+            std::io::copy(&mut entry, &mut out)?;
+            extracted = true;
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(zip_path);
+    if !extracted {
+        bail!("Không tìm thấy {exe_name} trong file tải về");
+    }
+    Ok(tmp_target)
+}
+
+pub async fn version(path: &Path) -> Result<String> {
+    let text = first_line_version(path, "--version").await?;
     if text.is_empty() {
         bail!("yt-dlp không trả về phiên bản");
     }

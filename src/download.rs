@@ -711,7 +711,7 @@ async fn run_job(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let out_name = template.unwrap_or(DEFAULT_FILENAME_TEMPLATE);
+    let out_name = sanitize_template_path(template.unwrap_or(DEFAULT_FILENAME_TEMPLATE));
     cmd.arg("-o").arg(tmp_dir.join(out_name));
 
     let extra_args = options.build_args(
@@ -914,7 +914,7 @@ async fn run_job(
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             return;
         }
-        match move_to_output(file, &tmp_dir, &output_dir, &title).await {
+        match move_to_output(file, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id)).await {
             Ok(dest) => moved.push(dest),
             Err(message) => {
                 // Dọn file đã chuyển trước đó, giống nhánh hủy ở trên:
@@ -922,9 +922,14 @@ async fn run_job(
                 for done in &moved {
                     let _ = tokio::fs::remove_file(done).await;
                 }
+                let cancelled = ctx.is_cancelled(&id);
                 ctx.patch(&id, |j| {
-                    j.status = JobStatus::Error;
-                    j.error = Some(message);
+                    if cancelled {
+                        j.status = JobStatus::Cancelled;
+                    } else {
+                        j.status = JobStatus::Error;
+                        j.error = Some(message);
+                    }
                 });
                 let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                 return;
@@ -1082,6 +1087,7 @@ async fn move_to_output(
     tmp_dir: &Path,
     output_dir: &Path,
     title: &str,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<PathBuf, String> {
     let rel = file.strip_prefix(tmp_dir).unwrap_or(file);
     let parent = rel.parent().unwrap_or(Path::new(""));
@@ -1150,15 +1156,68 @@ async fn move_to_output(
         }
     };
     if tokio::fs::rename(file, &dest).await.is_err() {
-        // Khác ổ đĩa → sao chép. Lỗi giữa chừng phải xoá file dở dang ở đích,
-        // không để lại file `.mp4` cụt tưởng là bản tải xong.
-        if let Err(e) = tokio::fs::copy(file, &dest).await {
+        // Khác ổ đĩa → sao chép theo khối để hủy kiểm tra được giữa chừng:
+        // file vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
+        // Lỗi giữa chừng phải xoá file dở dang ở đích, không để lại file
+        // `.mp4` cụt tưởng là bản tải xong.
+        let copied = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut src = tokio::fs::File::open(file).await?;
+            let mut dst = tokio::fs::File::create(&dest).await?;
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop {
+                if is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "Đã hủy",
+                    ));
+                }
+                let n = src.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n]).await?;
+            }
+            dst.flush().await?;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        if let Err(e) = copied {
             let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Không lưu được file: {e}"));
         }
         let _ = tokio::fs::remove_file(file).await;
     }
     Ok(dest)
+}
+
+/// Mẫu tên file chỉ được tạo thư mục con tương đối trong thư mục tạm:
+/// bỏ mọi thành phần `..`, gốc và tiền tố ổ đĩa — nếu không file ghi ra
+/// ngoài thư mục quét kết quả, job báo lỗi và file mồ côi bị dọn mất.
+fn sanitize_template_path(template: &str) -> String {
+    use std::path::Component;
+    let parts: Vec<String> = Path::new(template)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => {
+                // Windows cắt dấu chấm/khoảng trắng cuối mỗi phần đường dẫn:
+                // ".. " và "..." phải bị loại như "..", không giữ nguyên.
+                let trimmed = os.to_string_lossy();
+                let trimmed = trimmed.trim_end_matches(['.', ' ']);
+                if trimmed.is_empty() || trimmed == ".." {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        DEFAULT_FILENAME_TEMPLATE.to_string()
+    } else {
+        parts.join("/")
+    }
 }
 
 /// `None` nếu không có đuôi.
@@ -1445,6 +1504,36 @@ mod tests {
     }
 
     #[test]
+    fn template_path_cannot_escape_tmp_dir() {
+        assert_eq!(
+            sanitize_template_path("../%(title)s.%(ext)s"),
+            "%(title)s.%(ext)s"
+        );
+        assert_eq!(
+            sanitize_template_path("%(uploader)s/%(title)s.%(ext)s"),
+            "%(uploader)s/%(title)s.%(ext)s"
+        );
+        assert_eq!(sanitize_template_path(".."), DEFAULT_FILENAME_TEMPLATE);
+        assert_eq!(sanitize_template_path(""), DEFAULT_FILENAME_TEMPLATE);
+        // Windows cắt dấu chấm/khoảng trắng cuối phần đường dẫn nên các
+        // dạng này cũng là ".." / thư mục hiện tại khi ghi file thật.
+        assert_eq!(
+            sanitize_template_path(".. /%(title)s.%(ext)s"),
+            "%(title)s.%(ext)s"
+        );
+        assert_eq!(
+            sanitize_template_path(".../%(title)s.%(ext)s"),
+            "%(title)s.%(ext)s"
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                sanitize_template_path(r"C:\evil\%(title)s.%(ext)s"),
+                "evil/%(title)s.%(ext)s"
+            );
+        }
+    }
+
+    #[test]
     fn split_name_splits_extension() {
         assert_eq!(
             split_name("video [123].mp4"),
@@ -1466,7 +1555,7 @@ mod tests {
         let source = sub.join("video [123].mp4");
         std::fs::write(&source, b"x").unwrap();
 
-        let dest = move_to_output(&source, &tmp_dir, &out_dir, "Tiêu đề")
+        let dest = move_to_output(&source, &tmp_dir, &out_dir, "Tiêu đề", || false)
             .await
             .expect("phải chuyển được file");
 
@@ -1680,36 +1769,88 @@ mod tests {
                 })
                 .collect();
 
+            for id in &ids {
+                assert_eq!(
+                    wait_terminal(&manager, id).await,
+                    JobStatus::Error,
+                    "job {id} không kết thúc bằng lỗi như kỳ vọng"
+                );
+            }
+        });
+    }
+
+    async fn wait_terminal(manager: &JobManager, id: &str) -> JobStatus {
+        for _ in 0..400 {
+            if let Some(j) = manager.find(id) {
+                if matches!(
+                    j.status,
+                    JobStatus::Error | JobStatus::Done | JobStatus::Cancelled
+                ) {
+                    return j.status;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("job {id} không tới trạng thái cuối");
+    }
+
+    /// Huỷ một job còn đang chờ trong hàng: job đó không được chạy, và
+    /// slot của nó phải được trả lại để job sau vẫn chạy được.
+    #[test]
+    fn cancelled_queued_job_never_runs_and_frees_its_slot() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        rt.block_on(async {
+            let manager = JobManager::new_current(ToolConfig {
+                // Đường dẫn không tồn tại → job nào chạy cũng báo lỗi ngay.
+                ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: paths::session_tmp_dir().join("selftest-output"),
+            });
+
+            let ids: Vec<String> = (0..5)
+                .map(|i| {
+                    manager.start(
+                        format!("https://example.com/{i}"),
+                        format!("video {i}"),
+                        FormatMode::Video,
+                        None,
+                    )
+                })
+                .collect();
+            // Job cuối còn đang chờ (chỉ 3 slot chạy cùng lúc): huỷ ngay.
+            manager.cancel(&ids[4]);
+
+            for id in &ids[..4] {
+                assert_eq!(wait_terminal(&manager, id).await, JobStatus::Error);
+            }
+            assert_eq!(
+                wait_terminal(&manager, &ids[4]).await,
+                JobStatus::Cancelled
+            );
+
+            // Slot đã được trả: một job mới vẫn chạy (và lỗi vì thiếu yt-dlp).
+            let extra = manager.start(
+                "https://example.com/extra".into(),
+                "extra".into(),
+                FormatMode::Video,
+                None,
+            );
+            assert_eq!(wait_terminal(&manager, &extra).await, JobStatus::Error);
+
+            // Mọi job đã kết thúc: bộ đếm slot phải về 0, không rò chỗ.
+            // Job báo lỗi ngay khi còn đang dọn thư mục tạm, slot chỉ trả
+            // ở đoạn bao ngoài `run_job` nên phải chờ chứ không chốt ngay.
             for _ in 0..400 {
-                let done = ids
-                    .iter()
-                    .filter(|id| {
-                        manager
-                            .find(id)
-                            .map(|j| {
-                                matches!(
-                                    j.status,
-                                    JobStatus::Error | JobStatus::Done | JobStatus::Cancelled
-                                )
-                            })
-                            .unwrap_or(false)
-                    })
-                    .count();
-                if done == ids.len() {
+                if manager.sched.lock().expect("sched bị hỏng").running == 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-
-            for id in &ids {
-                let job = manager.find(id).expect("job không còn tồn tại");
-                assert_eq!(
-                    job.status,
-                    JobStatus::Error,
-                    "job {id} chưa được chạy xong: {:?}",
-                    job.status
-                );
-            }
+            assert_eq!(manager.sched.lock().expect("sched bị hỏng").running, 0);
         });
     }
 

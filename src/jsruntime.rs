@@ -9,7 +9,6 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
-use tokio::process::Command;
 
 use crate::paths;
 use crate::settings::JsRuntimeChoice;
@@ -134,16 +133,7 @@ pub fn resolve(choice: JsRuntimeChoice) -> Option<JsRuntime> {
 
 /// Đọc phiên bản của một JS runtime (ví dụ "deno 2.9.8").
 pub async fn version(path: &Path) -> Result<String> {
-    let mut cmd = Command::new(path);
-    cmd.arg("--version");
-    cmd.kill_on_drop(true);
-    crate::proc::hide_console_async(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("{} không phản hồi trong 15 giây", path.display()))?
-        .with_context(|| format!("Không chạy được {}", path.display()))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().next().unwrap_or_default().trim().to_string();
+    let first = crate::ytdlp::first_line_version(path, "--version").await?;
     if first.is_empty() {
         bail!("JS runtime không trả về phiên bản");
     }
@@ -225,40 +215,12 @@ pub async fn install_deno(
     .await
     .context("Tải bản dựng Deno thất bại")?;
 
-    if let Err(e) = crate::ytdlp::verify_sha256(&zip_path, &digest).await {
-        let _ = std::fs::remove_file(&zip_path);
-        return Err(e).context("File Deno vừa tải không khớp SHA-256");
-    }
-
     let target = managed_deno_path();
-    let file = std::fs::File::open(&zip_path)
-        .with_context(|| format!("Không mở được {}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
-
     let wanted = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "deno".into());
-    let tmp_target = paths::tools_dir().join(format!("{wanted}.new"));
-
-    let mut extracted = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().unwrap_or_default().to_string();
-        let base = name.rsplit('/').next().unwrap_or_default();
-        if base == wanted {
-            let mut out = std::fs::File::create(&tmp_target)
-                .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
-            std::io::copy(&mut entry, &mut out)?;
-            extracted = true;
-            break;
-        }
-    }
-    let _ = std::fs::remove_file(&zip_path);
-
-    if !extracted {
-        bail!("Không tìm thấy {wanted} trong file tải về");
-    }
+    let tmp_target = crate::ytdlp::verify_and_extract_exe(&zip_path, &digest, &wanted).await?;
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
     let ver = match version(&tmp_target).await {

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::paths;
 
+/// Giới hạn số mục giữ lại: file và panel không phình mãi theo năm tháng.
+pub const MAX_HISTORY_ITEMS: usize = 2000;
+
 /// Một file đã tải xong.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadedItem {
@@ -46,9 +49,12 @@ impl DownloadedItem {
 
     /// Khớp ô tìm kiếm: theo tiêu đề hoặc tên file, không phân biệt hoa thường.
     pub fn matches(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        query.is_empty()
-            || self.title.to_lowercase().contains(&query)
+        let query = query.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let query = query.to_lowercase();
+        self.title.to_lowercase().contains(&query)
             || self.file_name().to_lowercase().contains(&query)
     }
 }
@@ -74,8 +80,11 @@ impl History {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
             Err(e) => return Err(e.into()),
         };
-        match serde_json::from_str(&text) {
-            Ok(history) => Ok(history),
+        match serde_json::from_str::<Self>(&text) {
+            Ok(mut history) => {
+                history.items.truncate(MAX_HISTORY_ITEMS);
+                Ok(history)
+            }
             Err(_) => {
                 std::fs::rename(path, path.with_extension("json.bak"))?;
                 Ok(Self::default())
@@ -94,25 +103,21 @@ impl History {
     /// Đọc lại file → áp thay đổi → ghi. Đọc lại trước khi ghi để hai cửa sổ
     /// app mở cùng lúc không xoá mất mục của nhau.
     ///
-    /// Không đọc được file thì vẫn đổi bản trong bộ nhớ nhưng không ghi.
+    /// Đọc lỗi thì không đổi bản trong bộ nhớ: lần lưu sau đọc lại file và
+    /// sẽ ghi đè `self`, nên đổi ở đây chỉ tạo mục "ma" rồi biến mất.
     pub fn update(&mut self, path: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
-        match Self::load_from(path) {
-            Ok(mut stored) => {
-                change(&mut stored);
-                *self = stored;
-                self.save_to(path)
-            }
-            Err(e) => {
-                change(self);
-                Err(e)
-            }
-        }
+        let mut stored = Self::load_from(path)?;
+        change(&mut stored);
+        stored.save_to(path)?;
+        *self = stored;
+        Ok(())
     }
 
     /// Thêm vào đầu danh sách; file trùng đường dẫn thì thay mục cũ.
     pub fn add(&mut self, item: DownloadedItem) {
         self.remove(&item.path);
         self.items.insert(0, item);
+        self.items.truncate(MAX_HISTORY_ITEMS);
     }
 
     /// Bỏ khỏi danh sách (không đụng tới file trên máy).
@@ -219,6 +224,16 @@ mod tests {
         assert!(History::load_from(&path).unwrap().items.is_empty());
         assert!(dir.join("history.json.bak").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_is_capped_at_newest_items() {
+        let mut history = History::default();
+        for i in 0..(MAX_HISTORY_ITEMS + 5) {
+            history.add(item(&format!("f{i}.mp4"), "x"));
+        }
+        assert_eq!(history.items.len(), MAX_HISTORY_ITEMS);
+        assert_eq!(history.items[0].path, PathBuf::from("f2004.mp4"));
     }
 
     #[test]
