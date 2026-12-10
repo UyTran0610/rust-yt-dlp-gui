@@ -17,7 +17,6 @@ use crate::settings::{
 };
 use crate::{clipboard, ffmpeg, info, jsruntime, paths, ytdlp};
 
-/// Cỡ chữ phụ dùng thống nhất cho mọi thông tin phụ.
 const SIZE_SECONDARY: f32 = 12.5;
 /// Kích thước ảnh thumbnail trên thẻ video.
 const THUMB_SIZE: Vec2 = Vec2::new(120.0, 80.0);
@@ -75,7 +74,6 @@ const INPUT_FOOTER_H: f32 = 38.0;
 // hiệu ứng chuyển động", giá trị này được đặt về 0 (xem `apply_motion`) nên các
 // hàm dưới đây trả về trạng thái cuối ngay lập tức, không cần truyền cờ riêng.
 
-/// Hiệu ứng chuyển động đang bật hay không.
 fn motion_enabled(ui: &egui::Ui) -> bool {
     ui.style().animation_time > 0.0
 }
@@ -125,7 +123,6 @@ fn spinner(ui: &mut egui::Ui) {
     }
 }
 
-/// Áp dụng tuỳ chọn "Giảm hiệu ứng chuyển động" cho một kiểu giao diện.
 fn apply_motion(style: &mut egui::Style, reduce: bool) {
     style.animation_time = if reduce { 0.0 } else { MOTION_TIME };
     style.scroll_animation = if reduce {
@@ -137,7 +134,6 @@ fn apply_motion(style: &mut egui::Style, reduce: bool) {
     style.visuals.text_cursor.blink = !reduce;
 }
 
-/// Cache ảnh thumbnail theo URL.
 type ThumbCache = Arc<Mutex<HashMap<String, Arc<[u8]>>>>;
 
 /// Bảng màu của giao diện (sáng hoặc tối).
@@ -344,9 +340,7 @@ struct CardActions {
     cancel: Option<String>,
     reveal: Option<PathBuf>,
     save_as: Option<(PathBuf, String)>,
-    /// Xoá thẻ khỏi danh sách.
     remove: Option<usize>,
-    /// Lấy thông tin lại cho một URL bị lỗi.
     retry_fetch: Option<String>,
 }
 
@@ -359,10 +353,8 @@ enum ToolStatus {
     Failed(String),
 }
 
-/// Kết quả bấm "Kiểm tra cập nhật".
 #[derive(Clone, PartialEq)]
 enum UpdateCheck {
-    /// Chưa kiểm tra.
     Idle,
     Checking,
     UpToDate,
@@ -381,7 +373,6 @@ enum Tool {
 }
 
 impl Tool {
-    /// Tên hiển thị trong panel Cài đặt.
     fn name(self) -> &'static str {
         match self {
             Tool::Ytdlp => "yt-dlp",
@@ -399,7 +390,6 @@ impl Tool {
         }
     }
 
-    /// Phiên bản mới nhất của công cụ.
     async fn latest_version(self, channel: UpdateChannel) -> anyhow::Result<String> {
         match self {
             Tool::Ytdlp => ytdlp::latest_version(channel).await,
@@ -522,7 +512,6 @@ pub struct App {
     /// Huỷ đợt lấy thông tin đang chạy (xoá danh sách khi đang lấy).
     fetch_cancel: Arc<AtomicBool>,
     notice: Notice,
-    /// Menu ngữ cảnh của ô nhập URL đang mở hay không.
     ctx_menu_open: bool,
     /// Vị trí mở menu ngữ cảnh (toạ độ toàn màn hình).
     ctx_menu_pos: egui::Pos2,
@@ -547,7 +536,6 @@ pub struct App {
     clear_confirm: bool,
     /// Các file đã tải xong (panel bên trái).
     history: History,
-    /// File lưu danh sách đã tải.
     history_path: PathBuf,
     /// Nội dung ô tìm trong panel "Đã tải".
     history_search: String,
@@ -721,7 +709,6 @@ impl App {
         }
     }
 
-    /// Áp dụng bảng màu + kiểu widget cho cả hai chế độ sáng/tối.
     fn apply_theme(&self, ctx: egui::Context) {
         ctx.set_theme(match self.theme {
             ThemeMode::Light => egui::ThemePreference::Light,
@@ -738,14 +725,12 @@ impl App {
         ctx.all_styles_mut(|s| apply_motion(s, reduce));
     }
 
-    /// Bật/tắt "Giảm hiệu ứng chuyển động".
     fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
         self.settings.reduce_motion = reduce;
         self.save_settings();
         ctx.all_styles_mut(|s| apply_motion(s, reduce));
     }
 
-    /// Đổi cỡ giao diện.
     fn set_ui_scale(&mut self, scale: UiScale, ctx: egui::Context) {
         self.settings.ui_scale = scale;
         self.save_settings();
@@ -917,7 +902,6 @@ impl App {
         }
     }
 
-    /// Tải (hoặc cập nhật lên) bản yt-dlp mới nhất.
     fn update_ytdlp(&mut self) {
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
@@ -932,7 +916,6 @@ impl App {
         });
     }
 
-    /// Tải Deno (JavaScript runtime) cho yt-dlp.
     fn install_js_runtime(&mut self) {
         let tools = Arc::clone(&self.tools);
         if !try_begin_install(&tools, Tool::Js) {
@@ -955,7 +938,6 @@ impl App {
         });
     }
 
-    /// Tải (hoặc cập nhật lên) bản ffmpeg mới nhất.
     fn install_ffmpeg(&mut self) {
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
@@ -1182,7 +1164,6 @@ impl App {
             return;
         }
 
-        // Gộp với những gì đang có, bỏ trùng lặp.
         let mut merged = parse_urls(&self.url_input);
         let mut seen: HashSet<String> = merged.iter().cloned().collect();
         let mut added = 0usize;
@@ -1450,7 +1431,6 @@ impl App {
                 async move {
                     match info::fetch(&ytdlp, &url, &opts).await {
                         Ok(mi) => {
-                            // Tải ảnh thumbnail.
                             cache_thumbnail(&client, &thumbs, mi.thumbnail.clone()).await;
                             apply_info(&cards, &url, &mi);
                             true
@@ -1707,13 +1687,11 @@ impl App {
                         self.toggle_history(ui.ctx());
                     }
 
-                    // Vạch chia dọc mảnh tách nút khỏi logo.
                     let (sep, _) =
                         ui.allocate_exact_size(Vec2::new(1.0, 30.0), egui::Sense::hover());
                     ui.painter()
                         .vline(sep.center().x, sep.y_range(), Stroke::new(1.0, pal.border));
 
-                    // Logo: ô vuông bo góc màu nhấn với mũi tên tải xuống.
                     let (logo_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
                     ui.painter().rect_filled(logo_rect, 9.0, pal.accent);
@@ -1800,7 +1778,6 @@ impl App {
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
                         }
-                        // Chấm trạng thái + nhãn phiên bản yt-dlp.
                         ui.label(RichText::new(label).size(SIZE_SECONDARY).color(color));
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, color);
@@ -1923,7 +1900,6 @@ impl App {
             });
     }
 
-    /// Ô nhập URL + hàng nút MP4/MP3/Lấy thông tin.
     fn input_area(&mut self, ui: &mut egui::Ui, pal: &Palette, has_ready: bool) {
         // Ctrl+Enter chạy lấy thông tin. Phải bắt trước khi vẽ ô nhập để
         // event không bị TextEdit nuốt (ô nhập nhiều dòng nên Enter chỉ xuống dòng).
@@ -1959,7 +1935,6 @@ impl App {
         );
         let edit_state_id = edit_resp.id;
 
-        // Thao tác của dải nút đáy.
         match action {
             Some(CompositeAction::Paste) => {
                 if let Some(text) = clipboard::get_text() {
@@ -2055,7 +2030,6 @@ impl App {
             } else {
                 (pal.success, pal.success_soft)
             };
-            // Thông báo mới hiện ra bằng hiệu ứng mờ dần.
             let t = appear_progress(ui, egui::Id::unique(("notice_appear", seq)), 0.25);
             ui.scope(|ui| {
                 ui.multiply_opacity(t);
@@ -2088,7 +2062,6 @@ impl App {
         }
     }
 
-    /// Menu ngữ cảnh của ô nhập URL.
     fn url_context_menu(&mut self, ui: &mut egui::Ui, edit_state_id: egui::Id, edit_rect: egui::Rect) {
         // Chuột phải: egui không báo sự kiện này cho TextEdit nên phải tự bắt.
         let pointer_pos = ui.ctx().pointer_hover_pos();
@@ -2106,7 +2079,6 @@ impl App {
             }
         }
 
-        // Menu ngữ cảnh: Dán / Chép / Cắt / Chọn tất cả / Xoá hết.
         let mut menu_open = self.ctx_menu_open;
         egui::Popup::new(
             edit_state_id.with("ctx_menu"),
@@ -2184,7 +2156,6 @@ impl App {
             })
             .count();
         // Nút tải ghim ở đáy cột để danh sách dài vẫn luôn thấy hành động chính.
-        // Danh sách một video đã có nút Tải ngay trên thẻ.
         if cards.len() > 1 && ready_count > 0 {
             egui::Panel::bottom("download_chosen")
                 .exact_size(46.0)
@@ -2358,7 +2329,6 @@ impl App {
         ui.multiply_opacity(t);
         ui.add_space(28.0 + (1.0 - t) * 10.0);
         ui.vertical_centered(|ui| {
-            // Biểu tượng lớn trong vòng tròn nhạt.
             let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
             ui.painter().circle_filled(icon_rect.center(), 32.0, pal.accent_soft);
             ui.painter().text(
@@ -2441,7 +2411,6 @@ impl App {
             .stroke(Stroke::new(1.0, border))
             .corner_radius(12.0)
             .inner_margin(12.0)
-            // Đổ bóng nhẹ cho thẻ để có chiều sâu.
             .shadow(egui::Shadow {
                 offset: [0, 2],
                 blur: 10,
@@ -2458,7 +2427,6 @@ impl App {
                         ui.add_space(4.0);
                     }
 
-                    // Ảnh thumbnail.
                     let thumb_key = card.thumbnail.clone();
                     let bytes = self
                         .thumbs
@@ -2572,7 +2540,6 @@ impl App {
                                 } else {
                                     card.title.as_str()
                                 };
-                                // Hàng tiêu đề: tên video + nút xoá thẻ ở góc phải.
                                 ui.horizontal(|ui| {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Min),
@@ -2650,7 +2617,6 @@ impl App {
             });
     }
 
-    /// Khu vực trạng thái tải của một thẻ (thanh tiến trình + nút).
     fn render_job_area(
         &mut self,
         ui: &mut egui::Ui,
@@ -3072,7 +3038,6 @@ impl App {
                 Some(jsruntime::JsRuntimeKind::Deno)
             );
 
-        // Dòng trạng thái.
         let (text, color) = match &status {
             ToolStatus::Ready => (
                 match &version {
@@ -3111,7 +3076,6 @@ impl App {
             path_line(ui, p, pal);
         }
 
-        // Nút hành động.
         let mut install = false;
         let mut check = false;
         match &status {
@@ -4060,7 +4024,6 @@ impl eframe::App for App {
 // Tiện ích vẽ
 // ----------------------------------------------------------------------
 
-/// Kiểu chung cho cả hai chế độ sáng/tối.
 fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.visuals.panel_fill = pal.bg;
     style.visuals.window_fill = pal.card_bg;
@@ -4076,7 +4039,6 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.fg);
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, pal.accent);
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, pal.fg);
-    // Bo góc đồng nhất cho nút, ô nhập, combo box.
     let radius = egui::CornerRadius::same(8);
     style.visuals.widgets.noninteractive.corner_radius = radius;
     style.visuals.widgets.inactive.corner_radius = radius;
@@ -4084,7 +4046,6 @@ fn apply_style(style: &mut egui::Style, pal: &Palette) {
     style.visuals.widgets.active.corner_radius = radius;
     style.visuals.widgets.open.corner_radius = radius;
 
-    // Cỡ chữ rõ ràng cho từng kiểu văn bản.
     use egui::{FontFamily, FontId, TextStyle};
     style.text_styles.insert(TextStyle::Heading, FontId::new(20.0, bold_family()));
     style.text_styles.insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
@@ -4344,7 +4305,6 @@ fn composite_input_box(
     // không mở khi bấm vào thẻ/nút nằm dưới ô nhập.
     let edit_rect = edit_resp.rect.intersect(area.inner_rect);
 
-    // Dải nút đáy: bên trái là nút thêm link, bên phải là nút dọn ô.
     // Vùng gõ co theo nội dung (tối đa `text_h`), nên chiều cao thật của nó
     // mới biết được sau khi vẽ xong ô gõ.
     let text_h_used = text_h.min(area.content_size.y).max(1.0);
@@ -4480,7 +4440,6 @@ fn footer_button(
             ui.painter()
                 .galley_with_override_text_color(rect.left_top() + pad, galley, fg);
         } else {
-            // Mờ đi, không có hiệu ứng rê chuột.
             ui.painter().galley_with_override_text_color(
                 rect.left_top() + pad,
                 galley,
@@ -4583,7 +4542,6 @@ fn history_toggle_button(
         egui::StrokeKind::Inside,
     );
 
-    // Icon sidebar: cột trái tô đặc khi panel đang mở.
     let icon_rect = Rect::from_min_size(
         pos2(rect.min.x + pad.x, rect.center().y - icon_size.y / 2.0),
         icon_size,
@@ -4615,7 +4573,6 @@ fn history_toggle_button(
         Stroke::new(1.0, icon_line),
     );
 
-    // Nhãn.
     ui.painter().galley_with_override_text_color(
         pos2(
             icon_rect.max.x + gap,
@@ -5002,7 +4959,6 @@ fn chip_flow(
         let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), color);
         let size = galley.size() + pad * 2.0;
 
-        // Tự xuống dòng khi không còn đủ chỗ.
         if x > 0.0 && x + size.x > avail {
             x = 0.0;
             y += row_h + gap;
@@ -5067,7 +5023,6 @@ fn status_line(job: &crate::download::Job) -> String {
     parts.join(" · ")
 }
 
-/// Định dạng thời gian còn lại.
 fn format_eta(seconds: u64) -> String {
     if seconds == 0 {
         return String::new();
@@ -5125,7 +5080,6 @@ async fn install_with_progress(
     result
 }
 
-/// Ghi kết quả cài yt-dlp vào trạng thái.
 fn finish_ytdlp_install(tools: &Arc<Mutex<ToolState>>, result: anyhow::Result<String>) {
     if let Ok(mut t) = tools.lock() {
         match result {
@@ -5314,7 +5268,6 @@ async fn cache_thumbnail(
     }
 }
 
-/// Ghi thông tin video vào thẻ tương ứng.
 fn apply_info(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, mi: &info::MediaInfo) {
     let Ok(mut cs) = cards.lock() else {
         return;
@@ -5333,7 +5286,6 @@ fn apply_info(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, mi: &info::MediaInf
     card.state = CardState::Ready;
 }
 
-/// Ghi lỗi lấy thông tin vào thẻ tương ứng.
 fn set_card_error(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, message: &str) {
     let Ok(mut cs) = cards.lock() else {
         return;
@@ -5660,7 +5612,6 @@ mod tests {
         assert!(is_search_query("ytsearch10:abc"));
         assert!(is_search_query("scsearch:abc"));
         assert!(is_search_query("ytmsearch:abc"));
-        // Không phải từ khoá tìm kiếm.
         assert!(!is_search_query("https://a.com/x"));
         assert!(!is_search_query("ytdlp"));
         assert!(!is_search_query("bookworm"));
@@ -6122,7 +6073,6 @@ mod tests {
             parse_urls("www.a.com/x"),
             vec!["https://www.a.com/x".to_string()]
         );
-        // Không phải URL thì vẫn bỏ.
         assert!(parse_urls("không phải url").is_empty());
     }
 
@@ -6145,10 +6095,8 @@ mod tests {
             }],
             size_bytes: None,
         };
-        // URL lạ → không đụng gì.
         apply_info(&cards, "https://khong-co.com/y", &mi);
         assert_eq!(cards.lock().unwrap().len(), 1);
-        // URL có thật → ghi vào thẻ.
         apply_info(&cards, "https://a.com/x", &mi);
         let cs = cards.lock().unwrap();
         let card = &cs[0];
@@ -6241,9 +6189,7 @@ mod tests {
 
     #[test]
     fn failed_card_can_be_retried_but_finished_one_cannot() {
-        // Chưa tải → cần tải.
         assert!(status_needs_download(None));
-        // Lỗi → thử lại được.
         assert!(status_needs_download(Some(JobStatus::Error)));
         // Đã huỷ thì không tự tải lại (người dùng bấm "Tải lại").
         assert!(!status_needs_download(Some(JobStatus::Cancelled)));

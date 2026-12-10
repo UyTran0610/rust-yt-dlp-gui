@@ -31,10 +31,8 @@ pub struct RawInfo {
     pub formats: Option<Vec<RawFormat>>,
 }
 
-/// Tuỳ chọn khi gọi yt-dlp để lấy thông tin.
 #[derive(Clone, Default)]
 pub struct FetchOptions {
-    /// Cookie lấy từ trình duyệt.
     pub cookie_source: CookieSource,
     /// File `cookies.txt` (dùng thay cho cookie trình duyệt).
     pub cookies_file: Option<String>,
@@ -44,7 +42,6 @@ pub struct FetchOptions {
     pub single: bool,
 }
 
-/// Một lựa chọn chất lượng hiển thị cho người dùng.
 #[derive(Debug, Clone)]
 pub struct FormatOption {
     pub id: String,
@@ -56,7 +53,6 @@ pub struct FormatOption {
     pub size_bytes: Option<u64>,
 }
 
-/// Thông tin video đã chuẩn hoá.
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub title: String,
@@ -71,20 +67,16 @@ pub struct MediaInfo {
 /// Kết quả dò một URL: một video đơn hoặc một playlist/kênh/album.
 #[derive(Debug, Clone)]
 pub enum Probe {
-    /// URL trỏ tới đúng một video.
     Video(MediaInfo),
-    /// URL trỏ tới playlist, kênh, album hay trang cá nhân.
     Playlist(PlaylistInfo),
 }
 
-/// Thông tin playlist đã bung phẳng.
 #[derive(Debug, Clone)]
 pub struct PlaylistInfo {
     pub title: String,
     pub entries: Vec<PlaylistEntry>,
 }
 
-/// Một video nằm trong playlist.
 #[derive(Debug, Clone)]
 pub struct PlaylistEntry {
     pub url: String,
@@ -167,8 +159,6 @@ fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
     }
 }
 
-/// Dò một URL: trả về video đơn hay playlist.
-///
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
 pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
@@ -224,7 +214,6 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     Ok(Probe::Video(build_media_info(raw, opts)))
 }
 
-/// Lấy thông tin một video (không tải playlist).
 pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<MediaInfo> {
     match probe(ytdlp, url, opts).await? {
         Probe::Video(mi) => Ok(mi),
@@ -245,7 +234,6 @@ pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Media
     }
 }
 
-/// Bóc tách một mục trong danh sách phẳng của playlist.
 fn parse_entry(entry: &serde_json::Value) -> Option<PlaylistEntry> {
     let url = entry
         .get("url")
@@ -277,7 +265,6 @@ fn parse_json_object(text: &str) -> Result<serde_json::Value> {
         .context("Không đọc được dữ liệu JSON từ yt-dlp")
 }
 
-/// Chuyển dữ liệu thô thành thông tin chuẩn hoá.
 fn build_media_info(raw: RawInfo, opts: &FetchOptions) -> MediaInfo {
     MediaInfo {
         title: raw.title.unwrap_or_default(),
@@ -302,7 +289,6 @@ fn normalize_thumbnail(url: String) -> String {
     url
 }
 
-/// Một ứng viên chất lượng video đã chuẩn hoá.
 #[derive(Clone)]
 struct VideoCandidate {
     id: String,
@@ -324,7 +310,6 @@ struct VideoCandidate {
 /// `vcodec_prefix` lọc theo codec (ví dụ "avc" để chỉ giữ H.264); nếu không
 /// có định dạng nào khớp thì giữ nguyên danh sách để không bị trống.
 fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<FormatOption> {
-    // 1. Luồng âm thanh tốt nhất — dùng để cộng thêm dung lượng cho video.
     let audio_size = raw
         .iter()
         .filter(|f| {
@@ -338,7 +323,6 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         .filter_map(|f| f.filesize.or(f.filesize_approx))
         .max();
 
-    // 2. Ứng viên video: bỏ qua luồng chỉ có âm thanh.
     let mut candidates: Vec<VideoCandidate> = Vec::new();
     for f in raw {
         let Some(height) = f.height else { continue };
@@ -363,7 +347,6 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         });
     }
 
-    // 2b. Lọc codec nếu người dùng yêu cầu (ví dụ chỉ H.264).
     if let Some(prefix) = vcodec_prefix {
         let filtered: Vec<VideoCandidate> = candidates
             .iter()
@@ -375,7 +358,6 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         }
     }
 
-    // 3. Mỗi độ phân giải chỉ giữ một mức tốt nhất.
     let mut by_height: HashMap<u64, VideoCandidate> = HashMap::new();
     for c in candidates {
         match by_height.get_mut(&c.height) {
@@ -393,7 +375,6 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
     let mut out: Vec<FormatOption> = by_height
         .into_values()
         .map(|c| {
-            // Format đã có sẵn âm thanh thì không cộng thêm luồng âm thanh riêng.
             let size = c.size.map(|s| {
                 if c.has_audio {
                     s
@@ -492,7 +473,6 @@ mod tests {
         let formats = build_formats(raw, None);
         assert_eq!(formats.len(), 1);
         let f = &formats[0];
-        // Giữ mức tbr cao nhất (137) và cộng thêm luồng âm thanh tốt nhất.
         assert_eq!(f.id, "137");
         assert_eq!(f.label, "1080p60");
         assert_eq!(f.size_bytes, Some(45_000_000));

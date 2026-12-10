@@ -23,7 +23,6 @@ pub async fn run(
     println!("== Rust yt-dlp GUI: self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 
-    // 1. yt-dlp: dùng bản app quản lý, nếu chưa có thì tải bản mới nhất.
     let ytdlp = ytdlp::managed_path();
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
@@ -34,7 +33,6 @@ pub async fn run(
     }
     println!("yt-dlp version : {}", ytdlp::version(&ytdlp).await?);
 
-    // 2. ffmpeg.
     if install_ffmpeg {
         println!("ffmpeg         : đang tải bản dựng mới nhất…");
         ffmpeg::install_latest(None).await?;
@@ -57,7 +55,6 @@ pub async fn run(
         ),
     }
 
-    // 4. Metadata (tuỳ chọn).
     if let Some(url) = url {
         println!("\n-- đọc metadata: {url}");
         let opts = info::FetchOptions {
@@ -91,7 +88,6 @@ pub async fn run(
         }
     }
 
-    // 5. Tải thử thật (tuỳ chọn).
     if download {
         let Some(url) = url else {
             anyhow::bail!("--download cần một URL");

@@ -18,7 +18,6 @@ pub struct DownloadedItem {
     /// URL ảnh thu nhỏ (rỗng nếu không có).
     #[serde(default)]
     pub thumbnail: String,
-    /// Tải ở chế độ chỉ âm thanh.
     #[serde(default)]
     pub audio: bool,
     #[serde(default)]
@@ -62,7 +61,6 @@ pub struct History {
 }
 
 impl History {
-    /// Nơi lưu danh sách: cùng thư mục với `settings.json`.
     pub fn file() -> PathBuf {
         paths::settings_file().with_file_name("history.json")
     }
@@ -123,7 +121,6 @@ impl History {
     }
 }
 
-/// "Cách đây bao lâu" cho người dùng đọc.
 pub fn age_label(now: u64, then: u64) -> String {
     let seconds = now.saturating_sub(then);
     match seconds {
@@ -142,7 +139,6 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Mở file bằng chương trình mặc định của hệ điều hành.
 pub fn open_file(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {

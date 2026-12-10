@@ -128,9 +128,7 @@ pub struct ToolConfig {
 #[derive(Clone, Debug, Default)]
 pub struct DownloadOptions {
     pub mp3_quality: Mp3Quality,
-    /// Định dạng file âm thanh ở chế độ chỉ tải âm thanh.
     pub audio_format: AudioFormat,
-    /// Mức ưu tiên codec video.
     pub video_codec: VideoCodec,
     pub cookie_source: CookieSource,
     /// File `cookies.txt` (dùng thay cho cookie trình duyệt).
@@ -139,7 +137,6 @@ pub struct DownloadOptions {
     pub filename_template: Option<String>,
     pub proxy: Option<String>,
     pub rate_limit: Option<String>,
-    /// Nhúng phụ đề vào file.
     pub embed_subtitles: bool,
     /// Tải phụ đề thành file rời bên cạnh media.
     pub subtitle_separate: bool,
@@ -149,17 +146,13 @@ pub struct DownloadOptions {
     pub subtitle_langs: Option<String>,
     /// Định dạng chuyển đổi phụ đề, ví dụ `srt`.
     pub convert_subs: Option<String>,
-    /// Nhúng ảnh thumbnail.
     pub embed_thumbnail: bool,
     /// Nhúng metadata (tên bài, ca sĩ, album…).
     pub embed_metadata: bool,
-    /// Giữ danh sách chapter trong file.
     pub embed_chapters: bool,
-    /// Cắt bỏ / đánh dấu đoạn quảng cáo.
     pub sponsorblock: SponsorBlockMode,
     /// Các loại đoạn SponsorBlock, ví dụ `sponsor,intro`.
     pub sponsorblock_categories: Option<String>,
-    /// Tách video thành nhiều file theo chapter.
     pub split_chapters: bool,
     /// Chỉ tải một đoạn, ví dụ `*01:20-03:45`.
     pub download_sections: Option<String>,
@@ -167,9 +160,7 @@ pub struct DownloadOptions {
     pub concurrent_fragments: u32,
     /// Ghi nhớ video đã tải để bỏ qua khi tải lại playlist.
     pub download_archive: bool,
-    /// Tải livestream từ đầu buổi phát.
     pub live_from_start: bool,
-    /// Chờ tới khi livestream mở màn.
     pub wait_for_video: bool,
     /// Nghỉ giữa các video khi tải playlist, ví dụ `5-10`.
     pub sleep_interval: Option<String>,
@@ -180,7 +171,6 @@ pub struct DownloadOptions {
 }
 
 impl DownloadOptions {
-    /// Dựng danh sách tham số yt-dlp từ tuỳ chọn của người dùng.
     fn build_args(
         &self,
         mode: FormatMode,
@@ -240,7 +230,6 @@ impl DownloadOptions {
             args.push(rate);
         }
 
-        // Phụ đề.
         if self.embed_subtitles {
             args.push("--embed-subs".into());
         }
@@ -259,7 +248,6 @@ impl DownloadOptions {
             args.push(fmt);
         }
 
-        // Metadata / ảnh / chapter.
         if self.embed_thumbnail {
             args.push("--embed-thumbnail".into());
         }
@@ -270,7 +258,6 @@ impl DownloadOptions {
             args.push("--embed-chapters".into());
         }
 
-        // SponsorBlock.
         match self.sponsorblock {
             SponsorBlockMode::Off => {}
             SponsorBlockMode::Remove => {
@@ -287,7 +274,6 @@ impl DownloadOptions {
             }
         }
 
-        // Cắt một đoạn / tách theo chapter.
         if let Some(section) = Settings::trimmed(&self.download_sections) {
             args.push("--download-sections".into());
             args.push(section);
@@ -297,19 +283,16 @@ impl DownloadOptions {
             args.push("--split-chapters".into());
         }
 
-        // Tải nhanh nhiều luồng cho video chia mảnh.
         if self.concurrent_fragments > 0 {
             args.push("-N".into());
             args.push(self.concurrent_fragments.to_string());
         }
 
-        // Bộ nhớ các video đã tải.
         if self.download_archive {
             args.push("--download-archive".into());
             args.push(paths::archive_file().to_string_lossy().to_string());
         }
 
-        // Livestream.
         if self.live_from_start {
             args.push("--live-from-start".into());
         }
@@ -318,7 +301,6 @@ impl DownloadOptions {
             args.push(WAIT_FOR_VIDEO_RANGE.into());
         }
 
-        // Tải playlist lớn: nghỉ giữa các video và lọc video.
         if let Some(interval) = Settings::trimmed(&self.sleep_interval) {
             args.push("--sleep-interval".into());
             args.push(interval);
@@ -328,7 +310,6 @@ impl DownloadOptions {
             args.push(filters);
         }
 
-        // JS runtime: chỉ bản yt-dlp từ 2025.11.12 mới hiểu cờ này.
         if self.js_runtime_choice != JsRuntimeChoice::None
             && version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION)
         {
@@ -362,7 +343,6 @@ fn version_at_least(current: Option<&str>, min: &str) -> bool {
     version_numbers(cur) >= version_numbers(min)
 }
 
-/// Cách spawn tác vụ nền.
 #[derive(Clone)]
 enum Spawner {
     /// Runtime riêng (app GUI tự tạo một runtime).
@@ -387,7 +367,6 @@ impl Spawner {
     }
 }
 
-/// Hàng chờ và số phiên đang chạy.
 #[derive(Default)]
 struct SchedulerState {
     running: usize,
@@ -434,7 +413,6 @@ impl JobManager {
         }
     }
 
-    /// Ghi nhận phiên bản yt-dlp đang dùng.
     pub fn set_ytdlp_version(&self, version: Option<String>) {
         if let Ok(mut cur) = self.config.lock() {
             cur.ytdlp_version = version;
@@ -448,7 +426,6 @@ impl JobManager {
         }
     }
 
-    /// Cập nhật tuỳ chọn tải xuống (chất lượng MP3, cookie, proxy…).
     pub fn set_options(&self, options: DownloadOptions) {
         if let Ok(mut cur) = self.options.lock() {
             *cur = options;
@@ -541,12 +518,10 @@ impl JobManager {
         id
     }
 
-    /// Hủy một phiên tải đang chạy (hoặc đang chờ).
     pub fn cancel(&self, id: &str) {
         if let Ok(mut set) = self.cancelled.lock() {
             set.insert(id.to_string());
         }
-        // Nếu phiên còn trong hàng chờ thì bỏ khỏi hàng.
         if let Ok(mut sched) = self.sched.lock() {
             sched.pending.retain(|pending| pending != id);
         }
@@ -571,7 +546,6 @@ impl JobManager {
         });
     }
 
-    /// Cập nhật một trường của job.
     pub fn update<F: FnOnce(&mut Job)>(&self, id: &str, f: F) {
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
@@ -580,7 +554,6 @@ impl JobManager {
         }
     }
 
-    /// Khởi động những phiên đang chờ khi còn chỗ trống.
     fn schedule(&self) {
         let ctx = RunCtx {
             jobs: Arc::clone(&self.jobs),
@@ -620,7 +593,6 @@ impl RunCtx {
             .unwrap_or(false)
     }
 
-    /// Lấy thông tin cần để chạy một phiên đang chờ.
     fn job_params(
         &self,
         id: &str,
@@ -637,7 +609,6 @@ impl RunCtx {
         })
     }
 
-    /// Chạy các phiên đang chờ, tối đa `MAX_CONCURRENT_DOWNLOADS` phiên cùng lúc.
     fn schedule(&self) {
         loop {
             let next = {
@@ -680,7 +651,6 @@ impl RunCtx {
         }
     }
 
-    /// Trả lại một chỗ trống cho hàng chờ.
     fn release_slot(&self) {
         if let Ok(mut sched) = self.sched.lock() {
             sched.running = sched.running.saturating_sub(1);
@@ -744,7 +714,6 @@ async fn run_job(
     let out_name = template.unwrap_or(DEFAULT_FILENAME_TEMPLATE);
     cmd.arg("-o").arg(tmp_dir.join(out_name));
 
-    // Định dạng, cookie, phụ đề, metadata, SponsorBlock và các tuỳ chọn nâng cao.
     let extra_args = options.build_args(
         mode,
         format_id.as_deref(),
@@ -899,7 +868,6 @@ async fn run_job(
         return;
     }
 
-    // Tìm file kết quả trong thư mục làm việc.
     let produced = match find_produced_files(&tmp_dir, mode).await {
         Produced::Files { media, extra } => (media, extra),
         Produced::OnlyFragments => {
@@ -1008,11 +976,8 @@ enum Produced {
     Empty,
 }
 
-/// Các đuôi file phụ đề (không phải media).
 const SUBTITLE_EXTENSIONS: [&str; 7] = ["srt", "vtt", "ass", "ssa", "lrc", "json3", "srv3"];
 
-/// Thu thập mọi file trong thư mục, kể cả trong thư mục con.
-///
 /// Mẫu tên file của người dùng có thể chứa thư mục con (ví dụ
 /// `%(uploader)s/%(title)s.%(ext)s`) nên phải quét đệ quy — nếu không,
 /// app sẽ báo "Tải xong nhưng không tìm thấy file kết quả".
@@ -1037,7 +1002,6 @@ async fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Tìm các file kết quả sau khi tải xong.
 async fn find_produced_files(dir: &Path, mode: FormatMode) -> Produced {
     let mut all: Vec<PathBuf> = Vec::new();
     collect_files(dir, &mut all).await;
@@ -1074,8 +1038,6 @@ async fn find_produced_files(dir: &Path, mode: FormatMode) -> Produced {
     Produced::Files { media, extra }
 }
 
-/// File phụ đề có thuộc về file media này không.
-///
 /// yt-dlp đặt tên phụ đề là "ten.vi.vtt" cho media "ten.mp4".
 fn belongs_to(media: &Path, subtitle: &Path) -> bool {
     let (Some(m), Some(s)) = (media.file_stem(), subtitle.file_stem()) else {
@@ -1104,7 +1066,6 @@ fn sort_by_preferred(files: &mut [PathBuf], mode: FormatMode) {
     });
 }
 
-/// File có phải phụ đề không.
 fn is_subtitle(path: &Path) -> bool {
     path.extension()
         .map(|e| {
@@ -1114,8 +1075,6 @@ fn is_subtitle(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Chuyển một file kết quả sang thư mục lưu.
-///
 /// Giữ nguyên cấu trúc thư mục con của mẫu tên file (ví dụ mẫu
 /// `%(uploader)s/%(title)s.%(ext)s` sẽ tạo thư mục con theo tên uploader).
 async fn move_to_output(
@@ -1202,7 +1161,7 @@ async fn move_to_output(
     Ok(dest)
 }
 
-/// Tách tên file thành (tên, đuôi). `None` nếu không có đuôi.
+/// `None` nếu không có đuôi.
 fn split_name(name: &str) -> Option<(String, String)> {
     let (stem, ext) = name.rsplit_once('.')?;
     if ext.is_empty() || ext.len() > 5 {
@@ -1245,8 +1204,6 @@ fn is_fragment(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Áp dụng một dòng tiến trình (`__DL__|...`) vào job.
-///
 /// Video tải gồm hai luồng nối tiếp (video rồi âm thanh), mỗi luồng đếm
 /// byte riêng. Số byte tụt xuống nghĩa là yt-dlp đã chuyển sang luồng mới.
 fn apply_progress(job: &mut Job, parts: &[&str]) {
@@ -1391,7 +1348,6 @@ mod tests {
 
     #[test]
     fn default_template_caps_title_and_adds_id() {
-        // Mẫu mặc định phải cắt tiêu đề và kèm id để tên file không trùng.
         assert_eq!(DEFAULT_FILENAME_TEMPLATE, "%(title).100B [%(id)s].%(ext)s");
     }
 

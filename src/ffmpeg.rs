@@ -24,7 +24,6 @@ pub fn binary_name() -> &'static str {
     }
 }
 
-/// Đường dẫn tới ffmpeg do app quản lý.
 pub fn managed_path() -> PathBuf {
     paths::tools_dir().join(binary_name())
 }
@@ -144,7 +143,6 @@ async fn fetch_sha256(url: &str) -> Result<String> {
     Ok(hex)
 }
 
-/// Tải và giải nén ffmpeg cho Windows vào thư mục tools.
 pub async fn install_latest(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<()> {

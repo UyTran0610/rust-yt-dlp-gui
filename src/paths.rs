@@ -13,8 +13,6 @@ fn exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-/// Thư mục dữ liệu của app.
-///
 /// Mặc định là thư mục cạnh file .exe: copy nguyên thư mục app sang máy khác
 /// là chạy được ngay, không cần cài đặt (portable hoàn toàn). Chỉ khi thư mục đó
 /// không ghi được — ví dụ app nằm trong `Program Files` — mới lùi về
@@ -34,18 +32,14 @@ pub fn app_data_dir() -> PathBuf {
     .clone()
 }
 
-/// Nơi chứa các binary do app quản lý (yt-dlp.exe, ffmpeg.exe).
 pub fn tools_dir() -> PathBuf {
     app_data_dir().join("tools")
 }
 
-/// Thư mục làm việc tạm cho các file đang tải.
 pub fn tmp_dir() -> PathBuf {
     app_data_dir().join("tmp")
 }
 
-/// Thư mục tạm riêng của tiến trình này.
-///
 /// Tách theo pid để hai bản app chạy cùng lúc không xoá file của nhau.
 pub fn session_tmp_dir() -> PathBuf {
     tmp_dir().join(std::process::id().to_string())
@@ -91,7 +85,6 @@ impl SessionLock {
         })
     }
 
-    /// Phiên tạo thư mục này còn sống không.
     fn is_alive(dir: &Path) -> bool {
         #[cfg(windows)]
         {
@@ -104,7 +97,6 @@ impl SessionLock {
     }
 }
 
-/// Dọn thư mục tạm của các phiên đã chết (app bị tắt đột ngột).
 pub fn clear_dead_sessions() {
     let Ok(entries) = std::fs::read_dir(tmp_dir()) else {
         return;
@@ -122,7 +114,6 @@ pub fn settings_file() -> PathBuf {
     app_data_dir().join("settings.json")
 }
 
-/// File nhớ các video đã tải (dùng cho `--download-archive` của yt-dlp).
 pub fn archive_file() -> PathBuf {
     app_data_dir().join("download-archive.txt")
 }
@@ -141,7 +132,6 @@ pub fn ensure_dirs() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Tìm file thực thi trong PATH theo tên (ví dụ "yt-dlp.exe").
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     std::env::split_paths(&path_var)
@@ -149,7 +139,6 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Tìm binary app quản lý: thư mục `tools`, rồi cạnh file .exe.
 pub fn find_tool_binary(name: &str) -> Option<PathBuf> {
     let managed = tools_dir().join(name);
     if managed.is_file() {
@@ -159,7 +148,6 @@ pub fn find_tool_binary(name: &str) -> Option<PathBuf> {
     sidecar.is_file().then_some(sidecar)
 }
 
-/// Dọn mọi file/thư mục con trong `dir` (dùng cho thư mục tmp lúc khởi động).
 pub fn clear_dir_contents(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -174,8 +162,6 @@ pub fn clear_dir_contents(dir: &Path) {
     }
 }
 
-/// Dọn thư mục tạm của phiên này.
-///
 /// Chỉ gọi lúc khởi động, trước khi có job nào chạy — `ensure_dirs` cũng được
 /// gọi mỗi lần lưu settings giữa lúc đang tải. Thư mục tách theo pid nên
 /// bản app khác đang chạy không bị đụng.
@@ -183,7 +169,6 @@ pub fn clear_tmp_dir() {
     clear_dir_contents(&session_tmp_dir());
 }
 
-/// Thử ghi một file tạm để biết thư mục có dùng được không.
 fn is_writable(dir: &Path) -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
@@ -249,7 +234,6 @@ pub fn shorten_path(path: &Path) -> String {
     format!("{root}{head}{sep}…{sep}{tail}")
 }
 
-/// Loại bỏ ký tự không hợp lệ trong tên file của Windows.
 pub fn sanitize_filename(name: &str) -> String {
     sanitize_filename_limit(name, 100)
 }
@@ -290,7 +274,6 @@ pub fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
     candidate
 }
 
-/// Mở Windows Explorer và chọn (highlight) file.
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -314,7 +297,6 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
 }
 
-/// Mở thư mục trong trình quản lý file.
 pub fn open_dir(path: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -384,10 +366,8 @@ mod tests {
         let short = shorten_path(&p);
         assert!(short.starts_with("C:"));
         assert!(short.contains("…"));
-        // Giữ hai thành phần cuối.
         assert!(short.contains("Downloads"));
         assert!(short.ends_with("Videos"));
-        // Phần giữa bị rút gọn.
         assert!(!short.contains("Users"));
     }
 

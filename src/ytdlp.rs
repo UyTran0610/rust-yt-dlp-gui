@@ -14,7 +14,6 @@ const API_NIGHTLY: &str = "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-bu
 const REPO_LABEL: &str = "yt-dlp/yt-dlp";
 const REPO_LABEL_NIGHTLY: &str = "yt-dlp/yt-dlp-nightly-builds";
 
-/// Tên file binary theo hệ điều hành.
 pub fn binary_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "yt-dlp.exe"
@@ -25,7 +24,6 @@ pub fn binary_name() -> &'static str {
     }
 }
 
-/// Đường dẫn tới bản yt-dlp do app quản lý.
 pub fn managed_path() -> PathBuf {
     paths::tools_dir().join(binary_name())
 }
@@ -36,7 +34,6 @@ pub fn find_existing() -> Option<PathBuf> {
     paths::find_tool_binary(binary_name())
 }
 
-/// Đọc phiên bản của một binary yt-dlp.
 pub async fn version(path: &Path) -> Result<String> {
     let mut cmd = Command::new(path);
     cmd.arg("--version");
@@ -53,7 +50,6 @@ pub async fn version(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// Thông tin release mới nhất trên GitHub.
 #[derive(Debug, Clone)]
 pub struct Release {
     pub tag: String,
@@ -65,7 +61,6 @@ pub struct Release {
     pub digest: String,
 }
 
-/// Lấy release mới nhất từ GitHub API theo kênh cập nhật.
 pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
     let api = match channel {
         UpdateChannel::Stable => API_LATEST,
@@ -201,7 +196,6 @@ pub async fn download_file(
     Ok(written)
 }
 
-/// Kiểm tra SHA-256 của file so với digest nhà phát hành (`sha256:...` hoặc hex thô).
 /// Phải gọi trước khi chạy thử file vừa tải.
 pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     let expected = expected
@@ -266,8 +260,6 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Tải và cài đặt bản yt-dlp mới nhất vào thư mục tools của app.
-///
 /// Trả về phiên bản sau khi cập nhật.
 pub async fn install_latest(
     channel: UpdateChannel,
@@ -313,7 +305,6 @@ pub async fn install_latest(
     Ok(ver)
 }
 
-/// Nhãn hiển thị cho nguồn binary đang dùng.
 pub fn source_label(path: &Path) -> &'static str {
     if path == managed_path() {
         "app-managed"

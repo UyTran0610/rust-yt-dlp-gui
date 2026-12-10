@@ -14,10 +14,8 @@ use tokio::process::Command;
 use crate::paths;
 use crate::settings::JsRuntimeChoice;
 
-/// API release mới nhất của Deno.
 const DENO_RELEASE_API: &str = "https://api.github.com/repos/denoland/deno/releases/latest";
 
-/// Loại JS runtime mà yt-dlp hỗ trợ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsRuntimeKind {
     Deno,
@@ -46,7 +44,6 @@ impl JsRuntimeKind {
         }
     }
 
-    /// Tên file thực thi (không đuôi) của từng runtime.
     fn base_names(self) -> &'static [&'static str] {
         match self {
             JsRuntimeKind::Deno => &["deno"],
@@ -65,7 +62,6 @@ const PRIORITY: [JsRuntimeKind; 4] = [
     JsRuntimeKind::Bun,
 ];
 
-/// Một JS runtime đã tìm thấy trên máy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsRuntime {
     pub kind: JsRuntimeKind,
@@ -92,13 +88,11 @@ fn exe_names(kind: JsRuntimeKind) -> Vec<String> {
     }
 }
 
-/// Đường dẫn tới bản Deno do app quản lý (đặt cạnh yt-dlp.exe).
+/// Đường dẫn tới bản Deno do app quản lý (cùng thư mục `tools` với yt-dlp.exe).
 pub fn managed_deno_path() -> PathBuf {
     paths::tools_dir().join(exe_names(JsRuntimeKind::Deno)[0].clone())
 }
 
-/// Tìm một loại runtime cụ thể trên máy.
-///
 /// Thứ tự dò: thư mục `tools` (bản app quản lý) → cạnh file .exe → PATH.
 pub fn find_kind(kind: JsRuntimeKind) -> Option<PathBuf> {
     for name in exe_names(kind) {
@@ -119,8 +113,6 @@ pub fn find_kind(kind: JsRuntimeKind) -> Option<PathBuf> {
     None
 }
 
-/// Tìm JS runtime theo lựa chọn của người dùng.
-///
 /// `Auto` dò theo thứ tự ưu tiên của yt-dlp; `None` không dùng runtime nào.
 pub fn resolve(choice: JsRuntimeChoice) -> Option<JsRuntime> {
     let kinds: &[JsRuntimeKind] = match choice {
@@ -158,7 +150,6 @@ pub async fn version(path: &Path) -> Result<String> {
     Ok(first)
 }
 
-/// Tên file zip của Deno theo hệ điều hành.
 fn deno_asset_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -185,7 +176,6 @@ fn deno_asset_name() -> &'static str {
     "deno-x86_64-unknown-linux-gnu.zip"
 }
 
-/// Phiên bản Deno mới nhất trên GitHub.
 pub async fn latest_version() -> Result<String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -215,8 +205,6 @@ pub async fn latest_version() -> Result<String> {
     Ok(tag)
 }
 
-/// Tải và cài Deno vào thư mục `tools` (cùng chỗ với yt-dlp.exe).
-///
 /// Trả về phiên bản sau khi cài.
 pub async fn install_deno(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,

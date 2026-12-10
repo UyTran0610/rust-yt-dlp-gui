@@ -13,13 +13,10 @@ pub enum Mp3Quality {
     #[default]
     #[serde(rename = "best")]
     Best,
-    /// 320 kbps.
     #[serde(rename = "320")]
     High320,
-    /// 192 kbps.
     #[serde(rename = "192")]
     Mid192,
-    /// 128 kbps.
     #[serde(rename = "128")]
     Low128,
 }
@@ -44,7 +41,6 @@ impl Mp3Quality {
         }
     }
 
-    /// Danh sách lựa chọn (dùng cho ComboBox).
     pub fn all() -> [Mp3Quality; 4] {
         [
             Mp3Quality::Best,
@@ -55,7 +51,6 @@ impl Mp3Quality {
     }
 }
 
-/// Định dạng file âm thanh ở chế độ chỉ tải âm thanh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
@@ -98,7 +93,6 @@ impl AudioFormat {
         }
     }
 
-    /// Nhãn ngắn để hiện trên nút gạt (MP4 | M4A).
     pub fn short_label(self) -> &'static str {
         match self {
             AudioFormat::Mp3 => "MP3",
@@ -110,7 +104,6 @@ impl AudioFormat {
         }
     }
 
-    /// Có cần ffmpeg để chuyển đổi không.
     pub fn needs_ffmpeg(self) -> bool {
         self.yt_dlp_format().is_some()
     }
@@ -127,7 +120,6 @@ impl AudioFormat {
     }
 }
 
-/// Mức ưu tiên codec video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
@@ -154,7 +146,6 @@ impl VideoCodec {
         }
     }
 
-    /// Bộ chọn luồng âm thanh.
     pub fn audio_selector(self) -> &'static str {
         match self {
             VideoCodec::Best => "bestaudio",
@@ -167,7 +158,6 @@ impl VideoCodec {
     }
 }
 
-/// Cách xử lý khi URL trỏ tới một playlist (kênh, album, trang cá nhân…).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaylistMode {
@@ -206,11 +196,8 @@ pub enum JsRuntimeChoice {
     /// Tự dò theo thứ tự ưu tiên của yt-dlp: Deno → Node → QuickJS → Bun.
     #[default]
     Auto,
-    /// Chỉ dùng Deno.
     Deno,
-    /// Chỉ dùng Node.js.
     Node,
-    /// Không dùng JS runtime nào.
     None,
 }
 
@@ -234,7 +221,6 @@ impl JsRuntimeChoice {
     }
 }
 
-/// Kênh cập nhật của yt-dlp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
@@ -258,11 +244,9 @@ impl UpdateChannel {
     }
 }
 
-/// Nguồn cookie lấy từ trình duyệt (dùng để vượt lỗi "cần đăng nhập").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CookieSource {
-    /// Không dùng cookie.
     #[default]
     None,
     Firefox,
@@ -316,14 +300,12 @@ impl CookieSource {
     }
 }
 
-/// Giao diện sáng/tối.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
     #[default]
     Light,
     Dark,
-    /// Theo chế độ sáng/tối của hệ điều hành.
     System,
 }
 
@@ -341,7 +323,6 @@ impl ThemeMode {
     }
 }
 
-/// Cỡ giao diện (phóng to/thu nhỏ toàn bộ chữ và nút).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UiScale {
     #[serde(rename = "90")]
@@ -396,40 +377,32 @@ impl UiScale {
 /// (không có các trường này) vẫn đọc được bình thường.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
-    /// Thư mục lưu file tải về.
     #[serde(default)]
     pub output_dir: Option<String>,
-    /// Đường dẫn tuyệt đối tới yt-dlp do người dùng chỉ định (ghi đè bản app quản lý).
+    /// Ghi đè bản yt-dlp do app quản lý.
     #[serde(default)]
     pub ytdlp_path: Option<String>,
-    /// Đường dẫn tới ffmpeg do người dùng chỉ định.
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
-    /// Chất lượng MP3 (mặc định: tốt nhất).
     #[serde(default)]
     pub mp3_quality: Mp3Quality,
-    /// Định dạng file âm thanh (mặc định: MP3).
     #[serde(default)]
     pub audio_format: AudioFormat,
-    /// Mức ưu tiên codec video (mặc định: chất lượng cao nhất).
     #[serde(default)]
     pub video_codec: VideoCodec,
-    /// Trình duyệt lấy cookie (mặc định: không dùng).
     #[serde(default)]
     pub cookie_source: CookieSource,
-    /// Đường dẫn tới file `cookies.txt` (dùng thay cho cookie trình duyệt).
+    /// Dùng thay cho cookie trình duyệt (file `cookies.txt` thắng).
     #[serde(default)]
     pub cookies_file: Option<String>,
-    /// Giao diện sáng/tối.
     #[serde(default)]
     pub theme: ThemeMode,
     /// Giảm hiệu ứng chuyển động: tắt mọi hiệu ứng trượt/mờ dần và vòng xoay chờ.
     #[serde(default)]
     pub reduce_motion: bool,
-    /// Cỡ giao diện.
     #[serde(default)]
     pub ui_scale: UiScale,
-    /// Ẩn panel "Đã tải" bên trái (mặc định: hiện).
+    /// Ẩn panel "Đã tải" bên trái.
     #[serde(default)]
     pub hide_history: bool,
     /// Mẫu tên file của yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
@@ -441,7 +414,6 @@ pub struct Settings {
     /// Giới hạn tốc độ, ví dụ `2M`.
     #[serde(default)]
     pub rate_limit: Option<String>,
-    /// Nhúng phụ đề vào file khi tải.
     #[serde(default)]
     pub embed_subtitles: bool,
     /// Tải phụ đề thành file rời (`.srt`) bên cạnh video.
@@ -456,7 +428,6 @@ pub struct Settings {
     /// Định dạng chuyển đổi phụ đề, ví dụ `srt`.
     #[serde(default)]
     pub convert_subs: Option<String>,
-    /// Nhúng ảnh thumbnail vào file khi tải.
     #[serde(default)]
     pub embed_thumbnail: bool,
     /// Nhúng metadata (tên, ca sĩ, album…) vào file.
@@ -465,13 +436,11 @@ pub struct Settings {
     /// Giữ lại danh sách chapter trong file.
     #[serde(default)]
     pub embed_chapters: bool,
-    /// Cắt bỏ / đánh dấu đoạn quảng cáo SponsorBlock.
     #[serde(default)]
     pub sponsorblock: SponsorBlockMode,
     /// Các loại đoạn SponsorBlock, ví dụ `sponsor,intro`.
     #[serde(default)]
     pub sponsorblock_categories: Option<String>,
-    /// Tách video thành nhiều file theo chapter.
     #[serde(default)]
     pub split_chapters: bool,
     /// Chỉ tải một đoạn, ví dụ `*01:20-03:45`.
@@ -495,18 +464,14 @@ pub struct Settings {
     /// Bộ lọc video, ví dụ `!is_live` hoặc `duration > 60`.
     #[serde(default)]
     pub match_filters: Option<String>,
-    /// Cách xử lý URL playlist/kênh.
     #[serde(default)]
     pub playlist_mode: PlaylistMode,
-    /// JS runtime dùng cho yt-dlp.
     #[serde(default)]
     pub js_runtime: JsRuntimeChoice,
-    /// Kênh cập nhật yt-dlp.
     #[serde(default)]
     pub update_channel: UpdateChannel,
 }
 
-/// Chế độ xử lý đoạn quảng cáo SponsorBlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SponsorBlockMode {

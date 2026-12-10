@@ -14,6 +14,12 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 - `src/history.rs` — UI-free history of finished downloads (`history.json`), shown in the left panel.
 - `src/{info,ytdlp,ffmpeg,jsruntime,paths,settings,proc}.rs` — probing, tool/JS-runtime management, paths/settings, Windows console hiding.
 
+## Comment Rules
+
+- Comment **why**, not **what**, and only when it matters: implicit rules, behavioral contracts, Windows/yt-dlp/ffmpeg gotchas, units.
+- No restating code or names, no line-by-line comments, no stale comments.
+- Write short Vietnamese comments.
+
 ## Working on the Project
 
 - **Verify:** `cargo test` (offline unit tests), `cargo clippy --all-targets`, `cargo run` (GUI), `cargo run --bin ytdlp-check -- [url]` (CLI).
