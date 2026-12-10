@@ -43,7 +43,7 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("")
+            .with_title("Rust yt-dlp GUI")
             .with_icon(app_icon())
             .with_inner_size([980.0, 720.0])
             .with_min_inner_size([700.0, 520.0]),

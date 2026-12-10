@@ -38,21 +38,18 @@ const MOTION_TIME: f32 = 0.25;
 /// Khoảng thẻ video trượt lên khi mới xuất hiện (px). Không vượt khoảng cách
 /// giữa hai thẻ (6 px) để thẻ bên dưới không bị xô lệch.
 const CARD_RISE: f32 = 6.0;
-/// Bề rộng panel Cài đặt.
+/// Bề rộng cố định của panel Cài đặt.
 const SETTINGS_WIDTH: f32 = 320.0;
-/// Giới hạn khi kéo mép panel Cài đặt; kéo hẹp quá mức tối thiểu thì đóng panel.
-const SETTINGS_MIN_WIDTH: f32 = 300.0;
-const SETTINGS_MAX_WIDTH: f32 = 420.0;
+/// Kéo mép panel bên vào trong ít nhất chừng này mới đóng panel.
+const PANEL_CLOSE_DRAG: f32 = 32.0;
 /// Chiều cao hàng nội dung của thanh trên.
 const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Chiều cao hàng tiêu đề của hai panel bên (bằng cỡ nút ✕).
 const PANEL_HEADER_HEIGHT: f32 = 26.0;
 /// Chiều cao nút nhỏ hình viên thuốc.
 const PILL_HEIGHT: f32 = 26.0;
-/// Bề rộng mặc định / tối thiểu / tối đa của panel "Đã tải".
+/// Bề rộng cố định của panel "Đã tải".
 const HISTORY_WIDTH: f32 = 280.0;
-const HISTORY_MIN_WIDTH: f32 = 240.0;
-const HISTORY_MAX_WIDTH: f32 = 420.0;
 /// Cửa sổ hẹp hơn mức này không đủ chỗ cho cả hai panel bên cạnh cột giữa.
 const TWO_PANELS_MIN_WINDOW: f32 = 980.0;
 /// Chiều cao một mục trong panel "Đã tải" (cố định để chỉ vẽ phần đang thấy).
@@ -170,7 +167,7 @@ struct Palette {
     /// Nền nhạt cho trạng thái thành công / lỗi.
     success_soft: Color32,
     error_soft: Color32,
-    /// Nền/chữ của nút "đậm" (nút Tải, mục đang chọn của MP4/MP3).
+    /// Nền/chữ "đậm" (mục đang chọn của MP4/MP3).
     strong_bg: Color32,
     strong_fg: Color32,
     /// Chữ gợi ý (placeholder) trong ô nhập — mờ hơn hẳn chữ thật.
@@ -537,7 +534,7 @@ pub struct App {
     theme: ThemeMode,
     /// Giao diện đang thực sự hiển thị (đã quy đổi "Theo hệ thống").
     effective_theme: egui::Theme,
-    /// Khoảng phạm vi tải trong danh sách, ví dụ "2-5".
+    /// Khoảng cần chọn trong danh sách, ví dụ "2-5".
     range_input: String,
     /// Ô đường dẫn công cụ đã bị sửa nhưng chưa dò lại.
     tool_path_dirty: bool,
@@ -1577,33 +1574,23 @@ impl App {
         }
     }
 
-    /// Tải một khoảng trong danh sách, ví dụ "2-5" (đánh số từ 1).
-    fn download_range(&mut self) {
-        let count = self.cards.lock().map(|c| c.len()).unwrap_or(0);
-        let Some((start, end)) = parse_range(&self.range_input, count) else {
+    /// Chỉ tick các thẻ trong một khoảng, ví dụ "2-5" (đánh số từ 1), và bỏ
+    /// tick phần còn lại. Trả về `false` nếu khoảng không hợp lệ.
+    fn select_range(&mut self) -> bool {
+        let Ok(mut cards) = self.cards.lock() else {
+            return false;
+        };
+        let Some((start, end)) = parse_range(&self.range_input, cards.len()) else {
             self.notice.set(
                 "Phạm vi không hợp lệ. Ví dụ: 2-5 (đánh số từ 1)",
                 true,
             );
-            return;
+            return false;
         };
-        let ready: Vec<(String, String, Option<String>)> = {
-            let Ok(cards) = self.cards.lock() else {
-                return;
-            };
-            cards
-                .iter()
-                .skip(start)
-                .take(end - start)
-                .filter(|c| {
-                    c.state == CardState::Ready && c.chosen && card_needs_download(c, &self.manager)
-                })
-                .map(|c| (c.url.clone(), c.title.clone(), c.selected.clone()))
-                .collect()
-        };
-        for (url, title, format_id) in ready {
-            self.start_download(&url, &title, format_id);
+        for (idx, card) in cards.iter_mut().enumerate() {
+            Arc::make_mut(card).chosen = (start..end).contains(&idx);
         }
+        true
     }
 
     /// Đổi codec sau khi đã lấy thông tin: chip cũ có thể là VP9/AV1 đã lưu
@@ -1929,14 +1916,15 @@ impl App {
                         .max_rect(column_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                self.input_area(&mut column, &pal);
+                let has_ready = cards.iter().any(|c| c.state == CardState::Ready);
+                self.input_area(&mut column, &pal, has_ready);
                 column.add_space(8.0);
                 self.card_list(&mut column, &pal, cards, jobs);
             });
     }
 
     /// Ô nhập URL + hàng nút MP4/MP3/Lấy thông tin.
-    fn input_area(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    fn input_area(&mut self, ui: &mut egui::Ui, pal: &Palette, has_ready: bool) {
         // Ctrl+Enter chạy lấy thông tin. Phải bắt trước khi vẽ ô nhập để
         // event không bị TextEdit nuốt (ô nhập nhiều dòng nên Enter chỉ xuống dòng).
         let ctrl_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
@@ -2010,7 +1998,9 @@ impl App {
             }
         }
 
-        // Hàng nút: MP4 | MP3 (nút gạt liền khối) + Lấy thông tin (cam, giãn hết chiều ngang).
+        // Hàng nút: MP4 | MP3 (nút gạt liền khối) + Lấy thông tin (giãn hết chiều
+        // ngang). Nút này màu cam khi chưa có gì để tải; có video sẵn sàng rồi thì
+        // lùi xuống nút phụ, nhường màu cam cho nút Tải.
         ui.horizontal(|ui| {
             let row_h = 36.0;
             segmented_toggle(
@@ -2028,13 +2018,15 @@ impl App {
                 0.0
             };
             // Nhãn "Đang lấy…" để không nhầm với đang tải video.
-            let button = egui::Button::new(
-                RichText::new(if fetching { "Đang lấy…" } else { "Lấy thông tin" })
-                    .color(Color32::WHITE)
-                    .bold_font(),
-            )
-            .fill(if fetching { pal.muted } else { pal.accent })
-            .stroke(Stroke::new(1.0, if fetching { pal.muted } else { pal.accent }));
+            let button = if fetching {
+                egui::Button::new(RichText::new("Đang lấy…").color(Color32::WHITE).bold_font())
+                    .fill(pal.muted)
+                    .stroke(Stroke::new(1.0, pal.muted))
+            } else if has_ready {
+                secondary_button("Lấy thông tin", pal)
+            } else {
+                primary_button("Lấy thông tin", pal)
+            };
             let fetch_w = (ui.available_width() - spinner_w).max(140.0);
             let resp = ui
                 .add_enabled_ui(!fetching, |ui| ui.add_sized([fetch_w, row_h], button))
@@ -2180,6 +2172,35 @@ impl App {
         cards: &[Arc<Card>],
         jobs: &HashMap<String, crate::download::Job>,
     ) {
+        // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
+        let ready_count = cards
+            .iter()
+            .filter(|c| {
+                c.state == CardState::Ready
+                    && c.chosen
+                    && status_needs_download(
+                        c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
+                    )
+            })
+            .count();
+        // Nút tải ghim ở đáy cột để danh sách dài vẫn luôn thấy hành động chính.
+        // Danh sách một video đã có nút Tải ngay trên thẻ.
+        if cards.len() > 1 && ready_count > 0 {
+            egui::Panel::bottom("download_chosen")
+                .exact_size(46.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
+                .show(ui, |ui| {
+                    let button = primary_button(
+                        &format!("⬇  Tải {ready_count} video đã chọn"),
+                        pal,
+                    );
+                    // Độ rộng vô hạn trong min_size làm vỡ bố cục — dùng add_sized.
+                    if ui.add_sized([ui.available_width(), 38.0], button).clicked() {
+                        self.download_all();
+                    }
+                });
+        }
 
         // id_salt riêng: mặc định mọi ScrollArea dùng chung id, sibling
         // cùng cột (ô nhập link) sẽ cuộn theo nhau.
@@ -2240,48 +2261,14 @@ impl App {
                                 if ui.add(pill_button("Bỏ chọn")).clicked() {
                                     self.set_all_chosen(false);
                                 }
+                                self.advanced_select_menu(ui, pal);
                                 if ui.add(pill_button("Xoá danh sách")).clicked() {
                                     self.clear_confirm = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Tải theo phạm vi")
-                                        .size(SIZE_SECONDARY)
-                                        .color(pal.muted),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.range_input)
-                                        .desired_width(96.0)
-                                        .hint_text(example_hint("2-5", pal)),
-                                );
-                                if ui.button("Tải phạm vi").clicked() {
-                                    self.download_range();
                                 }
                             });
                         });
                 }
 
-                // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
-                let ready_count = cards
-                    .iter()
-                    .filter(|c| {
-                        c.state == CardState::Ready
-                            && c.chosen
-                            && status_needs_download(
-                                c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
-                            )
-                    })
-                    .count();
-                if ready_count > 1 {
-                    ui.add_space(6.0);
-                    let button =
-                        strong_button(&format!("⬇  Tải tất cả ({ready_count})"), pal);
-                    // Độ rộng vô hạn trong min_size làm vỡ bố cục — dùng add_sized.
-                    if ui.add_sized([ui.available_width(), 38.0], button).clicked() {
-                        self.download_all();
-                    }
-                }
                 ui.add_space(8.0);
 
                 // Áp dụng hành động sau khi vẽ xong (tránh khoá lồng nhau).
@@ -2331,6 +2318,37 @@ impl App {
                 if let Some((src, name)) = actions.save_as {
                     self.save_copy(src, &name);
                 }
+            });
+    }
+
+    /// Menu "Chọn nâng cao…": các cách chọn ít dùng.
+    fn advanced_select_menu(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        // Mặc định menu đóng khi bấm vào bên trong — sẽ không gõ được vào ô nhập.
+        // Kiểu menu mặc định cũng bỏ viền; giữ kiểu chung để ô nhập và nút rõ ràng.
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .style(egui::style::StyleModifier::default());
+        egui::containers::menu::MenuButton::from_button(pill_button("Chọn nâng cao…"))
+            .config(config)
+            .ui(ui, |ui| {
+                ui.label(
+                    RichText::new("Chỉ chọn video theo số thứ tự")
+                        .size(SIZE_SECONDARY)
+                        .color(pal.muted),
+                );
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.range_input)
+                            .desired_width(96.0)
+                            .hint_text(example_hint("2-5", pal)),
+                    );
+                    let entered =
+                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let clicked = ui.add(secondary_button("Chọn", pal)).clicked();
+                    if (clicked || entered) && self.select_range() {
+                        ui.close();
+                    }
+                });
             });
     }
 
@@ -2623,7 +2641,8 @@ impl App {
                                 }
 
                                 ui.add_space(6.0);
-                                self.render_job_area(ui, card, pal, jobs, actions);
+                                // Checkbox chỉ hiện khi danh sách có nhiều video.
+                                self.render_job_area(ui, card, show_checkbox, pal, jobs, actions);
                             }
                         }
                     });
@@ -2636,20 +2655,26 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         card: &Card,
+        in_list: bool,
         pal: &Palette,
         jobs: &HashMap<String, crate::download::Job>,
         actions: &mut CardActions,
     ) {
         let Some(job_id) = card.job.clone() else {
-            // Chưa tải: nút Tải nền đậm (như hình mẫu) — màu cam dành cho nút
-            // "Lấy thông tin" ở trên.
+            // Chưa tải: chỉ có một video thì nút này là hành động chính (cam);
+            // trong danh sách thì màu cam dành cho nút tải các video đã chọn.
             let label = match self.mode {
                 FormatMode::Video => "⬇  Tải video MP4".to_string(),
                 FormatMode::Audio => {
                     format!("⬇  Tải âm thanh {}", self.settings.audio_format.short_label())
                 }
             };
-            let button = strong_button(&label, pal).min_size(Vec2::new(150.0, 32.0));
+            let button = if in_list {
+                secondary_button(&label, pal)
+            } else {
+                primary_button(&label, pal)
+            }
+            .min_size(Vec2::new(150.0, 32.0));
             if ui.add(button).clicked() {
                 actions.start = Some((
                     card.url.clone(),
@@ -3933,26 +3958,28 @@ impl eframe::App for App {
         // Panel "Đã tải" bên trái, tách hẳn khỏi danh sách chờ tải ở giữa.
         let show_history = self.history_visible(ui.ctx());
         let mut history_open = show_history;
-        egui::Panel::left("downloaded")
-            .default_size(HISTORY_WIDTH)
-            .size_range(HISTORY_MIN_WIDTH..=HISTORY_MAX_WIDTH)
-            .resizable(true)
-            .frame(side_frame(ui.style(), &self.palette()))
-            .show_collapsible(ui, &mut history_open, |ui| self.history_panel(ui));
+        fixed_side_panel(
+            ui,
+            egui::Panel::left("downloaded").frame(side_frame(ui.style(), &self.palette())),
+            HISTORY_WIDTH,
+            true,
+            &mut history_open,
+            |ui| self.history_panel(ui),
+        );
         // Người dùng kéo mép panel để thu lại.
         if show_history && !history_open {
             self.set_history_hidden(true);
         }
 
         let mut settings_open = self.show_settings;
-        egui::Panel::right("settings")
-            .default_size(SETTINGS_WIDTH)
-            .size_range(SETTINGS_MIN_WIDTH..=SETTINGS_MAX_WIDTH)
-            .resizable(true)
-            // Mở lại bằng nút "Cài đặt", không kéo từ mép cửa sổ.
-            .drag_to_open(false)
-            .frame(side_frame(ui.style(), &self.palette()))
-            .show_collapsible(ui, &mut settings_open, |ui| self.side_panel(ui));
+        fixed_side_panel(
+            ui,
+            egui::Panel::right("settings").frame(side_frame(ui.style(), &self.palette())),
+            SETTINGS_WIDTH,
+            false,
+            &mut settings_open,
+            |ui| self.side_panel(ui),
+        );
         // Người dùng kéo mép panel để thu lại. Chỉ ghi chiều đóng, vì nút ✕ trong
         // panel có thể đã đổi `show_settings` trong lúc vẽ.
         if !settings_open {
@@ -4107,6 +4134,57 @@ fn side_frame(style: &egui::Style, pal: &Palette) -> egui::Frame {
         .fill(pal.card_bg)
 }
 
+/// Panel bên có bề rộng cố định: không kéo giãn được, nhưng vẫn kéo mép vào
+/// trong (hoặc bấm đúp vào mép) để đóng. Mở lại bằng nút trên thanh trên.
+fn fixed_side_panel(
+    ui: &mut egui::Ui,
+    panel: egui::Panel,
+    width: f32,
+    on_left: bool,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let was_open = *open;
+    let area = ui.available_rect_before_wrap();
+    let cursor_before = ui.ctx().output(|o| o.cursor_icon);
+    panel
+        .exact_size(width)
+        .resizable(true)
+        .drag_to_open(false)
+        .show_collapsible(ui, open, add_contents);
+
+    // Với `exact_size`, egui đóng panel ngay khi mép bị kéo vào vài px. Bỏ qua
+    // cho đến khi kéo đủ xa để tránh đóng nhầm; bấm đúp thì đóng luôn.
+    if was_open && !*open {
+        let too_short = ui.input(|i| {
+            !i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    let dragged_to = if on_left {
+                        p.x - area.left()
+                    } else {
+                        area.right() - p.x
+                    };
+                    dragged_to > width - PANEL_CLOSE_DRAG
+                })
+        });
+        if too_short {
+            *open = true;
+        }
+    }
+
+    // egui coi bề rộng cố định là "chỉ nới ra được" nên vẽ con trỏ ngược chiều.
+    let (outward, inward) = if on_left {
+        (egui::CursorIcon::ResizeEast, egui::CursorIcon::ResizeWest)
+    } else {
+        (egui::CursorIcon::ResizeWest, egui::CursorIcon::ResizeEast)
+    };
+    let cursor = ui.ctx().output(|o| o.cursor_icon);
+    if cursor != cursor_before && cursor == outward {
+        ui.ctx().set_cursor_icon(inward);
+    }
+}
+
 /// Nút đóng "✕" dạng biểu tượng: không viền, chỉ hiện nền vuông bo góc nhẹ khi
 /// rê chuột (nút nhỏ mặc định có padding rộng nên viền thành hình
 /// bầu dục trông rất kỳ).
@@ -4144,13 +4222,6 @@ fn primary_button(text: &str, pal: &Palette) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE).bold_font())
         .fill(pal.accent)
         .stroke(Stroke::new(1.0, pal.accent))
-}
-
-/// Nút đậm (nền tối, chữ sáng) — dùng cho nút Tải như hình mẫu.
-fn strong_button(text: &str, pal: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).color(pal.strong_fg).bold_font())
-        .fill(pal.strong_bg)
-        .stroke(Stroke::new(1.0, pal.strong_bg))
 }
 
 /// Nút phụ (nền thẻ, viền nhạt).
