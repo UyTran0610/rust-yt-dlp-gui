@@ -47,11 +47,7 @@ pub async fn version(path: &Path) -> Result<String> {
 
 /// Phiên bản ffmpeg mới nhất của bản dựng dùng để cài (ví dụ "7.1.1").
 pub async fn latest_version() -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let text = client
+    let text = crate::ytdlp::api_client()
         .get(RELEASE_VERSION_URL)
         .send()
         .await
@@ -108,11 +104,7 @@ pub fn short_version(raw: &str) -> String {
 
 /// Lấy SHA-256 của bản dựng từ API text của gyan.dev (`<url>.sha256`).
 async fn fetch_sha256(url: &str) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let text = client
+    let text = crate::ytdlp::api_client()
         .get(url)
         .send()
         .await

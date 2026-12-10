@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -18,6 +18,15 @@ use crate::settings::{
 /// Số phiên tải được chạy đồng thời. Các phiên còn lại giữ trạng thái
 /// "Đang chờ" và vẫn huỷ được.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+
+/// Ngân sách tiến trình `yt-dlp` dùng chung cho cả tải lẫn dò metadata:
+/// fetch 4 luồng + tải 3 luồng không chạy chồng nhau thành 7 tiến trình Python.
+const MAX_TOTAL_SUBPROCESSES: usize = 5;
+
+pub(crate) fn process_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_SUBPROCESSES)))
+}
 
 /// yt-dlp hỗ trợ cờ `--js-runtimes` từ bản này trở đi.
 pub const JS_RUNTIMES_MIN_VERSION: &str = "2025.11.12";
@@ -667,6 +676,17 @@ async fn run_job(
     format_id: Option<String>,
     options: DownloadOptions,
 ) {
+    // Giữ permit suốt phiên tải: probe metadata dùng chung ngân sách này.
+    let _permit = match process_slots().clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            ctx.patch(&id, |j| {
+                j.status = JobStatus::Error;
+                j.error = Some("Không dành được ô chạy tiến trình".into());
+            });
+            return;
+        }
+    };
     let tmp_dir = paths::session_tmp_dir().join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         ctx.patch(&id, |j| {
@@ -1315,8 +1335,9 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
 
 /// Giữ tối đa ~64 KB cuối của stderr. Điểm cắt phải nằm ở biên ký tự:
 /// cắt giữa ký tự UTF-8 nhiều byte làm `drain` panic, reader chết, pipe đầy.
+/// Ngưỡng cắt (256 KB) cao hơn nhiều mức giữ: dưới ngưỡng không `drain` mỗi dòng.
 fn trim_stderr_front(buf: &mut String) {
-    if buf.len() <= 64_000 {
+    if buf.len() <= 256_000 {
         return;
     }
     let mut cut = buf.len() - 32_000;
@@ -1431,7 +1452,12 @@ mod tests {
 
     #[test]
     fn stderr_trim_keeps_char_boundary() {
-        let mut buf = "é".repeat(40_000); // 80_000 byte, cắt nửa ký tự nếu không cẩn thận
+        // Ngưỡng cắt mới cao (256KB): dưới ngưỡng thì không drain mỗi dòng.
+        let mut below = "a".repeat(100_000);
+        trim_stderr_front(&mut below);
+        assert_eq!(below.len(), 100_000);
+
+        let mut buf = "é".repeat(150_000); // 300_000 byte, cắt nửa ký tự nếu không cẩn thận
         trim_stderr_front(&mut buf);
         assert!(buf.len() <= 64_000, "{}", buf.len());
         assert!(buf.is_char_boundary(buf.len()));

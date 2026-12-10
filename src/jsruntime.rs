@@ -167,10 +167,7 @@ fn deno_asset_name() -> &'static str {
 }
 
 pub async fn latest_version() -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client = crate::ytdlp::api_client();
     let resp = client
         .get(DENO_RELEASE_API)
         .send()
@@ -237,10 +234,7 @@ pub async fn install_deno(
 /// Asset Deno mới nhất từ GitHub API: (url tải, dung lượng, digest SHA-256).
 /// Thiếu digest thì coi như lỗi — không chạy file không kiểm chứng.
 async fn deno_asset() -> Result<(String, u64, String)> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client = crate::ytdlp::api_client();
     let resp = client
         .get(DENO_RELEASE_API)
         .send()

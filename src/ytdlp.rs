@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -13,6 +14,36 @@ const API_LATEST: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/la
 const API_NIGHTLY: &str = "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest";
 const REPO_LABEL: &str = "yt-dlp/yt-dlp";
 const REPO_LABEL_NIGHTLY: &str = "yt-dlp/yt-dlp-nightly-builds";
+
+/// Client dùng chung cho các lệnh gọi API nhỏ (đọc release/sha/version):
+/// giữ connection pool thay vì dựng TLS mới mỗi lần gọi.
+pub(crate) fn api_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
+/// Client tải file lớn: không đặt tổng timeout (deadline riêng ở `download_file`).
+pub(crate) fn download_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
 
 pub fn binary_name() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -63,6 +94,15 @@ pub(crate) async fn verify_and_extract_exe(
         let _ = std::fs::remove_file(zip_path);
         return Err(e).context("File vừa tải không khớp SHA-256");
     }
+    // Giải nén đồng bộ (ffmpeg ~114MB) phải chạy ở blocking pool, không chặn worker của tokio.
+    let zip_path = zip_path.to_path_buf();
+    let exe_name = exe_name.to_string();
+    tokio::task::spawn_blocking(move || extract_exe_sync(&zip_path, &exe_name))
+        .await
+        .context("Luồng giải nén bị huỷ")?
+}
+
+fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
     let file = std::fs::File::open(zip_path)
         .with_context(|| format!("Không mở được {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
@@ -111,10 +151,7 @@ pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
         UpdateChannel::Stable => API_LATEST,
         UpdateChannel::Nightly => API_NIGHTLY,
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client = api_client();
     let resp = client
         .get(api)
         .send()
@@ -188,10 +225,7 @@ pub async fn download_file(
     total_timeout: std::time::Duration,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<u64> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let client = download_client();
     let mut resp = client
         .get(url)
         .send()

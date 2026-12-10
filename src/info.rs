@@ -162,6 +162,12 @@ fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
 pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
+    // Dùng chung ngân sách tiến trình với các phiên tải (xem download.rs).
+    let _permit = crate::download::process_slots()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("Không dành được ô chạy tiến trình"))?;
     let mut cmd = Command::new(ytdlp);
     // `--flat-playlist` chỉ liệt kê video của playlist mà không trích xuất chi tiết.
     // Với một video đơn, yt-dlp vẫn trả về đầy đủ danh sách định dạng.

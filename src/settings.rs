@@ -470,6 +470,9 @@ pub struct Settings {
     pub js_runtime: JsRuntimeChoice,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    /// Mốc (giây epoch) lần tự kiểm tra yt-dlp gần nhất — throttle việc hỏi GitHub mỗi lần mở app.
+    #[serde(default)]
+    pub last_update_check_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
