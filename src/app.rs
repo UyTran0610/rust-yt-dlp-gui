@@ -1,7 +1,7 @@
 //! Giao diện người dùng (egui): nhập URL, xem thẻ video, tải về, quản lý file
 //! đã tải, cài đặt công cụ.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,10 @@ const MAX_THUMB_CACHE_ENTRIES: usize = 500;
 /// Trần dung lượng cho bộ đệm thumbnail: đếm theo byte, không chỉ số ảnh,
 /// để 500 ảnh lớn không phình thành hàng GB RAM.
 const MAX_THUMB_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// URL thumbnail lỗi chỉ bị chặn thử lại trong khoảng này (mạng rớt thoáng qua không chặn vĩnh viễn).
+const THUMB_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+/// Kết quả `is_file` của dòng lịch sử được giữ trong khoảng này thay vì chạm đĩa mỗi khung hình.
+const HISTORY_EXISTS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Số video trong playlist được lấy thông tin chi tiết trong một đợt.
 /// Kênh lớn có hàng nghìn video: không dò từng video (mỗi lần gọi yt-dlp
 /// tốn hàng giây), phần vượt sẽ báo lỗi rõ ràng thay vì treo đợt lấy tin.
@@ -145,7 +149,50 @@ fn apply_motion(style: &mut egui::Style, reduce: bool) {
     style.visuals.text_cursor.blink = !reduce;
 }
 
-type ThumbCache = Arc<Mutex<HashMap<String, Arc<[u8]>>>>;
+/// Cache thumbnail kèm thứ tự dùng gần nhất: ảnh đang hiện được chạm tới
+/// khi vẽ nên không bị trim đá ra trước ảnh ít dùng hơn.
+#[derive(Default)]
+struct ThumbCacheInner {
+    map: HashMap<String, Arc<[u8]>>,
+    /// Đầu hàng đợi là ảnh dùng ít gần nhất.
+    order: VecDeque<String>,
+}
+
+impl ThumbCacheInner {
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn contains_key(&self, url: &str) -> bool {
+        self.map.contains_key(url)
+    }
+
+    fn get_touch(&mut self, url: &str) -> Option<Arc<[u8]>> {
+        let bytes = self.map.get(url)?.clone();
+        if let Some(pos) = self.order.iter().position(|u| u == url) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(url.to_string());
+        Some(bytes)
+    }
+
+    fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
+        if self.map.contains_key(&url) {
+            if let Some(pos) = self.order.iter().position(|u| *u == url) {
+                self.order.remove(pos);
+            }
+        }
+        self.order.push_back(url.clone());
+        self.map.insert(url, bytes);
+    }
+
+    fn remove(&mut self, url: &str) {
+        self.order.retain(|u| u != url);
+        self.map.remove(url);
+    }
+}
+
+type ThumbCache = Arc<Mutex<ThumbCacheInner>>;
 
 /// Bảng màu của giao diện (sáng hoặc tối).
 #[derive(Clone, Copy)]
@@ -614,8 +661,11 @@ pub struct App {
     egui_ctx: egui::Context,
     /// URL thumbnail đang tải (chặn spawn trùng/rải rác mỗi frame).
     thumb_inflight: Arc<Mutex<HashSet<String>>>,
-    /// URL thumbnail tải lỗi trong phiên này — không thử lại vô hạn mỗi frame.
-    thumb_failed: Arc<Mutex<HashSet<String>>>,
+    /// URL thumbnail tải lỗi kèm mốc lỗi — không thử lại vô hạn mỗi frame,
+    /// nhưng hết `THUMB_FAILURE_COOLDOWN` thì được thử lại.
+    thumb_failed: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Kết quả `is_file` gần nhất của từng dòng lịch sử kèm mốc kiểm tra.
+    history_exists: Arc<Mutex<HashMap<PathBuf, (bool, std::time::Instant)>>>,
     /// Tăng mỗi lần history thay đổi; khoá của bộ lọc tìm kiếm đã tính.
     history_generation: u64,
     history_filter_cache: Option<(String, u64, Vec<usize>)>,
@@ -753,7 +803,7 @@ impl App {
             mode: FormatMode::Video,
             cards: Arc::new(Mutex::new(Vec::new())),
             tools: Arc::new(Mutex::new(ToolState::default())),
-            thumbs: Arc::new(Mutex::new(HashMap::new())),
+            thumbs: Arc::new(Mutex::new(ThumbCacheInner::default())),
             manager,
             show_settings: false,
             fetching: Arc::new(AtomicBool::new(false)),
@@ -779,7 +829,8 @@ impl App {
             pending_codec_refresh: None,
             egui_ctx: cc.egui_ctx.clone(),
             thumb_inflight: Arc::new(Mutex::new(HashSet::new())),
-            thumb_failed: Arc::new(Mutex::new(HashSet::new())),
+            thumb_failed: Arc::new(Mutex::new(HashMap::new())),
+            history_exists: Arc::new(Mutex::new(HashMap::new())),
             history_generation: 0,
             history_filter_cache: None,
             finished_pending_since: None,
@@ -1241,7 +1292,12 @@ impl App {
         if self.thumbs.lock().map(|t| t.contains_key(url)).unwrap_or(false) {
             return;
         }
-        if self.thumb_failed.lock().map(|s| s.contains(url)).unwrap_or(false) {
+        let retry = self
+            .thumb_failed
+            .lock()
+            .map(|mut s| thumb_retry_due(&mut s, url, std::time::Instant::now()))
+            .unwrap_or(false);
+        if !retry {
             return;
         }
         {
@@ -1260,15 +1316,26 @@ impl App {
         let url = url.to_string();
         self.rt.spawn(async move {
             let ok = cache_thumbnail(&client, &thumbs, url.clone(), Some(ctx)).await;
-            if !ok {
-                if let Ok(mut s) = failed.lock() {
-                    s.insert(url.clone());
+            if let Ok(mut s) = failed.lock() {
+                if ok {
+                    s.remove(&url);
+                } else {
+                    s.insert(url.clone(), std::time::Instant::now());
                 }
             }
             if let Ok(mut s) = inflight.lock() {
                 s.remove(&url);
             }
         });
+    }
+
+    /// File lịch sử còn trên đĩa không — dùng cache TTL thay vì `is_file()`
+    /// mỗi khung hình (ổ ngoài ngủ/ổ mạng sẽ làm khựng giao diện).
+    fn history_file_exists(&self, path: &Path) -> bool {
+        let Ok(mut cache) = self.history_exists.lock() else {
+            return path.is_file();
+        };
+        cached_file_exists(&mut cache, path, std::time::Instant::now(), HISTORY_EXISTS_TTL)
     }
 
     /// Lưu cài đặt; lỗi phải báo cho người dùng thay vì nuốt im lặng
@@ -1390,21 +1457,18 @@ impl App {
                 return;
             };
             let manager = &self.manager;
+            let ids: Vec<String> = cards.iter().filter_map(|c| c.job.clone()).collect();
+            let statuses = manager.statuses(&ids);
             let mut kept: Vec<Arc<Card>> = Vec::new();
             let mut forget_ids: Vec<String> = Vec::new();
             let mut thumb_urls: Vec<String> = Vec::new();
             let mut removed_uids: Vec<u64> = Vec::new();
             for card in cards.drain(..) {
                 let active = match &card.job {
-                    Some(id) => manager
-                        .find(id)
-                        .map(|j| {
-                            matches!(
-                                j.status,
-                                JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
-                            )
-                        })
-                        .unwrap_or(false),
+                    Some(id) => matches!(
+                        statuses.get(id),
+                        Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging)
+                    ),
                     None => false,
                 };
                 if active {
@@ -1907,10 +1971,16 @@ impl App {
             let Ok(cards) = self.cards.lock() else {
                 return;
             };
+            let ids: Vec<String> = cards.iter().filter_map(|c| c.job.clone()).collect();
+            let statuses = self.manager.statuses(&ids);
             cards
                 .iter()
                 .filter(|c| {
-                    c.state == CardState::Ready && c.chosen && card_needs_download(c, &self.manager)
+                    c.state == CardState::Ready
+                        && c.chosen
+                        && status_needs_download(
+                            c.job.as_ref().and_then(|id| statuses.get(id).copied()),
+                        )
                 })
                 .map(|c| (c.url.clone(), c.title.clone(), c.selected.clone()))
                 .collect()
@@ -2380,13 +2450,7 @@ impl App {
 
         // Tự lấy thông tin khi dán link: phát hiện phần vừa thêm vào có dạng URL.
         if self.url_input != self.last_url_input {
-            let added = if self.url_input.starts_with(&self.last_url_input) {
-                self.url_input[self.last_url_input.len()..].to_string()
-            } else if self.last_url_input.starts_with(&self.url_input) {
-                String::new()
-            } else {
-                self.url_input.clone()
-            };
+            let added = inserted_middle(&self.last_url_input, &self.url_input);
             self.last_url_input = self.url_input.clone();
             // Chỉ coi là "dán" khi phần thêm vào đủ dài và có dạng URL — tránh
             // bắt khi người dùng gõ tay từng ký tự.
@@ -2656,8 +2720,10 @@ impl App {
         });
         self.ctx_menu_open = menu_open;
 
-        // Ctrl+A: bôi đen toàn bộ (egui không tự xử lý phím này).
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
+        // Ctrl+A: bôi đen toàn bộ (egui không tự xử lý phím này). Chỉ khi
+        // chính ô URL đang có focus — ngược lại sẽ cướp phím của ô khác.
+        let url_focused = ui.memory(|m| m.focused() == Some(edit_state_id));
+        if url_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::A)) {
             clipboard::select_all(&self.url_input, &edit_state_id, ui.ctx());
         }
     }
@@ -2738,19 +2804,32 @@ impl App {
                 let show_checkbox = cards.len() > 1;
                 let mut actions = CardActions::default();
 
+                // Dọn chiều cao của thẻ đã biến mất qua đường khác (ví dụ
+                // thẻ playlist bị thay bằng các thẻ con trong task nền).
+                if self.card_heights.len() > cards.len() {
+                    let alive: HashSet<u64> = cards.iter().map(|c| c.uid).collect();
+                    self.card_heights.retain(|uid, _| alive.contains(uid));
+                }
+
                 for (idx, card) in cards.iter().enumerate() {
                     // Thẻ ngoài vùng nhìn (+mép đệm) chỉ giữ chỗ bằng chiều
                     // cao đã đo lần trước: danh sách 500 thẻ không tốn công
                     // dựng toàn bộ mỗi khung hình.
+                    // `est` là tổng độ dời con trỏ của một thẻ đã vẽ (kể cả
+                    // khoảng đệm giữa các widget), không phải chiều cao khung.
                     let est = self.card_heights.get(&card.uid).copied().unwrap_or(150.0);
                     let top = ui.cursor().min.y;
                     let block = Rect::from_min_size(
                         pos2(ui.cursor().min.x, top),
-                        Vec2::new(ui.available_width(), est + CARD_RISE),
+                        Vec2::new(ui.available_width(), est),
                     );
                     if !block.intersects(ui.clip_rect().expand(600.0)) {
+                        // Trừ một khoảng đệm: allocate tự cộng thêm vào sau widget.
                         ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), est + CARD_RISE),
+                            Vec2::new(
+                                ui.available_width(),
+                                (est - ui.spacing().item_spacing.y).max(1.0),
+                            ),
                             egui::Sense::hover(),
                         );
                         continue;
@@ -2770,7 +2849,9 @@ impl App {
                         self.render_card(ui, idx, card, show_checkbox, pal, jobs, &mut actions);
                     });
                     ui.add_space(CARD_RISE - rise);
-                    let measured = (ui.cursor().max.y - top - CARD_RISE).max(1.0);
+                    // Phải dùng min.y: max.y của con trỏ TopDown là vô cực.
+                    let measured = (ui.cursor().min.y - top).max(1.0);
+                    debug_assert!(measured.is_finite());
                     self.card_heights.insert(card.uid, measured);
                 }
 
@@ -3037,7 +3118,7 @@ impl App {
                         .thumbs
                         .lock()
                         .ok()
-                        .and_then(|t| t.get(&thumb_key).cloned());
+                        .and_then(|mut t| t.get_touch(&thumb_key));
                     match bytes {
                         Some(bytes) => {
                             let uri = thumb_uri(&thumb_key);
@@ -3495,11 +3576,7 @@ impl App {
                 indices
             }
         };
-        let matches: Vec<&DownloadedItem> = indices
-            .iter()
-            .map(|&i| &self.history.items[i])
-            .collect();
-        if matches.is_empty() {
+        if indices.is_empty() {
             ui.label(
                 RichText::new("Không tìm thấy file nào")
                     .size(SIZE_SECONDARY)
@@ -3513,8 +3590,9 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("history_scroll")
             .auto_shrink([false, false])
-            .show_rows(ui, HISTORY_ROW_HEIGHT, matches.len(), |ui, rows| {
-                for item in &matches[rows] {
+            .show_rows(ui, HISTORY_ROW_HEIGHT, indices.len(), |ui, rows| {
+                for &idx in &indices[rows] {
+                    let item = &self.history.items[idx];
                     ui.push_id(("downloaded", &item.path), |ui| {
                         self.history_row(ui, item, now, &pal, &mut action);
                     });
@@ -3577,14 +3655,14 @@ impl App {
         );
         let ui = &mut row;
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-        let exists = item.path.is_file();
+        let exists = self.history_file_exists(&item.path);
 
         ui.horizontal(|ui| {
             let bytes = self
                 .thumbs
                 .lock()
                 .ok()
-                .and_then(|t| t.get(&item.thumbnail).cloned());
+                .and_then(|mut t| t.get_touch(&item.thumbnail));
             match bytes {
                 Some(bytes) => {
                     let uri = thumb_uri(&item.thumbnail);
@@ -4405,6 +4483,9 @@ impl App {
             );
             if let Some(c) = new_channel {
                 self.settings.update_channel = c;
+                // Ép kiểm tra kênh mới ngay: nếu không, chặn 24 giờ trong
+                // resolve_tools giữ nguyên trạng thái cập nhật của kênh cũ.
+                self.settings.last_update_check_at = 0;
                 d.changed = true;
                 d.tools_changed = true;
             }
@@ -4594,6 +4675,33 @@ impl eframe::App for App {
         }
     }
 
+    /// Đóng app: lưu cài đặt còn treo trong ô nhập đang focus (chưa kịp
+    /// `lost_focus`) và huỷ phiên tải đang chạy. `cancel` giết cả cây tiến
+    /// trình nên `ffmpeg` con khi ghép file không thành mồ côi.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.fetch_cancel.store(true, Ordering::Relaxed);
+        let active_ids: Vec<String> = self
+            .manager
+            .jobs
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|j| {
+                        matches!(
+                            j.status,
+                            JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
+                        )
+                    })
+                    .map(|j| j.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in &active_ids {
+            self.manager.cancel(id);
+        }
+        self.save_settings();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Ảnh chụp dùng chung cho cả khung hình: tránh clone + quét job lặp theo từng thẻ.
         let cards_snapshot: Vec<Arc<Card>> = self
@@ -4707,7 +4815,15 @@ impl eframe::App for App {
         if self.clear_confirm {
             let remove_count = cards_snapshot
                 .iter()
-                .filter(|c| !card_is_active(c, &self.manager))
+                .filter(|c| {
+                    !matches!(
+                        c.job
+                            .as_ref()
+                            .and_then(|id| jobs_snapshot.get(id))
+                            .map(|j| j.status),
+                        Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging)
+                    )
+                })
                 .count();
             let mut window_open = true;
             let mut close = false;
@@ -5898,15 +6014,28 @@ where
             None => break,
         }
     }
-    while let Some(res) = set.join_next().await {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if let Ok(value) = res {
-            out.push(value);
-        }
-        if let Some(item) = iter.next() {
-            set.spawn(make(item));
+    // Chờ theo nhịp ngắn để thấy cờ huỷ ngay cả khi mọi task đang treo
+    // (task kẹt mạng giữ đợt fetch tới timeout 120 giây nếu chỉ chờ join_next).
+    while !set.is_empty() {
+        tokio::select! {
+            res = set.join_next() => {
+                if let Some(Ok(value)) = res {
+                    out.push(value);
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    set.abort_all();
+                    break;
+                }
+                if let Some(item) = iter.next() {
+                    set.spawn(make(item));
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    set.abort_all();
+                    break;
+                }
+            }
         }
     }
     out
@@ -6003,24 +6132,59 @@ fn should_offer_playlist(url: &str, mode: PlaylistMode) -> bool {
 /// URL thumbnail do nguồn bên ngoài cấp: đọc theo chunk và bỏ nếu quá 5 MB,
 /// không nạp toàn bộ thân trả lời vào RAM.
 /// Giới hạn số ảnh trong bộ nhớ đệm thumbnail. Vượt quá thì bỏ bớt
-/// (ảnh nào cũng tải lại được khi cần) thay vì phình mãi theo phiên.
+/// ảnh dùng ít nhất trước (ảnh nào cũng tải lại được khi cần).
 fn trim_thumb_cache(
-    cache: &mut HashMap<String, Arc<[u8]>>,
+    cache: &mut ThumbCacheInner,
     cap_entries: usize,
     cap_bytes: usize,
 ) -> Vec<String> {
-    let mut total: usize = cache.values().map(|b| b.len()).sum();
+    let mut total: usize = cache.map.values().map(|b| b.len()).sum();
     let mut evicted = Vec::new();
     while cache.len() > cap_entries || total > cap_bytes {
-        let Some(key) = cache.keys().next().cloned() else {
+        let Some(key) = cache.order.pop_front() else {
             break;
         };
-        if let Some(v) = cache.remove(&key) {
+        if let Some(v) = cache.map.remove(&key) {
             total -= v.len();
             evicted.push(key);
         }
     }
     evicted
+}
+
+/// URL này tới lượt thử tải thumbnail lại chưa: chưa lỗi bao giờ hoặc đã
+/// hết thời gian chờ. Mục hết chờ bị gỡ khỏi danh sách lỗi luôn.
+fn thumb_retry_due(
+    failed: &mut HashMap<String, std::time::Instant>,
+    url: &str,
+    now: std::time::Instant,
+) -> bool {
+    match failed.get(url) {
+        None => true,
+        Some(at) if now.duration_since(*at) < THUMB_FAILURE_COOLDOWN => false,
+        Some(_) => {
+            failed.remove(url);
+            true
+        }
+    }
+}
+
+/// Kết quả `is_file` có cache theo TTL: trong TTL không chạm đĩa, hết TTL
+/// kiểm tra lại và ghi đè.
+fn cached_file_exists(
+    cache: &mut HashMap<PathBuf, (bool, std::time::Instant)>,
+    path: &Path,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> bool {
+    if let Some((exists, at)) = cache.get(path) {
+        if now.duration_since(*at) < ttl {
+            return *exists;
+        }
+    }
+    let exists = path.is_file();
+    cache.insert(path.to_path_buf(), (exists, now));
+    exists
 }
 
 /// Thu nhỏ thumbnail về bề rộng hiển thị (gấp đôi 120px cho màn DPI cao) trước khi cache:
@@ -6166,29 +6330,6 @@ fn peek_finished(
     finished
 }
 
-/// Job của thẻ còn đang chạy không (đang chờ / đang tải / đang ghép).
-fn card_is_active(card: &Card, manager: &JobManager) -> bool {
-    card.job
-        .as_ref()
-        .and_then(|id| manager.status_of(id))
-        .map(|status| {
-            matches!(
-                status,
-                JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
-            )
-        })
-        .unwrap_or(false)
-}
-
-/// Thẻ này còn cần tải không: chưa từ tải, hoặc tải lỗi (để thử lại).
-/// Job đã xong thì không tải lại — tránh tải trùng thứ đã có.
-fn card_needs_download(card: &Card, manager: &JobManager) -> bool {
-    let Some(id) = card.job.as_ref() else {
-        return true;
-    };
-    status_needs_download(manager.status_of(id))
-}
-
 /// Job này còn cần tải lại không.
 ///
 /// `None` = không còn job nào (thẻ chưa tải, hoặc job đã bị xoá) → tải được.
@@ -6260,6 +6401,31 @@ fn parse_urls(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Phần văn bản vừa được thêm vào `new` so với `old`, tính theo tiền tố/
+/// hậu tố chung dài nhất. Xoá ký tự ở bất cứ đâu cho phần thêm rỗng — khác
+/// cách so `starts_with` cũ, vốn biến một lần sửa ở giữa thành "dán toàn bộ".
+fn inserted_middle<'a>(old: &str, new: &'a str) -> &'a str {
+    let old_b = old.as_bytes();
+    let new_b = new.as_bytes();
+    let mut prefix = 0;
+    while prefix < old_b.len().min(new_b.len())
+        && old_b[prefix] == new_b[prefix]
+        && new.is_char_boundary(prefix + 1)
+        && old.is_char_boundary(prefix + 1)
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (old_b.len() - prefix).min(new_b.len() - prefix)
+        && old_b[old_b.len() - 1 - suffix] == new_b[new_b.len() - 1 - suffix]
+        && new.is_char_boundary(new_b.len() - suffix - 1)
+        && old.is_char_boundary(old_b.len() - suffix - 1)
+    {
+        suffix += 1;
+    }
+    &new[prefix..new_b.len() - suffix]
 }
 
 /// Chuẩn hoá một mảnh nhập thành URL dùng được, hoặc None nếu không phải URL.
@@ -7039,7 +7205,7 @@ mod tests {
 
     #[test]
     fn thumb_cache_trim_evicts_down_to_cap() {
-        let mut cache: HashMap<String, Arc<[u8]>> = HashMap::new();
+        let mut cache = ThumbCacheInner::default();
         for i in 0..5 {
             cache.insert(format!("u{i}"), Arc::from(vec![1u8].into_boxed_slice()));
         }
@@ -7055,7 +7221,7 @@ mod tests {
             );
         }
         trim_thumb_cache(&mut cache, 10, 15);
-        assert!(cache.values().map(|b| b.len()).sum::<usize>() <= 15);
+        assert!(cache.map.values().map(|b| b.len()).sum::<usize>() <= 15);
     }
 
     #[test]
@@ -7096,5 +7262,109 @@ mod tests {
         assert!(!status_needs_download(Some(JobStatus::Downloading)));
         assert!(!status_needs_download(Some(JobStatus::Merging)));
         assert!(!status_needs_download(Some(JobStatus::Done)));
+    }
+
+    #[test]
+    fn inserted_middle_only_returns_added_text() {
+        // Thêm vào cuối (dán link mới xuống dòng dưới).
+        assert_eq!(
+            inserted_middle("https://a.com/1", "https://a.com/1\nhttps://b.com/2"),
+            "\nhttps://b.com/2"
+        );
+        // Xoá ký tự đầu / xoá ở giữa / xoá dòng đầu: không có phần thêm.
+        assert_eq!(inserted_middle("https://a.com/1", "ttps://a.com/1"), "");
+        assert_eq!(inserted_middle("https://a.com/xyz", "https://a.com/xz"), "");
+        assert_eq!(
+            inserted_middle("https://a.com/1\nhttps://b.com/2", "https://b.com/2"),
+            ""
+        );
+        // Gõ thêm một ký tự ở giữa: phần thêm chỉ là ký tự đó.
+        assert_eq!(inserted_middle("https://a.com/x", "https://a.com/xy"), "y");
+        // Dán URL thay vùng chọn ở giữa: phần thêm là chính URL đã dán.
+        assert_eq!(
+            inserted_middle("abc XYZ def", "abc https://b.com/2 def"),
+            "https://b.com/2"
+        );
+        // Chữ đa byte: dán URL sau chữ tiếng Việt vẫn nhận ra URL.
+        assert!(inserted_middle("tiếng ", "tiếng https://b.com/2").contains("://"));
+        // Xoá ký tự thường sau chữ đa byte: không panic, không thành URL.
+        assert!(inserted_middle("aếx", "aế").len() < 8);
+    }
+
+    #[tokio::test]
+    async fn concurrency_cancel_aborts_stuck_tasks() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            flip.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let out = run_with_concurrency(vec!["x".to_string()], 1, &cancel, |_| async move {
+            std::future::pending::<()>().await;
+            "x".to_string()
+        })
+        .await;
+        assert!(out.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "huỷ phải cắt task treo ngay, không chờ nó xong"
+        );
+    }
+
+    #[test]
+    fn thumb_cache_evicts_least_recently_used() {
+        let mut cache = ThumbCacheInner::default();
+        for i in 0..5 {
+            cache.insert(format!("u{i}"), Arc::from(vec![1u8].into_boxed_slice()));
+        }
+        // Ảnh đang hiện được chạm tới → không bị đá ra đầu tiên.
+        assert!(cache.get_touch("u0").is_some());
+        trim_thumb_cache(&mut cache, 2, usize::MAX);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("u0"));
+        assert!(cache.contains_key("u4"));
+        assert!(!cache.contains_key("u1"));
+    }
+
+    #[test]
+    fn thumb_failure_retry_due_after_cooldown() {
+        let mut failed: HashMap<String, std::time::Instant> = HashMap::new();
+        let now = std::time::Instant::now();
+        // Chưa từng lỗi → được thử.
+        assert!(thumb_retry_due(&mut failed, "u", now));
+        failed.insert("u".to_string(), now);
+        // Mới lỗi → chưa thử lại.
+        assert!(!thumb_retry_due(&mut failed, "u", now));
+        // Hết thời gian chờ → được thử lại và được gỡ khỏi danh sách lỗi.
+        let later = now + std::time::Duration::from_secs(61);
+        assert!(thumb_retry_due(&mut failed, "u", later));
+        assert!(!failed.contains_key("u"));
+    }
+
+    #[test]
+    fn cached_file_exists_respects_ttl() {
+        use std::time::{Duration, Instant};
+        let path = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-exists-{}-{}.txt",
+            std::process::id(),
+            stable_hash("cached_file_exists_respects_ttl")
+        ));
+        std::fs::write(&path, b"x").unwrap();
+        let mut cache: HashMap<PathBuf, (bool, Instant)> = HashMap::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(10);
+        assert!(cached_file_exists(&mut cache, &path, now, ttl));
+        std::fs::remove_file(&path).unwrap();
+        // Trong TTL: dùng kết quả cũ, không chạm đĩa.
+        assert!(cached_file_exists(&mut cache, &path, now, ttl));
+        // Hết TTL: kiểm tra lại và cập nhật.
+        assert!(!cached_file_exists(
+            &mut cache,
+            &path,
+            now + Duration::from_secs(11),
+            ttl
+        ));
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -456,6 +456,24 @@ impl JobManager {
             .and_then(|jobs| jobs.iter().find(|j| j.id == id).map(|j| j.status))
     }
 
+    /// Trạng thái của nhiều job trong một lần khoá (thay vì khoá lặp theo
+    /// từng thẻ khi liệt kê hàng loạt).
+    pub fn statuses(&self, ids: &[String]) -> HashMap<String, JobStatus> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let wanted: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        self.jobs
+            .lock()
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|j| wanted.contains(j.id.as_str()))
+                    .map(|j| (j.id.clone(), j.status))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Quên một job đã kết thúc (Done/Error/Cancelled) để danh sách job không phình mãi.
     pub fn forget(&self, id: &str) {
         let terminal = match self.find(id) {
@@ -1913,6 +1931,34 @@ mod tests {
         });
         let job = manager.find(&id).expect("job không còn tồn tại");
         assert_eq!(job.options.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
+    }
+
+    #[test]
+    fn statuses_returns_only_requested_jobs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        let manager = JobManager::new(
+            Arc::new(rt),
+            ToolConfig {
+                ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: paths::session_tmp_dir().join("selftest-output"),
+            },
+        );
+        let id = manager.start(
+            "https://example.com/x".into(),
+            "video".into(),
+            FormatMode::Video,
+            None,
+        );
+        let map = manager.statuses(&[id.clone(), "khong-co-job".to_string()]);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&id));
+        assert!(manager.statuses(&[]).is_empty());
         let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
     }
 }
