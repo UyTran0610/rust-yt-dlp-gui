@@ -1,6 +1,6 @@
 //! Phát hiện và cài đặt ffmpeg (cần cho việc ghép video và chuyển sang MP3).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 use crate::paths;
@@ -11,6 +11,11 @@ const WINDOWS_BUILD_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-relea
 
 /// Trang trả về số phiên bản của bản dựng release mới nhất (văn bản thuần, ví dụ "7.1.1").
 const RELEASE_VERSION_URL: &str = "https://www.gyan.dev/ffmpeg/builds/release-version";
+
+/// Nguồn dự phòng trên GitHub khi gyan.dev không phục vụ (ví dụ trả 503 toàn máy chủ).
+#[cfg(target_os = "windows")]
+const GITHUB_RELEASE_API: &str =
+    "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest";
 
 /// Kích thước tải xuống (dùng để hiển thị cho người dùng).
 pub const WINDOWS_BUILD_SIZE_MB: u64 = 114;
@@ -47,13 +52,18 @@ pub async fn version(path: &Path) -> Result<String> {
 
 /// Phiên bản ffmpeg mới nhất của bản dựng dùng để cài (ví dụ "7.1.1").
 pub async fn latest_version() -> Result<String> {
-    let text = crate::ytdlp::api_client()
+    let resp = crate::ytdlp::api_client()
         .get(RELEASE_VERSION_URL)
         .send()
         .await
-        .context("Không kết nối được máy chủ ffmpeg")?
-        .error_for_status()
-        .context("Máy chủ ffmpeg trả về lỗi")?
+        .context("Không kết nối được máy chủ ffmpeg")?;
+    // Nêu mã trạng thái: gyan.dev hay trả 503 khi quá tải, nói chung chung
+    // khiến người dùng tưởng máy chủ thiếu dữ liệu.
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Máy chủ ffmpeg trả {status} khi lấy phiên bản mới nhất");
+    }
+    let text = resp
         .text()
         .await
         .context("Dữ liệu phiên bản ffmpeg không hợp lệ")?;
@@ -104,13 +114,16 @@ pub fn short_version(raw: &str) -> String {
 
 /// Lấy SHA-256 của bản dựng từ API text của gyan.dev (`<url>.sha256`).
 async fn fetch_sha256(url: &str) -> Result<String> {
-    let text = crate::ytdlp::api_client()
+    let resp = crate::ytdlp::api_client()
         .get(url)
         .send()
         .await
-        .context("Không kết nối được máy chủ ffmpeg")?
-        .error_for_status()
-        .context("Máy chủ ffmpeg không trả SHA-256")?
+        .context("Không kết nối được máy chủ ffmpeg")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Máy chủ ffmpeg trả {status} khi lấy SHA-256");
+    }
+    let text = resp
         .text()
         .await
         .context("Dữ liệu SHA-256 ffmpeg không hợp lệ")?;
@@ -141,36 +154,160 @@ pub async fn install_latest(
 
     #[cfg(target_os = "windows")]
     {
-        let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
-        // Lấy hash TRƯỚC khi tải: hash phải là của đúng bản mirror đang phục vụ,
-        // lấy sau khi tải thì mirror đổi bản là không phát hiện được. Lỗi lấy
-        // hash phải dừng ngay, không tải 114 MB rồi mới vứt đi.
-        let digest = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await?;
-        crate::ytdlp::download_file(
-            WINDOWS_BUILD_URL,
-            &zip_path,
-            300 * 1024 * 1024,
-            std::time::Duration::from_secs(900),
-            progress,
-        )
-        .await
-        .context("Tải bản dựng ffmpeg thất bại")?;
-        let target = managed_path();
-        let tmp_target =
-            crate::ytdlp::verify_and_extract_exe(&zip_path, &digest, binary_name()).await?;
-        // Chạy thử từ file tạm trước khi thay bản đang dùng.
-        if let Err(e) = version(&tmp_target).await {
-            let _ = std::fs::remove_file(&tmp_target);
-            return Err(e).context("File ffmpeg vừa tải không chạy được");
+        match install_from_gyan(progress).await {
+            Ok(()) => Ok(()),
+            Err(primary) => install_from_github(progress).await.map_err(|fallback| {
+                anyhow!(
+                    "Cài ffmpeg thất bại từ cả hai nguồn — gyan.dev: {primary:#}; GitHub: {fallback:#}"
+                )
+            }),
         }
-        crate::ytdlp::replace_file(&tmp_target, &target)?;
-        Ok(())
     }
+}
+
+/// Chọn asset LGPL tĩnh của nhánh phát hành mới nhất trong release dự phòng.
+fn pick_fallback_asset(assets: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let mut best: Option<(&serde_json::Value, Vec<u64>)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("ffmpeg-n") else {
+            continue;
+        };
+        let Some((ver, tail)) = rest.split_once("-latest-win64-lgpl-") else {
+            continue;
+        };
+        // Hậu tố phải khớp phiên bản nhánh (bản "-shared" đã bị mẫu tách trên loại).
+        if tail != format!("{ver}.zip") {
+            continue;
+        }
+        let ver = crate::download::version_numbers(ver);
+        if best.as_ref().is_none_or(|(_, best_ver)| ver > *best_ver) {
+            best = Some((asset, ver));
+        }
+    }
+    best.map(|(asset, _)| asset)
+}
+
+/// Asset ffmpeg dự phòng từ GitHub API: (url tải, dung lượng, digest SHA-256).
+/// Thiếu digest thì không cài, như yt-dlp/Deno.
+#[cfg(target_os = "windows")]
+async fn github_asset() -> Result<(String, u64, String)> {
+    let resp = crate::ytdlp::api_client()
+        .get(GITHUB_RELEASE_API)
+        .send()
+        .await
+        .context("Không kết nối được GitHub")?
+        .error_for_status()
+        .context("GitHub trả về lỗi khi tải thông tin release ffmpeg")?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .context("Dữ liệu release ffmpeg không hợp lệ")?;
+    let assets = json
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let asset = pick_fallback_asset(&assets)
+        .ok_or_else(|| anyhow!("Không tìm thấy bản ffmpeg LGPL cho Windows trong release dự phòng"))?;
+    let name = asset
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or_default();
+    let url = asset
+        .get("browser_download_url")
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| anyhow!("Release ffmpeg dự phòng thiếu đường dẫn tải {name}"))?
+        .to_string();
+    let digest = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.trim().is_empty())
+        .ok_or_else(|| anyhow!("Release ffmpeg dự phòng thiếu digest SHA-256 cho {name}"))?
+        .to_string();
+    let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok((url, size, digest))
+}
+
+#[cfg(target_os = "windows")]
+async fn install_from_gyan(
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+) -> Result<()> {
+    // Lấy hash TRƯỚC khi tải: hash phải là của đúng bản mirror đang phục vụ,
+    // lấy sau khi tải thì mirror đổi bản là không phát hiện được. Lỗi lấy
+    // hash phải dừng ngay, không tải 114 MB rồi mới vứt đi.
+    let digest = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await?;
+    download_and_install(WINDOWS_BUILD_URL, &digest, 300 * 1024 * 1024, progress).await
+}
+
+#[cfg(target_os = "windows")]
+async fn install_from_github(
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+) -> Result<()> {
+    let (url, size, digest) = github_asset().await?;
+    // Trần cao hơn dung lượng GitHub báo một chút, như đường yt-dlp.
+    let max_bytes = if size > 0 {
+        size + size / 10
+    } else {
+        300 * 1024 * 1024
+    };
+    download_and_install(&url, &digest, max_bytes, progress).await
+}
+
+/// Tải zip theo digest đã lấy trước, kiểm SHA-256, chạy thử rồi mới thay bản đang dùng.
+#[cfg(target_os = "windows")]
+async fn download_and_install(
+    url: &str,
+    digest: &str,
+    max_bytes: u64,
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+) -> Result<()> {
+    let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
+    crate::ytdlp::download_file(
+        url,
+        &zip_path,
+        max_bytes,
+        std::time::Duration::from_secs(900),
+        progress,
+    )
+    .await
+    .with_context(|| format!("Tải bản dựng ffmpeg từ {url} thất bại"))?;
+    let target = managed_path();
+    let tmp_target = crate::ytdlp::verify_and_extract_exe(&zip_path, digest, binary_name()).await?;
+    // Chạy thử từ file tạm trước khi thay bản đang dùng.
+    if let Err(e) = version(&tmp_target).await {
+        let _ = std::fs::remove_file(&tmp_target);
+        return Err(e).context("File ffmpeg vừa tải không chạy được");
+    }
+    crate::ytdlp::replace_file(&tmp_target, &target)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_fallback_asset_chooses_newest_versioned_lgpl_zip() {
+        let asset = |name: &str| serde_json::json!({ "name": name });
+        let assets = vec![
+            asset("ffmpeg-master-latest-win64-lgpl.zip"),
+            asset("ffmpeg-n8.1-latest-win64-lgpl-8.1.zip"),
+            asset("ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"),
+            asset("ffmpeg-n9.1-latest-win64-gpl-9.1.zip"),
+            asset("ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"),
+            asset("checksums.sha256"),
+        ];
+        let picked = pick_fallback_asset(&assets).unwrap();
+        assert_eq!(
+            picked.get("name").and_then(|n| n.as_str()),
+            Some("ffmpeg-n9.1-latest-win64-lgpl-9.1.zip")
+        );
+        assert!(pick_fallback_asset(&[asset("ffmpeg-master-latest-win64-lgpl.zip")]).is_none());
+    }
 
     #[test]
     fn short_version_simplifies_build_name() {

@@ -691,6 +691,12 @@ pub struct App {
     title_bar_focused: bool,
 }
 
+/// Có cần gửi (lại) theme cho thanh tiêu đề không: chỉ khi cửa sổ thật sự
+/// vừa được focus (`Some(true)`) và chưa gửi ở trạng thái này.
+fn title_bar_theme_due(focused: Option<bool>, synced_for_focus: bool) -> bool {
+    focused == Some(true) && !synced_for_focus
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -901,13 +907,19 @@ impl App {
     /// Windows thanh tiêu đề có thể vẫn sáng dù app đang ở nền tối. Gửi lại
     /// khi cửa sổ đã hiện, và mỗi lần cửa sổ được focus lại (Windows có thể trả
     /// thanh tiêu đề về màu hệ thống khi cài đặt hệ thống thay đổi).
+    ///
+    /// Chỉ gửi khi focus đã được biết (`Some`): lúc khởi động chưa có sự kiện
+    /// Focused nên egui báo `None`; mặc định coi như đã focus sẽ gửi lệnh lúc
+    /// cửa sổ còn chưa active và mất lượt khi focus thật đến.
     fn sync_title_bar(&mut self, ctx: &egui::Context) {
         if ctx.cumulative_frame_nr() < 2 {
             ctx.request_repaint();
             return;
         }
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
-        if focused && !self.title_bar_focused {
+        let Some(focused) = ctx.input(|i| i.viewport().focused) else {
+            return;
+        };
+        if title_bar_theme_due(Some(focused), self.title_bar_focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme {
                 ThemeMode::Light => egui::SystemTheme::Light,
                 ThemeMode::Dark => egui::SystemTheme::Dark,
@@ -6713,6 +6725,16 @@ fn stable_hash(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_bar_theme_due_waits_for_known_focus() {
+        // Lúc khởi động egui chưa biết focus (`None`): chưa gửi lệnh và chưa
+        // được đánh dấu đã đồng bộ, nếu không sẽ mất lượt gửi khi focus thật đến.
+        assert!(!title_bar_theme_due(None, false));
+        assert!(!title_bar_theme_due(Some(false), false));
+        assert!(title_bar_theme_due(Some(true), false));
+        assert!(!title_bar_theme_due(Some(true), true));
+    }
 
     #[test]
     fn parse_urls_splits_on_whitespace_and_comma() {
