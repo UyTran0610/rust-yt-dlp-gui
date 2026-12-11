@@ -506,20 +506,26 @@ impl SponsorBlockMode {
 }
 
 impl Settings {
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self> {
         Self::load_from(&paths::settings_file())
     }
 
-    fn load_from(path: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::default();
+    /// Giống `History::load_from`: chưa có file thì mặc định, lỗi đọc/hỏng thì
+    /// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
+    fn load_from(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(e) => return Err(e.into()),
         };
         match serde_json::from_str(&text) {
-            Ok(settings) => settings,
+            Ok(settings) => Ok(settings),
             Err(_) => {
                 // Giữ file hỏng làm .bak thay vì âm thầm xoá mọi cài đặt.
-                let _ = std::fs::rename(path, path.with_extension("json.bak"));
-                Self::default()
+                std::fs::rename(path, path.with_extension("json.bak"))?;
+                Ok(Self::default())
             }
         }
     }
@@ -656,13 +662,29 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, "{ hỏng").unwrap();
-        let loaded = Settings::load_from(&path);
+        let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.theme, ThemeMode::default());
         assert!(dir.join("settings.json.bak").is_file());
         assert!(!path.exists());
         loaded.save_to(&path).unwrap();
         assert!(path.is_file());
         assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_settings_file_is_error_not_default() {
+        // File "cài đặt" là thư mục → đọc lỗi: phải báo Err để app không ghi đè
+        // lên dữ liệu thật ở lần lưu sau, thay vì âm thầm dùng mặc định.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-unreadable-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(Settings::load_from(&path).is_err());
+        assert!(path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1196,12 +1196,16 @@ async fn move_to_output(
     if tokio::fs::rename(file, &dest).await.is_err() {
         // Khác ổ đĩa → sao chép theo khối để hủy kiểm tra được giữa chừng:
         // file vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
-        // Lỗi giữa chừng phải xoá file dở dang ở đích, không để lại file
-        // `.mp4` cụt tưởng là bản tải xong.
+        // Chép vào file tạm cùng thư mục đích trước rồi rename đè placeholder:
+        // tắt app giữa chừng không để lại file `.mp4` cụt ở tên cuối.
+        let tmp_dest = paths::unique_path(
+            &dest_dir,
+            &format!("{clean_name}.part-{}", std::process::id()),
+        );
         let copied = async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut src = tokio::fs::File::open(file).await?;
-            let mut dst = tokio::fs::File::create(&dest).await?;
+            let mut dst = tokio::fs::File::create(&tmp_dest).await?;
             let mut buf = vec![0u8; 1024 * 1024];
             loop {
                 if is_cancelled() {
@@ -1221,8 +1225,14 @@ async fn move_to_output(
         }
         .await;
         if let Err(e) = copied {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
             let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Không lưu được file: {e}"));
+        }
+        if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            let _ = tokio::fs::remove_file(&dest).await;
+            return Err("Không lưu được file: không thay được file tạm vào đích".into());
         }
         let _ = tokio::fs::remove_file(file).await;
     }

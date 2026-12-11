@@ -42,6 +42,9 @@ const MAX_INFO_PROBES: usize = 500;
 /// Trần số URL dò trong một đợt lấy thông tin (dán/import không giới hạn
 /// sẽ tạo hàng nghìn thẻ và dò hàng giờ).
 const MAX_PENDING_URLS: usize = 1000;
+/// Trần tổng số thẻ trong phiên: thẻ đã tải xong (đã vào lịch sử) tự dọn bớt
+/// thẻ cũ nhất khi vượt trần, giữ danh sách/công việc không phình vô hạn.
+const MAX_TOTAL_CARDS: usize = 2000;
 /// File danh sách URL quá cỡ này thì từ chối đọc (tránh treo UI khi đọc file lớn).
 const MAX_IMPORT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Thời lượng hiệu ứng chuẩn của egui (mở/đóng mục, trượt panel Cài đặt).
@@ -432,16 +435,17 @@ enum HistoryAction {
 }
 
 /// Các hành động thu thập trong lúc vẽ danh sách thẻ, áp dụng sau khi vẽ xong
-/// (tránh khoá lồng nhau).
+/// (tránh khoá lồng nhau). Thao tác theo thẻ dùng `uid` chứ không dùng vị trí:
+/// task nền có thể splice danh sách giữa khung hình làm lệch mọi index.
 #[derive(Default)]
 struct CardActions {
-    select: Option<(usize, String)>,
-    toggle_chosen: Option<usize>,
+    select: Option<(u64, String)>,
+    toggle_chosen: Option<u64>,
     start: Option<(String, String, Option<String>)>,
     cancel: Option<String>,
     reveal: Option<PathBuf>,
     save_as: Option<(PathBuf, String)>,
-    remove: Option<usize>,
+    remove: Option<u64>,
     retry_fetch: Option<String>,
     /// Bỏ trạng thái "đã xong" để chọn lại chất lượng / định dạng.
     reset: Option<String>,
@@ -571,10 +575,14 @@ struct ToolState {
     ytdlp_version: Option<String>,
     ytdlp_status: ToolStatus,
     ytdlp_update: UpdateCheck,
+    /// Thế hệ dò yt-dlp/ffmpeg: probe cũ về trễ không được đè đường dẫn mới
+    /// (exe treo tới timeout 15 giây, người dùng đã sửa đường dẫn trong lúc chờ).
+    ytdlp_gen: u64,
     ffmpeg_path: Option<PathBuf>,
     ffmpeg_version: Option<String>,
     ffmpeg_status: ToolStatus,
     ffmpeg_update: UpdateCheck,
+    ffmpeg_gen: u64,
     /// JS runtime đang dùng cho yt-dlp.
     js_path: Option<PathBuf>,
     js_kind: Option<jsruntime::JsRuntimeKind>,
@@ -590,10 +598,12 @@ impl Default for ToolState {
             ytdlp_version: None,
             ytdlp_status: ToolStatus::Unknown,
             ytdlp_update: UpdateCheck::Idle,
+            ytdlp_gen: 0,
             ffmpeg_path: None,
             ffmpeg_version: None,
             ffmpeg_status: ToolStatus::Unknown,
             ffmpeg_update: UpdateCheck::Idle,
+            ffmpeg_gen: 0,
             js_path: None,
             js_kind: None,
             js_version: None,
@@ -607,6 +617,8 @@ pub struct App {
     rt: Arc<tokio::runtime::Runtime>,
     client: reqwest::Client,
     settings: Settings,
+    /// Đọc settings lỗi → không ghi đè file thật cho tới lần mở lại sau.
+    settings_readonly: bool,
     output_dir: PathBuf,
     url_input: String,
     mode: FormatMode,
@@ -767,7 +779,17 @@ impl App {
         }
         cc.egui_ctx.set_fonts(fonts);
 
-        let settings = Settings::load();
+        let notice = Notice::default();
+        let (settings, settings_readonly) = match Settings::load() {
+            Ok(s) => (s, false),
+            Err(e) => {
+                notice.set(
+                    format!("Không đọc được cài đặt, sẽ không ghi đè: {e}"),
+                    true,
+                );
+                (Settings::default(), true)
+            }
+        };
         let output_dir = settings.output_dir();
         let theme = settings.theme;
 
@@ -788,7 +810,6 @@ impl App {
             .unwrap_or_default();
 
         let history_path = History::file();
-        let notice = Notice::default();
         let history = History::load_from(&history_path).unwrap_or_else(|e| {
             notice.set(format!("Không đọc được danh sách đã tải: {e}"), true);
             History::default()
@@ -798,6 +819,7 @@ impl App {
             rt,
             client,
             settings,
+            settings_readonly,
             output_dir,
             url_input: String::new(),
             mode: FormatMode::Video,
@@ -970,25 +992,43 @@ impl App {
             let tools = Arc::clone(&self.tools);
             let manager = Arc::clone(&self.manager);
             let custom = self.settings.ffmpeg_path.clone();
+            let gen = {
+                let mut g = 0;
+                if let Ok(mut t) = self.tools.lock() {
+                    t.ffmpeg_gen += 1;
+                    g = t.ffmpeg_gen;
+                }
+                g
+            };
             self.rt.spawn(async move {
                 let ffmpeg = custom
                     .map(PathBuf::from)
                     .filter(|p| p.is_file())
                     .or_else(ffmpeg::find_existing)
                     .or_else(|| paths::find_in_path(ffmpeg::binary_name()));
-                let version = match ffmpeg.as_ref() {
-                    Some(p) => ffmpeg::version(p).await.ok(),
-                    None => None,
+                let (version, version_err) = match ffmpeg.as_ref() {
+                    Some(p) => match ffmpeg::version(p).await {
+                        Ok(v) => (Some(v), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    },
+                    None => (None, None),
                 };
                 let missing = ffmpeg.is_none();
                 if let Ok(mut t) = tools.lock() {
+                    // Probe cũ về trễ hơn lần dò mới: bỏ qua, lần mới đã ghi.
+                    if t.ffmpeg_gen != gen {
+                        return;
+                    }
                     // Đang cài dở (dò lại do đổi cài đặt): không đè trạng thái,
                     // nếu không sẽ có hai đợt cài cùng ghi một file.
                     if matches!(t.ffmpeg_status, ToolStatus::Working(_, _)) {
                         return;
                     }
                     t.ffmpeg_status = if ffmpeg.is_some() {
-                        ToolStatus::Ready
+                        match version_err {
+                            Some(e) => ToolStatus::Failed(e),
+                            None => ToolStatus::Ready,
+                        }
                     } else {
                         ToolStatus::Missing
                     };
@@ -1009,6 +1049,14 @@ impl App {
         let manager = Arc::clone(&self.manager);
         let custom_ytdlp = self.settings.ytdlp_path.clone();
         let channel = self.settings.update_channel;
+        let gen = {
+            let mut g = 0;
+            if let Ok(mut t) = self.tools.lock() {
+                t.ytdlp_gen += 1;
+                g = t.ytdlp_gen;
+            }
+            g
+        };
         self.rt.spawn(async move {
             match custom_ytdlp
                 .map(PathBuf::from)
@@ -1017,12 +1065,23 @@ impl App {
                 .or_else(|| paths::find_in_path(ytdlp::binary_name()))
             {
                 Some(path) => {
-                    let version = ytdlp::version(&path).await.ok();
+                    let (version, version_err) = match ytdlp::version(&path).await {
+                        Ok(v) => (Some(v), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    };
                     let is_managed = path == ytdlp::managed_path();
+                    // Probe cũ về trễ hơn lần dò mới: bỏ qua toàn bộ đợt này.
+                    if tools.lock().map(|t| t.ytdlp_gen != gen).unwrap_or(false) {
+                        return;
+                    }
+                    let version_err_saved = version_err.clone();
                     if let Ok(mut t) = tools.lock() {
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
-                        t.ytdlp_status = ToolStatus::Ready;
+                        t.ytdlp_status = match version_err {
+                            Some(e) => ToolStatus::Failed(e),
+                            None => ToolStatus::Ready,
+                        };
                     }
                     sync_manager_tools(&tools, &manager);
                     // Tự kiểm tra và cài bản mới mỗi lần mở app — chỉ cho bản app quản lý,
@@ -1036,7 +1095,11 @@ impl App {
                                 // Giữ bản cũ (vẫn chạy được), chỉ báo lỗi cập nhật.
                                 Err(e) => {
                                     if let Ok(mut t) = tools.lock() {
-                                        t.ytdlp_status = ToolStatus::Ready;
+                                        // Bản cũ chạy được thì giữ Ready; lỗi từ đầu thì giữ Failed.
+                                        t.ytdlp_status = match &version_err_saved {
+                                            Some(msg) => ToolStatus::Failed(msg.clone()),
+                                            None => ToolStatus::Ready,
+                                        };
                                         t.ytdlp_update = UpdateCheck::Failed(e.to_string());
                                     }
                                 }
@@ -1075,17 +1138,33 @@ impl App {
             t.js_status = match choice {
                 // Người dùng chủ động tắt → không coi là lỗi.
                 JsRuntimeChoice::None => ToolStatus::Ready,
-                _ if found.is_some() => ToolStatus::Ready,
+                // Có file chưa đủ: chờ probe phiên bản ở nền xác nhận chạy được.
+                _ if found.is_some() => ToolStatus::Unknown,
                 _ => ToolStatus::Missing,
             };
         }
-        // Đọc phiên bản ở nền để không làm chậm giao diện.
+        // Đọc phiên bản ở nền để không làm chậm giao diện. Chỉ ghi khi đường
+        // dẫn vẫn là runtime vừa dò (tránh probe cũ đè lựa chọn mới hơn).
         let tools = Arc::clone(&self.tools);
         if let Some(runtime) = found {
             self.rt.spawn(async move {
-                let version = jsruntime::version(&runtime.path).await.ok();
-                if let Ok(mut t) = tools.lock() {
-                    t.js_version = version;
+                let path = runtime.path.clone();
+                match jsruntime::version(&path).await {
+                    Ok(version) => {
+                        if let Ok(mut t) = tools.lock() {
+                            if t.js_path.as_deref() == Some(path.as_path()) {
+                                t.js_version = Some(version);
+                                t.js_status = ToolStatus::Ready;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut t) = tools.lock() {
+                            if t.js_path.as_deref() == Some(path.as_path()) {
+                                t.js_status = ToolStatus::Failed(e.to_string());
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -1176,18 +1255,22 @@ impl App {
     /// Thẻ không bị xoá: người dùng cần thời gian bấm "Mở thư mục" / "Lưu
     /// thành…". Thẻ chỉ được đánh dấu `saved` sau khi lưu lịch sử thành công;
     /// lưu lỗi thì thử lại sau tối đa mỗi giây.
-    fn collect_finished(&mut self) {
-        if self
-            .last_finished_failure
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+    fn collect_finished(&mut self, force: bool) {
+        if !force
+            && self
+                .last_finished_failure
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
         {
             return;
         }
         // Gộp các lượt hoàn tất gần nhau: chờ 300ms sau phát hiện đầu tiên rồi
         // ghi history một lần thay vì đọc/ghi toàn file cho từng file xong.
-        if let Some(since) = self.finished_pending_since {
-            if since.elapsed() < std::time::Duration::from_millis(300) {
-                return;
+        // `force` (xoá thẻ/thoát app) bỏ qua chờ đợi để không mất bản ghi.
+        if !force {
+            if let Some(since) = self.finished_pending_since {
+                if since.elapsed() < std::time::Duration::from_millis(300) {
+                    return;
+                }
             }
         }
         let finished = {
@@ -1214,7 +1297,7 @@ impl App {
             self.finished_pending_since = None;
             return;
         }
-        if self.finished_pending_since.is_none() {
+        if !force && self.finished_pending_since.is_none() {
             self.finished_pending_since = Some(std::time::Instant::now());
             return;
         }
@@ -1341,6 +1424,9 @@ impl App {
     /// Lưu cài đặt; lỗi phải báo cho người dùng thay vì nuốt im lặng
     /// (thay đổi vẫn áp dụng trong phiên này, nhưng sẽ mất khi mở lại app).
     fn save_settings(&self) {
+        if self.settings_readonly {
+            return;
+        }
         if let Err(e) = self.settings.save() {
             self.notice.set(format!("Không lưu được cài đặt: {e}"), true);
         }
@@ -1451,6 +1537,8 @@ impl App {
 
     /// Xoá các thẻ không còn phiên tải đang chạy (giữ lại thẻ đang tải).
     fn clear_idle_cards(&mut self) {
+        // Ghi lịch sử các job vừa xong trước khi quên job cùng thẻ bị xoá.
+        self.collect_finished(true);
         self.fetch_cancel.store(true, Ordering::Relaxed);
         let (forget_ids, thumb_urls, removed_uids) = {
             let Ok(mut cards) = self.cards.lock() else {
@@ -1528,16 +1616,18 @@ impl App {
         }
     }
 
-    /// Xoá một thẻ; nếu đang tải thì huỷ phiên tải trước.
-    fn remove_card(&mut self, idx: usize) {
+    /// Xoá một thẻ theo `uid`; nếu đang tải thì huỷ phiên tải trước.
+    /// Ghi lịch sử job vừa xong trước: quên job là mất cơ hội ghi bản ghi.
+    fn remove_card(&mut self, uid: u64) {
+        self.collect_finished(true);
         let removed = {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
-            if idx >= cards.len() {
+            let Some(pos) = cards.iter().position(|c| c.uid == uid) else {
                 return;
-            }
-            cards.remove(idx)
+            };
+            cards.remove(pos)
         };
         self.card_heights.remove(&removed.uid);
         self.drop_thumbnail(&removed.thumbnail);
@@ -1604,14 +1694,30 @@ impl App {
 
         // Tạo thẻ ngay để người dùng thấy trạng thái "Đang lấy thông tin…".
         let playlist_mode = self.settings.playlist_mode;
+        let mut dropped_saved: Vec<Arc<Card>> = Vec::new();
         {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
+            // Vượt trần tổng thẻ: dọn thẻ đã tải xong cũ nhất (lịch sử đã giữ
+            // bản ghi) để danh sách không phình theo từng đợt lấy thông tin.
+            while cards.len() + pending.len() > MAX_TOTAL_CARDS {
+                let Some(pos) = cards.iter().position(|c| c.saved) else {
+                    break;
+                };
+                dropped_saved.push(cards.remove(pos));
+            }
             for url in &pending {
                 let mut card = Card::new(url.clone());
                 card.offer_playlist = should_offer_playlist(url, playlist_mode);
                 cards.push(Arc::new(card));
+            }
+        }
+        for card in &dropped_saved {
+            self.card_heights.remove(&card.uid);
+            self.drop_thumbnail(&card.thumbnail);
+            if let Some(id) = &card.job {
+                self.manager.forget(id);
             }
         }
         self.spawn_fetch(ytdlp, pending, playlist_mode, skipped_urls);
@@ -1680,6 +1786,10 @@ impl App {
             }
 
             // 2. Thay thẻ placeholder của playlist bằng từng video trong đó.
+            // Giới hạn tổng thẻ mới trong đợt: kênh chục nghìn video không được
+            // tạo chừng đó thẻ (khoá bị giữ lâu, UI treo, RAM phình) — phần dư
+            // không tạo thẻ và báo trong thông báo cuối đợt.
+            let mut truncated_count = 0usize;
             {
                 let Ok(mut cs) = cards.lock() else {
                     fetching.store(false, Ordering::Relaxed);
@@ -1687,6 +1797,7 @@ impl App {
                 };
                 let mut existing: HashSet<String> =
                     cs.iter().map(|c| c.url.clone()).collect();
+                let mut budget = MAX_INFO_PROBES;
                 for (url, result) in &resolved {
                     let Ok(info::Probe::Playlist(list)) = result else {
                         continue;
@@ -1696,22 +1807,32 @@ impl App {
                     }
                     if let Some(pos) = cs.iter().position(|c| c.url == *url) {
                         existing.remove(url);
-                        let new_cards: Vec<Arc<Card>> = list
-                            .entries
-                            .iter()
-                            .filter(|entry| existing.insert(entry.url.clone()))
-                            .map(|entry| {
-                                let mut card = Card::new(entry.url.clone());
-                                card.title = entry.title.clone();
-                                Arc::new(card)
-                            })
-                            .collect();
+                        let mut new_cards: Vec<Arc<Card>> = Vec::new();
+                        for entry in &list.entries {
+                            if !existing.insert(entry.url.clone()) {
+                                continue;
+                            }
+                            if budget == 0 {
+                                truncated_count += 1;
+                                continue;
+                            }
+                            budget -= 1;
+                            let mut card = Card::new(entry.url.clone());
+                            card.title = entry.title.clone();
+                            new_cards.push(Arc::new(card));
+                        }
                         cs.splice(pos..pos + 1, new_cards);
                     }
                 }
             }
 
             // 3. Tách ra phần đã có thông tin và phần cần lấy thêm.
+            // Chỉ nhắm các entry đã có thẻ sau bước 2: phần vượt ngân sách thẻ
+            // không có thẻ để áp kết quả, dò thêm chỉ tốn thời gian và đếm lỗi ảo.
+            let card_urls: Option<HashSet<String>> = cards
+                .lock()
+                .ok()
+                .map(|cs| cs.iter().map(|c| c.url.clone()).collect());
             let mut targets: Vec<String> = Vec::new();
             let mut seen_targets: HashSet<String> = HashSet::new();
             let mut thumb_urls: Vec<String> = Vec::new();
@@ -1720,7 +1841,7 @@ impl App {
             for (url, result) in &resolved {
                 match result {
                     Ok(info::Probe::Video(mi)) => {
-                        apply_info(&cards, url, mi);
+                        apply_info(&cards, url, mi, false);
                         if !mi.thumbnail.is_empty() {
                             thumb_urls.push(mi.thumbnail.clone());
                         }
@@ -1728,7 +1849,10 @@ impl App {
                     }
                     Ok(info::Probe::Playlist(list)) => {
                         for entry in &list.entries {
-                            if seen_targets.insert(entry.url.clone()) {
+                            let has_card = card_urls
+                                .as_ref()
+                                .is_none_or(|urls| urls.contains(&entry.url));
+                            if has_card && seen_targets.insert(entry.url.clone()) {
                                 targets.push(entry.url.clone());
                             }
                         }
@@ -1783,32 +1907,23 @@ impl App {
             }
             let expected: HashSet<String> =
                 pending.iter().chain(targets.iter()).cloned().collect();
+            // Closure trả URL thumbnail của video lấy thành công (rỗng nếu video
+            // không có thumbnail) để tải ở nền với giới hạn song song bên dưới,
+            // thay vì spawn không giới hạn một task cho mỗi video.
             let results = run_with_concurrency(targets, FETCH_CONCURRENCY, &fetch_cancel, |url| {
                 let ytdlp = ytdlp.clone();
-                let client = client.clone();
-                let thumbs = thumbs.clone();
-                let ctx = egui_ctx.clone();
                 let cards = cards.clone();
                 let mut opts = fetch_opts.clone();
                 opts.single = true;
                 async move {
                     match info::fetch(&ytdlp, &url, &opts).await {
                         Ok(mi) => {
-                            // Áp info trước: thẻ Ready ngay, thumbnail tải ở nền
-                            // không giữ ô probe (host ảnh chậm tới 20s timeout).
-                            apply_info(&cards, &url, &mi);
-                            if !mi.thumbnail.is_empty() {
-                                let thumb_url = mi.thumbnail.clone();
-                                tokio::spawn(async move {
-                                    cache_thumbnail(&client, &thumbs, thumb_url, Some(ctx))
-                                        .await;
-                                });
-                            }
-                            true
+                            apply_info(&cards, &url, &mi, false);
+                            Some(mi.thumbnail)
                         }
                         Err(e) => {
                             set_card_error(&cards, &url, &e.to_string());
-                            false
+                            None
                         }
                     }
                 }
@@ -1818,14 +1933,47 @@ impl App {
                 fetching.store(false, Ordering::Relaxed);
                 return;
             }
-            for ok in results {
-                if ok {
-                    ok_count += 1;
-                } else {
-                    failed += 1;
+            let mut playlist_thumb_urls: Vec<String> = Vec::new();
+            for thumb in results {
+                match thumb {
+                    Some(url) => {
+                        ok_count += 1;
+                        if !url.is_empty() {
+                            playlist_thumb_urls.push(url);
+                        }
+                    }
+                    None => failed += 1,
                 }
             }
             failed += skipped_count;
+
+            // Thumbnail playlist: tối đa FETCH_CONCURRENCY tải cùng lúc như
+            // video đơn (bước 3b), khử trùng lặp trong đợt.
+            {
+                let mut seen_thumbs: HashSet<String> = HashSet::new();
+                playlist_thumb_urls.retain(|u| seen_thumbs.insert(u.clone()));
+                let client = client.clone();
+                let thumbs = thumbs.clone();
+                let ctx = egui_ctx.clone();
+                run_with_concurrency(
+                    playlist_thumb_urls,
+                    FETCH_CONCURRENCY,
+                    &fetch_cancel,
+                    |url| {
+                        let client = client.clone();
+                        let thumbs = thumbs.clone();
+                        let ctx = ctx.clone();
+                        async move {
+                            cache_thumbnail(&client, &thumbs, url, Some(ctx)).await;
+                        }
+                    },
+                )
+                .await;
+            }
+            if fetch_cancel.load(Ordering::Relaxed) {
+                fetching.store(false, Ordering::Relaxed);
+                return;
+            }
 
             // 4b. URL nào không có kết quả (lỗi bên trong, task chết) thì báo lỗi
             //     cho thẻ — không để thẻ kẹt ở "Đang lấy thông tin…".
@@ -1848,11 +1996,16 @@ impl App {
 
             // 5. Xong: cho phép bấm "Lấy thông tin" lại.
             fetching.store(false, Ordering::Relaxed);
-            let skipped_note = if skipped_urls > 0 {
+            let mut skipped_note = if skipped_urls > 0 {
                 format!(", bỏ qua {skipped_urls} URL vượt giới hạn {MAX_PENDING_URLS}")
             } else {
                 String::new()
             };
+            if truncated_count > 0 {
+                skipped_note.push_str(&format!(
+                    ", bỏ qua {truncated_count} video vượt giới hạn {MAX_INFO_PROBES} thẻ mỗi đợt"
+                ));
+            }
             if failed == 0 {
                 notice.set(
                     format!("Đã lấy thông tin {ok_count} video{skipped_note}"),
@@ -2102,7 +2255,7 @@ impl App {
                     // xoá thông tin tốt sẵn có chỉ vì refresh trượt.
                     match info::fetch(&ytdlp, &url, &opts).await {
                         Ok(mi) => {
-                            apply_info(&cards, &url, &mi);
+                            apply_info(&cards, &url, &mi, true);
                             true
                         }
                         Err(_) => false,
@@ -2811,7 +2964,7 @@ impl App {
                     self.card_heights.retain(|uid, _| alive.contains(uid));
                 }
 
-                for (idx, card) in cards.iter().enumerate() {
+                for card in cards.iter() {
                     // Thẻ ngoài vùng nhìn (+mép đệm) chỉ giữ chỗ bằng chiều
                     // cao đã đo lần trước: danh sách 500 thẻ không tốn công
                     // dựng toàn bộ mỗi khung hình.
@@ -2846,7 +2999,7 @@ impl App {
                     ui.push_id(("card", card.uid), |ui| {
                         ui.multiply_opacity(t);
                         ui.add_space(rise);
-                        self.render_card(ui, idx, card, show_checkbox, pal, jobs, &mut actions);
+                        self.render_card(ui, card, show_checkbox, pal, jobs, &mut actions);
                     });
                     ui.add_space(CARD_RISE - rise);
                     // Phải dùng min.y: max.y của con trỏ TopDown là vô cực.
@@ -2858,15 +3011,15 @@ impl App {
                 ui.add_space(8.0);
 
                 // Áp dụng hành động sau khi vẽ xong (tránh khoá lồng nhau).
-                if let Some((idx, format_id)) = actions.select {
+                if let Some((uid, format_id)) = actions.select {
                     if let Ok(mut cs) = self.cards.lock() {
-                        if let Some(card) = cs.get_mut(idx) {
+                        if let Some(card) = cs.iter_mut().find(|c| c.uid == uid) {
                             Arc::make_mut(card).selected = Some(format_id);
                         }
                     }
                 }
-                if let Some(idx) = actions.remove {
-                    self.remove_card(idx);
+                if let Some(uid) = actions.remove {
+                    self.remove_card(uid);
                 }
                 if let Some(url) = actions.retry_fetch {
                     // Bỏ thẻ lỗi rồi lấy thông tin lại từ đầu (kèm ảnh thu nhỏ
@@ -2892,9 +3045,9 @@ impl App {
                     }
                     self.fetch_urls(vec![url]);
                 }
-                if let Some(idx) = actions.toggle_chosen {
+                if let Some(uid) = actions.toggle_chosen {
                     if let Ok(mut cs) = self.cards.lock() {
-                        if let Some(card) = cs.get_mut(idx) {
+                        if let Some(card) = cs.iter_mut().find(|c| c.uid == uid) {
                             let card = Arc::make_mut(card);
                             card.chosen = !card.chosen;
                         }
@@ -3078,7 +3231,6 @@ impl App {
     fn render_card(
         &mut self,
         ui: &mut egui::Ui,
-        idx: usize,
         card: &Card,
         show_checkbox: bool,
         pal: &Palette,
@@ -3108,7 +3260,7 @@ impl App {
                     if show_checkbox {
                         let mut chosen = card.chosen;
                         if checkbox(ui, &mut chosen, "", pal).changed() {
-                            actions.toggle_chosen = Some(idx);
+                            actions.toggle_chosen = Some(card.uid);
                         }
                         ui.add_space(4.0);
                     }
@@ -3201,7 +3353,7 @@ impl App {
                                     );
                                 });
                                 if removed {
-                                    actions.remove = Some(idx);
+                                    actions.remove = Some(card.uid);
                                 }
                             }
                             CardState::InfoError(err) => {
@@ -3213,7 +3365,7 @@ impl App {
                                     );
                                 });
                                 if removed {
-                                    actions.remove = Some(idx);
+                                    actions.remove = Some(card.uid);
                                 }
                                 ui.label(RichText::new(err).color(pal.error).size(SIZE_SECONDARY));
                                 ui.add(
@@ -3247,7 +3399,7 @@ impl App {
                                     );
                                 });
                                 if removed {
-                                    actions.remove = Some(idx);
+                                    actions.remove = Some(card.uid);
                                 }
                                 let dur = info::format_duration(card.duration);
                                 let meta = if card.uploader.is_empty() && dur.is_empty() {
@@ -3307,7 +3459,7 @@ impl App {
                                         .collect();
                                     if let Some(picked) = chip_flow(ui, &items, card.uid, pal) {
                                         actions.select =
-                                            Some((idx, card.formats[picked].id.clone()));
+                                            Some((card.uid, card.formats[picked].id.clone()));
                                     }
                                 }
 
@@ -4614,7 +4766,7 @@ impl eframe::App for App {
     /// Chạy trước `ui`, kể cả khi cửa sổ đang ẩn — file tải xong lúc thu nhỏ
     /// vẫn được ghi vào danh sách.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.collect_finished();
+        self.collect_finished(false);
         self.resume_waiting_downloads();
         // Đang cài ffmpeg mà có lượt chờ: chạy tiếp để tự tải khi xong, kể cả
         // khi cửa sổ đang thu nhỏ.
@@ -4679,6 +4831,9 @@ impl eframe::App for App {
     /// `lost_focus`) và huỷ phiên tải đang chạy. `cancel` giết cả cây tiến
     /// trình nên `ffmpeg` con khi ghép file không thành mồ côi.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Ghi nốt lịch sử lượt vừa xong: thoát ngay sau khi tải xong không
+        // được mất bản ghi vì cửa sổ chờ 300 ms chưa trôi qua.
+        self.collect_finished(true);
         self.fetch_cancel.store(true, Ordering::Relaxed);
         let active_ids: Vec<String> = self
             .manager
@@ -6190,7 +6345,30 @@ fn cached_file_exists(
 /// Thu nhỏ thumbnail về bề rộng hiển thị (gấp đôi 120px cho màn DPI cao) trước khi cache:
 /// bản đã giải mã trong egui giữ nguyên kích thước ảnh gốc, ảnh 1280px tốn RAM gấp ~28 lần ảnh 240px.
 fn downscale_thumb_bytes(bytes: &[u8]) -> Vec<u8> {
-    let Ok(img) = image::load_from_memory(bytes) else {
+    // Đọc kích thước từ header trước: ảnh khai báo quá lớn (bom giải nén) bị
+    // loại ngay, không đưa xuống bộ giải mã rồi vào egui decode lần nữa.
+    // Trả Vec rỗng làm dấu hiệu loại; nơi gọi không cache gì cả.
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    if let Some((w, h)) = dims {
+        if w > 2000 || h > 2000 {
+            return Vec::new();
+        }
+    }
+    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+    {
+        Ok(r) => r,
+        Err(_) => return bytes.to_vec(),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2000);
+    limits.max_image_height = Some(2000);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let Ok(img) = reader.decode() else {
         return bytes.to_vec();
     };
     if img.width() <= 240 {
@@ -6245,6 +6423,9 @@ async fn cache_thumbnail(
         Ok(v) => v,
         Err(_) => return false,
     };
+    if bytes.is_empty() {
+        return false;
+    }
     let evicted = {
         let Ok(mut t) = thumbs.lock() else {
             return false;
@@ -6263,13 +6444,25 @@ async fn cache_thumbnail(
     true
 }
 
-fn apply_info(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, mi: &info::MediaInfo) {
+fn apply_info(
+    cards: &Arc<Mutex<Vec<Arc<Card>>>>,
+    url: &str,
+    mi: &info::MediaInfo,
+    refresh_only: bool,
+) {
     let Ok(mut cs) = cards.lock() else {
         return;
     };
     let Some(card) = cs.iter_mut().find(|c| c.url == url) else {
         return;
     };
+    // Refresh codec về trễ không được đè thẻ đã bắt đầu tải hoặc đã tải xong
+    // trong lúc probe còn chạy — kiểm tra ngay dưới khoá, không phải lúc nhặt URL.
+    if refresh_only
+        && !(matches!(card.state, CardState::Ready) && (card.job.is_none() || card.saved))
+    {
+        return;
+    }
     // Thẻ có thể đang được vẽ ở khung hình trước → copy-on-write.
     let card = Arc::make_mut(card);
     card.title = mi.title.clone();
@@ -7101,15 +7294,51 @@ mod tests {
             }],
             size_bytes: None,
         };
-        apply_info(&cards, "https://khong-co.com/y", &mi);
+        apply_info(&cards, "https://khong-co.com/y", &mi, false);
         assert_eq!(cards.lock().unwrap().len(), 1);
-        apply_info(&cards, "https://a.com/x", &mi);
+        apply_info(&cards, "https://a.com/x", &mi, false);
         let cs = cards.lock().unwrap();
         let card = &cs[0];
         assert_eq!(card.title, "Tiêu đề");
         assert_eq!(card.selected.as_deref(), Some("137"));
         assert_eq!(card.formats.len(), 1);
         assert!(matches!(card.state, CardState::Ready));
+    }
+
+    #[test]
+    fn refresh_apply_info_skips_busy_card() {
+        let mut c = Card::new("https://a.com/x".to_string());
+        c.state = CardState::Ready;
+        c.job = Some("job1".to_string());
+        c.title = "cũ".into();
+        c.selected = Some("999".to_string());
+        let cards = Arc::new(Mutex::new(vec![Arc::new(c)]));
+        let mi = info::MediaInfo {
+            title: "mới".into(),
+            thumbnail: String::new(),
+            duration: None,
+            uploader: String::new(),
+            formats: vec![info::FormatOption {
+                id: "137".into(),
+                label: "1080p".into(),
+                height: 1080,
+                fps: None,
+                size_bytes: None,
+            }],
+            size_bytes: None,
+        };
+        // Refresh codec về trễ: thẻ đang tải phải giữ nguyên lựa chọn cũ.
+        apply_info(&cards, "https://a.com/x", &mi, true);
+        {
+            let cs = cards.lock().unwrap();
+            assert_eq!(cs[0].title, "cũ");
+            assert_eq!(cs[0].selected.as_deref(), Some("999"));
+        }
+        // Áp thông tin thường (fetch ban đầu) vẫn ghi đè.
+        apply_info(&cards, "https://a.com/x", &mi, false);
+        let cs = cards.lock().unwrap();
+        assert_eq!(cs[0].title, "mới");
+        assert_eq!(cs[0].selected.as_deref(), Some("137"));
     }
 
     #[test]
@@ -7222,6 +7451,18 @@ mod tests {
         }
         trim_thumb_cache(&mut cache, 10, 15);
         assert!(cache.map.values().map(|b| b.len()).sum::<usize>() <= 15);
+    }
+
+    #[test]
+    fn downscale_rejects_oversized_dimensions() {
+        use std::io::Cursor;
+        // Ảnh đen đặc 2001x2000 nén PNG còn rất nhỏ nhưng giải mã tốn ~12 MB;
+        // lớn hơn nữa (10000x10000) là bom RAM. Phải bị loại trước khi vào cache/egui decode.
+        let img = image::DynamicImage::new_rgb8(2001, 2000);
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(downscale_thumb_bytes(&png).is_empty());
     }
 
     #[test]

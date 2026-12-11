@@ -143,8 +143,9 @@ pub async fn install_latest(
     {
         let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
         // Lấy hash TRƯỚC khi tải: hash phải là của đúng bản mirror đang phục vụ,
-        // lấy sau khi tải thì mirror đổi bản là không phát hiện được.
-        let expected_sha = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await;
+        // lấy sau khi tải thì mirror đổi bản là không phát hiện được. Lỗi lấy
+        // hash phải dừng ngay, không tải 114 MB rồi mới vứt đi.
+        let digest = fetch_sha256(&format!("{WINDOWS_BUILD_URL}.sha256")).await?;
         crate::ytdlp::download_file(
             WINDOWS_BUILD_URL,
             &zip_path,
@@ -154,14 +155,6 @@ pub async fn install_latest(
         )
         .await
         .context("Tải bản dựng ffmpeg thất bại")?;
-
-        let digest = match expected_sha {
-            Ok(hex) => hex,
-            Err(e) => {
-                let _ = std::fs::remove_file(&zip_path);
-                return Err(e).context("File ffmpeg vừa tải không khớp SHA-256");
-            }
-        };
         let target = managed_path();
         let tmp_target =
             crate::ytdlp::verify_and_extract_exe(&zip_path, &digest, binary_name()).await?;

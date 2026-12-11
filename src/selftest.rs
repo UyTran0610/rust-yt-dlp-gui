@@ -20,6 +20,9 @@ pub async fn run(
 ) -> Result<()> {
     paths::ensure_dirs()?;
     paths::clear_tmp_dir();
+    // Giữ khoá phiên suốt lúc chạy: GUI mở sau đó sẽ thấy phiên này còn sống
+    // và không xoá thư mục tạm đang tải dở (xem `clear_dead_sessions`).
+    let _session_lock = paths::SessionLock::session_only().ok();
     println!("== Rust yt-dlp GUI: self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 

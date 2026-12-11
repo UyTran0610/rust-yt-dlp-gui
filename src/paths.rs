@@ -54,7 +54,9 @@ pub struct SessionLock {
     /// Khoá chung cho toàn bộ tiến trình (một bản GUI duy nhất được chạy).
     /// Hai bản app cùng lúc sẽ tranh nhau file tạm cài công cụ và
     /// `settings.json.tmp` dùng tên cố định nên phải chặn từ đầu.
-    _instance: std::fs::File,
+    /// CLI kiểm tra chỉ giữ khoá phiên (`None` ở đây): GUI vẫn mở được nhưng
+    /// lúc dọn phiên chết sẽ thấy CLI còn sống và không xoá thư mục tạm của CLI.
+    _instance: Option<std::fs::File>,
 }
 
 impl SessionLock {
@@ -81,7 +83,20 @@ impl SessionLock {
         let instance = Self::open(&tmp_dir().join(".instance.lock"))?;
         Ok(Self {
             _file: file,
-            _instance: instance,
+            _instance: Some(instance),
+        })
+    }
+
+    /// Chỉ giữ khoá phiên của tiến trình này, không chặn bản GUI khác mở.
+    pub fn session_only() -> std::io::Result<Self> {
+        Self::session_only_in(&session_tmp_dir())
+    }
+
+    fn session_only_in(dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            _file: Self::open(&dir.join(".lock"))?,
+            _instance: None,
         })
     }
 
@@ -334,6 +349,24 @@ mod tests {
         assert!(tmp_dir().join(".instance.lock").is_file());
         assert!(SessionLock::start().is_err());
         drop(first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_only_lock_keeps_session_alive_for_cleanup() {
+        // CLI (ytdlp-check) chỉ giữ khoá phiên, không giữ khoá instance:
+        // GUI cleanup lúc khởi động phải thấy phiên này còn sống mà không xoá.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-session-only-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lock = SessionLock::session_only_in(&dir).expect("khoá phiên phải mở được");
+        assert!(SessionLock::is_alive(&dir));
+        assert!(SessionLock::session_only_in(&dir).is_err());
+        drop(lock);
+        assert!(!SessionLock::is_alive(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
