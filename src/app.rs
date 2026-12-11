@@ -60,7 +60,7 @@ const HISTORY_WIDTH: f32 = 280.0;
 /// Cửa sổ hẹp hơn mức này không đủ chỗ cho cả hai panel bên cạnh cột giữa.
 const TWO_PANELS_MIN_WINDOW: f32 = 980.0;
 /// Chiều cao một mục trong panel "Đã tải" (cố định để chỉ vẽ phần đang thấy).
-const HISTORY_ROW_HEIGHT: f32 = 96.0;
+const HISTORY_ROW_HEIGHT: f32 = 102.0;
 /// Kích thước ảnh thumbnail trong panel "Đã tải".
 const HISTORY_THUMB_SIZE: Vec2 = Vec2::new(66.0, 44.0);
 /// Bo góc khung nhập liệu liền khối (ô gõ + dải nút đáy).
@@ -71,6 +71,11 @@ const INPUT_BOX_PAD_X: f32 = 12.0;
 const INPUT_BOX_PAD_TOP: f32 = 10.0;
 /// Chiều cao dải nút đáy (Dán link · Nhập file .txt · Xoá hết).
 const INPUT_FOOTER_H: f32 = 38.0;
+/// Khoảng trống giữa thẻ video và thanh cuộn của danh sách.
+const SCROLL_GAP: f32 = 8.0;
+/// Rãnh chứa thanh cuộn nằm bên phải cột nội dung (khoảng trống + thanh 8 px),
+/// để thẻ luôn rộng bằng ô nhập dù có thanh cuộn hay không.
+const SCROLL_GUTTER: f32 = SCROLL_GAP + 8.0;
 
 // ----------------------------------------------------------------------
 // Hiệu ứng chuyển động
@@ -305,6 +310,11 @@ struct Card {
     job_mode: FormatMode,
     /// Được tick trong danh sách playlist hay không.
     chosen: bool,
+    /// File đã tải xong và đã ghi vào "Đã tải". Thẻ vẫn ở lại để người dùng
+    /// kịp bấm "Mở thư mục" / "Lưu thành…".
+    saved: bool,
+    /// Link thuộc một playlist nhưng chỉ lấy một video: hỏi có lấy cả không.
+    offer_playlist: bool,
 }
 
 impl Card {
@@ -323,6 +333,8 @@ impl Card {
             job: None,
             job_mode: FormatMode::Video,
             chosen: true,
+            saved: false,
+            offer_playlist: false,
         }
     }
 }
@@ -384,6 +396,12 @@ struct CardActions {
     save_as: Option<(PathBuf, String)>,
     remove: Option<usize>,
     retry_fetch: Option<String>,
+    /// Bỏ trạng thái "đã xong" để chọn lại chất lượng / định dạng.
+    reset: Option<String>,
+    /// Thôi chờ ffmpeg cho URL này.
+    unqueue: Option<String>,
+    expand_playlist: Option<String>,
+    dismiss_playlist: Option<String>,
 }
 
 #[derive(Clone)]
@@ -604,6 +622,11 @@ pub struct App {
     /// Mốc phát hiện job Done đầu tiên trong đợt — chờ ngắn để gộp nhiều lượt
     /// hoàn tất gần nhau thành một lần ghi `history.json`.
     finished_pending_since: Option<std::time::Instant>,
+    /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: `(url, chế độ lúc bấm)`.
+    /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
+    waiting_ffmpeg: Vec<(String, FormatMode)>,
+    /// Cửa sổ có focus ở khung hình trước không (xem `sync_title_bar`).
+    title_bar_focused: bool,
 }
 
 impl App {
@@ -760,6 +783,8 @@ impl App {
             history_generation: 0,
             history_filter_cache: None,
             finished_pending_since: None,
+            waiting_ffmpeg: Vec::new(),
+            title_bar_focused: false,
         };
         app.apply_theme(cc.egui_ctx.clone());
         app.effective_theme = cc.egui_ctx.theme();
@@ -795,6 +820,28 @@ impl App {
         });
         let reduce = self.settings.reduce_motion;
         ctx.all_styles_mut(|s| apply_motion(s, reduce));
+    }
+
+    /// Gửi lại chế độ sáng/tối cho thanh tiêu đề của cửa sổ.
+    ///
+    /// egui chỉ gửi một lần, ở khung hình đầu tiên khi cửa sổ còn ẩn: trên
+    /// Windows thanh tiêu đề có thể vẫn sáng dù app đang ở nền tối. Gửi lại
+    /// khi cửa sổ đã hiện, và mỗi lần cửa sổ được focus lại (Windows có thể trả
+    /// thanh tiêu đề về màu hệ thống khi cài đặt hệ thống thay đổi).
+    fn sync_title_bar(&mut self, ctx: &egui::Context) {
+        if ctx.cumulative_frame_nr() < 2 {
+            ctx.request_repaint();
+            return;
+        }
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if focused && !self.title_bar_focused {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme {
+                ThemeMode::Light => egui::SystemTheme::Light,
+                ThemeMode::Dark => egui::SystemTheme::Dark,
+                ThemeMode::System => egui::SystemTheme::SystemDefault,
+            }));
+        }
+        self.title_bar_focused = focused;
     }
 
     fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
@@ -866,8 +913,9 @@ impl App {
             self.settings.last_update_check_at = now;
             self.save_settings();
         }
-        // --- ffmpeg: tuỳ chọn trong settings.json → bản app quản lý → PATH ---
+        // --- ffmpeg: tuỳ chọn trong settings.json → bản app quản lý → PATH → tải mới ---
         {
+            let auto_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
             let tools = Arc::clone(&self.tools);
             let manager = Arc::clone(&self.manager);
             let custom = self.settings.ffmpeg_path.clone();
@@ -881,7 +929,13 @@ impl App {
                     Some(p) => ffmpeg::version(p).await.ok(),
                     None => None,
                 };
+                let missing = ffmpeg.is_none();
                 if let Ok(mut t) = tools.lock() {
+                    // Đang cài dở (dò lại do đổi cài đặt): không đè trạng thái,
+                    // nếu không sẽ có hai đợt cài cùng ghi một file.
+                    if matches!(t.ffmpeg_status, ToolStatus::Working(_, _)) {
+                        return;
+                    }
                     t.ffmpeg_status = if ffmpeg.is_some() {
                         ToolStatus::Ready
                     } else {
@@ -891,6 +945,11 @@ impl App {
                     t.ffmpeg_version = version;
                 }
                 sync_manager_tools(&tools, &manager);
+                // Lần đầu mở app: tự cài như yt-dlp, người dùng không cần biết
+                // ffmpeg là gì.
+                if missing && auto_install && try_begin_install(&tools, Tool::Ffmpeg) {
+                    run_ffmpeg_install(&tools, &manager).await;
+                }
             });
         }
 
@@ -1026,24 +1085,7 @@ impl App {
             return;
         }
         self.rt.spawn(async move {
-            let result = install_with_progress(&tools, Tool::Ffmpeg, UpdateChannel::Stable).await;
-            let path = ffmpeg::managed_path();
-            let version = match result {
-                Ok(_) => ffmpeg::version(&path).await.ok(),
-                Err(_) => None,
-            };
-            if let Ok(mut t) = tools.lock() {
-                match result {
-                    Ok(_) => {
-                        t.ffmpeg_path = Some(path);
-                        t.ffmpeg_version = version;
-                        t.ffmpeg_status = ToolStatus::Ready;
-                        t.ffmpeg_update = UpdateCheck::UpToDate;
-                    }
-                    Err(e) => t.ffmpeg_status = ToolStatus::Failed(e.to_string()),
-                }
-            }
-            sync_manager_tools(&tools, &manager);
+            run_ffmpeg_install(&tools, &manager).await;
         });
     }
 
@@ -1078,11 +1120,11 @@ impl App {
     // File đã tải
     // ------------------------------------------------------------------
 
-    /// Chuyển thẻ đã tải xong sang danh sách "Đã tải".
+    /// Ghi các thẻ đã tải xong vào danh sách "Đã tải".
     ///
-    /// Chỉ xoá thẻ và quên job sau khi lưu lịch sử thành công: lưu lỗi mà
-    /// thẻ đã biến mất thì file tải xong không còn dấu vết trong app.
-    /// Lưu lỗi giữ nguyên thẻ (Done) để thử lại sau tối đa mỗi giây.
+    /// Thẻ không bị xoá: người dùng cần thời gian bấm "Mở thư mục" / "Lưu
+    /// thành…". Thẻ chỉ được đánh dấu `saved` sau khi lưu lịch sử thành công;
+    /// lưu lỗi thì thử lại sau tối đa mỗi giây.
     fn collect_finished(&mut self) {
         if self
             .last_finished_failure
@@ -1134,8 +1176,8 @@ impl App {
             items.push(item);
         }
         let message = match items.as_slice() {
-            [item] => format!("Đã tải xong \"{}\". Xem ở mục Đã tải", item.title),
-            _ => format!("Đã tải xong {} file. Xem ở mục Đã tải", items.len()),
+            [item] => format!("Đã tải xong \"{}\". Đã thêm vào mục Đã tải", item.title),
+            _ => format!("Đã tải xong {} file. Đã thêm vào mục Đã tải", items.len()),
         };
         let saved = self.history.update(&self.history_path, |history| {
             for item in items {
@@ -1149,18 +1191,14 @@ impl App {
                 self.history_generation = self.history_generation.wrapping_add(1);
                 if let Ok(mut cards) = self.cards.lock() {
                     // Job có thể đã bị thay bằng lần tải lại trong lúc lưu:
-                    // chỉ xoá thẻ còn trỏ đúng job vừa lưu.
-                    cards.retain(|c| match &c.job {
-                        Some(id) => !job_ids.contains(id),
-                        None => true,
-                    });
-                    // Chỉ quên job khi thẻ đã xoá thật: quên trước giúp thẻ
-                    // kẹt vĩnh viễn (không còn job Done để thu) nếu khoá lỗi.
-                    for job_id in &job_ids {
-                        self.manager.forget(job_id);
+                    // chỉ đánh dấu thẻ còn trỏ đúng job vừa lưu.
+                    for card in cards.iter_mut() {
+                        if card.job.as_ref().is_some_and(|id| job_ids.contains(id)) {
+                            Arc::make_mut(card).saved = true;
+                        }
                     }
                 } else {
-                    // Đã lưu lịch sử nhưng chưa xoá được thẻ: thử lại sau
+                    // Đã lưu lịch sử nhưng chưa đánh dấu được thẻ: thử lại sau
                     // (lưu lại vô hại vì `add` trùng đường dẫn thì thay cũ).
                     self.last_finished_failure = Some(std::time::Instant::now());
                 }
@@ -1393,6 +1431,37 @@ impl App {
         for id in &forget_ids {
             self.manager.forget(id);
         }
+        self.prune_waiting();
+    }
+
+    /// Bỏ các lượt chờ ffmpeg mà thẻ không còn nữa.
+    fn prune_waiting(&mut self) {
+        if let Ok(cards) = self.cards.lock() {
+            self.waiting_ffmpeg
+                .retain(|(url, _)| cards.iter().any(|c| &c.url == url));
+        }
+    }
+
+    /// Dọn các thẻ đã tải xong (file và mục "Đã tải" vẫn giữ nguyên).
+    /// `url = None` dọn tất cả.
+    fn remove_saved_cards(&mut self, url: Option<&str>) {
+        let removed: Vec<Arc<Card>> = {
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let (removed, kept) = cards
+                .drain(..)
+                .partition(|c| c.saved && url.is_none_or(|u| c.url == u));
+            *cards = kept;
+            removed
+        };
+        for card in removed {
+            self.card_heights.remove(&card.uid);
+            self.drop_thumbnail(&card.thumbnail);
+            if let Some(id) = &card.job {
+                self.manager.forget(id);
+            }
+        }
     }
 
     /// Xoá một thẻ; nếu đang tải thì huỷ phiên tải trước.
@@ -1417,6 +1486,7 @@ impl App {
                 None => {}
             }
         }
+        self.prune_waiting();
     }
 
     fn fetch_urls(&mut self, urls: Vec<String>) {
@@ -1469,15 +1539,54 @@ impl App {
         pending.truncate(MAX_PENDING_URLS);
 
         // Tạo thẻ ngay để người dùng thấy trạng thái "Đang lấy thông tin…".
+        let playlist_mode = self.settings.playlist_mode;
         {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
             for url in &pending {
-                cards.push(Arc::new(Card::new(url.clone())));
+                let mut card = Card::new(url.clone());
+                card.offer_playlist = should_offer_playlist(url, playlist_mode);
+                cards.push(Arc::new(card));
             }
         }
+        self.spawn_fetch(ytdlp, pending, playlist_mode, skipped_urls);
+    }
 
+    /// Người dùng đồng ý lấy cả playlist của một link đang chỉ lấy một video.
+    fn expand_playlist(&mut self, url: &str) {
+        if self.fetching.load(Ordering::Relaxed) {
+            self.notice.set("Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp", false);
+            return;
+        }
+        let Some(ytdlp) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) else {
+            self.notice.set("yt-dlp chưa sẵn sàng. Thử lại sau giây lát", true);
+            return;
+        };
+        // Thay thẻ ngay tại chỗ để danh sách playlist hiện đúng vị trí cũ.
+        let old = {
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let Some(slot) = cards.iter_mut().find(|c| c.url == url && c.job.is_none()) else {
+                return;
+            };
+            std::mem::replace(slot, Arc::new(Card::new(url.to_string())))
+        };
+        self.card_heights.remove(&old.uid);
+        self.waiting_ffmpeg.retain(|(u, _)| u != url);
+        self.notice.clear();
+        self.spawn_fetch(ytdlp, vec![url.to_string()], PlaylistMode::Full, 0);
+    }
+
+    /// Lấy thông tin ở nền cho các URL đã có thẻ chờ.
+    fn spawn_fetch(
+        &mut self,
+        ytdlp: PathBuf,
+        pending: Vec<String>,
+        playlist_mode: PlaylistMode,
+        skipped_urls: usize,
+    ) {
         self.fetching.store(true, Ordering::Relaxed);
         self.fetch_cancel.store(false, Ordering::Relaxed);
 
@@ -1489,7 +1598,6 @@ impl App {
         let fetch_cancel = Arc::clone(&self.fetch_cancel);
         let notice = self.notice.clone();
         let egui_ctx = self.egui_ctx.clone();
-        let playlist_mode = self.settings.playlist_mode;
         let fetch_opts = info::FetchOptions {
             cookie_source: self.settings.cookie_source,
             cookies_file: Settings::trimmed(&self.settings.cookies_file),
@@ -1699,13 +1807,14 @@ impl App {
     // Tải về
     // ------------------------------------------------------------------
 
-    fn start_download(&mut self, url: &str, title: &str, format_id: Option<String>) {
-        // Chặn từ đầu nếu việc này chắc chắn cần ffmpeg mà chưa có:
-        // để tải xong mới lỗi thì file tạm bị xoá, tốn băng thông.
-        let needs_ffmpeg = match self.mode {
+    /// Việc tải này có chắc chắn cần ffmpeg không (theo chế độ và cài đặt).
+    fn needs_ffmpeg(&self, mode: FormatMode) -> bool {
+        let mode_needs = match mode {
             FormatMode::Video => true,
             FormatMode::Audio => self.settings.audio_format.needs_ffmpeg(),
-        } || self.settings.embed_subtitles
+        };
+        mode_needs
+            || self.settings.embed_subtitles
             || (self.settings.subtitle_separate
                 && Settings::trimmed(&self.settings.convert_subs).is_some())
             || self.settings.embed_thumbnail
@@ -1713,26 +1822,59 @@ impl App {
             || self.settings.embed_chapters
             || self.settings.sponsorblock != SponsorBlockMode::Off
             || self.settings.split_chapters
-            || Settings::trimmed(&self.settings.download_sections).is_some();
-        if needs_ffmpeg {
-            let ready = self
-                .tools
-                .lock()
-                .map(|t| {
-                    t.ffmpeg_path.is_some() || matches!(t.ffmpeg_status, ToolStatus::Unknown)
-                })
-                .unwrap_or(true);
-            if !ready {
-                self.notice.set(
-                    "Cần ffmpeg cho việc này. Mở Cài đặt và bấm \"Tải ffmpeg\" rồi tải lại",
-                    true,
-                );
-                return;
+            || Settings::trimmed(&self.settings.download_sections).is_some()
+    }
+
+    /// Chưa dò xong (`Unknown`) thì coi như có, để không chặn nhầm.
+    fn ffmpeg_available(&self) -> bool {
+        self.tools
+            .lock()
+            .map(|t| t.ffmpeg_path.is_some() || matches!(t.ffmpeg_status, ToolStatus::Unknown))
+            .unwrap_or(true)
+    }
+
+    fn start_download(&mut self, url: &str, title: &str, format_id: Option<String>) {
+        self.start_download_as(url, title, format_id, self.mode);
+    }
+
+    /// Có ffmpeg rồi thì tải tiếp những gì đang chờ.
+    fn resume_waiting_downloads(&mut self) {
+        if self.waiting_ffmpeg.is_empty() || !self.ffmpeg_available() {
+            return;
+        }
+        // Chắc chắn bộ quản lý tải đã nhận đường dẫn ffmpeg trước khi tải.
+        sync_manager_tools(&self.tools, &self.manager);
+        for (url, mode) in std::mem::take(&mut self.waiting_ffmpeg) {
+            // Đọc lại từ thẻ: người dùng có thể đã đổi chất lượng trong lúc chờ.
+            let card = self.cards.lock().ok().and_then(|cs| {
+                cs.iter()
+                    .find(|c| c.url == url && c.state == CardState::Ready)
+                    .map(|c| (c.title.clone(), c.selected.clone()))
+            });
+            if let Some((title, format_id)) = card {
+                self.start_download_as(&url, &title, format_id, mode);
             }
         }
+    }
+
+    fn start_download_as(
+        &mut self,
+        url: &str,
+        title: &str,
+        format_id: Option<String>,
+        mode: FormatMode,
+    ) {
+        // Thiếu ffmpeg: để tải xong mới lỗi thì file tạm bị xoá, tốn băng
+        // thông. Xếp hàng chờ, banner phía trên mời cài ngay.
+        if self.needs_ffmpeg(mode) && !self.ffmpeg_available() {
+            self.waiting_ffmpeg.retain(|(u, _)| u != url);
+            self.waiting_ffmpeg.push((url.to_string(), mode));
+            return;
+        }
+        self.waiting_ffmpeg.retain(|(u, _)| u != url);
         let job_id = self
             .manager
-            .start(url.to_string(), title.to_string(), self.mode, format_id);
+            .start(url.to_string(), title.to_string(), mode, format_id);
         let old_job = if let Ok(mut cards) = self.cards.lock() {
             cards
                 .iter_mut()
@@ -1740,7 +1882,8 @@ impl App {
                 .map(|card| {
                     let card = Arc::make_mut(card);
                     let old = card.job.replace(job_id.clone());
-                    card.job_mode = self.mode;
+                    card.job_mode = mode;
+                    card.saved = false;
                     old
                 })
                 .unwrap_or(None)
@@ -1751,7 +1894,7 @@ impl App {
         if let Some(old) = old_job.filter(|o| o != &job_id) {
             if matches!(
                 self.manager.status_of(&old),
-                Some(JobStatus::Error | JobStatus::Cancelled)
+                Some(JobStatus::Done | JobStatus::Error | JobStatus::Cancelled)
             ) {
                 self.manager.forget(&old);
             }
@@ -1851,7 +1994,7 @@ impl App {
             };
             cards
                 .iter()
-                .filter(|c| c.state == CardState::Ready && c.job.is_none())
+                .filter(|c| c.state == CardState::Ready && (c.job.is_none() || c.saved))
                 .map(|c| c.url.clone())
                 .collect()
         };
@@ -2051,10 +2194,9 @@ impl App {
                             self.show_settings,
                             motion_time(ui, MOTION_TIME),
                         );
-                        let gear = egui::Button::new(
-                            RichText::new("⚙  Cài đặt")
-                                .color(pal.fg.lerp_to_gamma(pal.chip_selected_fg, open_t)),
-                        )
+                        // Chữ giữ nguyên màu (giống nút "Đã tải"); trạng thái
+                        // mở thể hiện bằng nền và viền.
+                        let gear = egui::Button::new(RichText::new("⚙  Cài đặt").color(pal.fg))
                         .fill(pal.card_bg.lerp_to_gamma(pal.accent_soft, open_t))
                         .stroke(Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)));
                         if ui.add(gear).clicked() {
@@ -2162,7 +2304,7 @@ impl App {
                 // Vị trí cột được tính tay (không dùng add_space trong hàng ngang)
                 // vì add_space sẽ làm chiều cao khả dụng của hàng ngang bị co về 0.
                 let full = ui.max_rect();
-                let width = full.width().min(MAX_CONTENT_WIDTH);
+                let width = (full.width() - 2.0 * SCROLL_GUTTER).min(MAX_CONTENT_WIDTH);
                 let left = full.left() + ((full.width() - width) / 2.0).max(0.0);
                 let column_rect = egui::Rect::from_min_size(
                     egui::pos2(left, full.top()),
@@ -2338,9 +2480,113 @@ impl App {
             });
         }
 
+        self.ffmpeg_banner(ui, pal);
+
         if fetch_clicked || self.pending_fetch {
             self.pending_fetch = false;
             self.fetch_all();
+        }
+    }
+
+    /// Banner cài ffmpeg: tiến trình khi đang cài lần đầu, hoặc nút cài ngay
+    /// khi có lượt tải đang phải chờ.
+    fn ffmpeg_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some((installed, status)) = self
+            .tools
+            .lock()
+            .ok()
+            .map(|t| (t.ffmpeg_path.is_some(), t.ffmpeg_status.clone()))
+        else {
+            return;
+        };
+        let waiting = self.waiting_ffmpeg.len();
+        let installing = matches!(status, ToolStatus::Working(_, _));
+        if installed || (waiting == 0 && !installing) {
+            return;
+        }
+        let can_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
+        let queued = if waiting > 0 {
+            format!(" {waiting} mục sẽ tự tải khi cài xong.")
+        } else {
+            String::new()
+        };
+        let (title, detail) = match &status {
+            ToolStatus::Working(done, total) => (
+                "Đang cài ffmpeg (bộ ghép hình và tiếng)…".to_string(),
+                if *total > 0 {
+                    format!(
+                        "{} / {}.{queued}",
+                        format_bytes(*done as f64),
+                        format_bytes(*total as f64)
+                    )
+                } else {
+                    format!("Chỉ cần cài một lần.{queued}")
+                },
+            ),
+            ToolStatus::Failed(e) => (
+                "Chưa cài được ffmpeg".to_string(),
+                format!("{e}.{queued}"),
+            ),
+            _ if can_install => (
+                "Cần cài thêm ffmpeg để tải".to_string(),
+                format!(
+                    "Bộ ghép hình và tiếng, khoảng {} MB, chỉ cài một lần.{queued}",
+                    ffmpeg::WINDOWS_BUILD_SIZE_MB
+                ),
+            ),
+            _ => (
+                "Cần ffmpeg để tải".to_string(),
+                format!("Cài ffmpeg rồi trỏ đường dẫn trong Cài đặt.{queued}"),
+            ),
+        };
+
+        let (mut install, mut cancel) = (false, false);
+        egui::Frame::new()
+            .fill(pal.accent_soft)
+            .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.5)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(title).bold_font().color(pal.fg));
+                ui.label(RichText::new(detail).size(SIZE_SECONDARY).color(pal.fg));
+                if let ToolStatus::Working(done, total) = status {
+                    let pct = if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let mut bar = egui::ProgressBar::new(pct)
+                        .fill(pal.accent)
+                        .desired_height(8.0);
+                    if total == 0 {
+                        bar = bar.animate(motion_enabled(ui));
+                    }
+                    ui.add(bar);
+                }
+                ui.horizontal(|ui| {
+                    if !installing {
+                        if can_install {
+                            let label = if matches!(status, ToolStatus::Failed(_)) {
+                                "Thử cài lại"
+                            } else {
+                                "Cài ffmpeg ngay"
+                            };
+                            install = ui.add(primary_button(label, pal)).clicked();
+                        } else if ui.add(secondary_button("Mở Cài đặt", pal)).clicked() {
+                            self.show_settings = true;
+                        }
+                    }
+                    if waiting > 0 {
+                        cancel = ui.add(secondary_button("Thôi không tải", pal)).clicked();
+                    }
+                });
+            });
+        if install {
+            self.install_ffmpeg();
+        }
+        if cancel {
+            self.waiting_ffmpeg.clear();
         }
     }
 
@@ -2432,6 +2678,7 @@ impl App {
             .filter(|c| {
                 c.state == CardState::Ready
                     && c.chosen
+                    && !self.waiting_ffmpeg.iter().any(|(url, _)| *url == c.url)
                     && status_needs_download(
                         c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
                     )
@@ -2445,7 +2692,11 @@ impl App {
                 .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
                 .show(ui, |ui| {
                     let button = primary_button(
-                        &format!("⬇  Tải {ready_count} video đã chọn"),
+                        &batch_download_label(
+                            self.mode,
+                            self.settings.audio_format,
+                            ready_count,
+                        ),
                         pal,
                     );
                     // Độ rộng vô hạn trong min_size làm vỡ bố cục — dùng add_sized.
@@ -2455,12 +2706,32 @@ impl App {
                 });
         }
 
+        // Thanh công cụ ghim phía trên danh sách: playlist dài vẫn bấm được ngay.
+        if cards.len() > 1 {
+            self.list_toolbar(ui, pal, cards);
+        }
+
+        // Vùng cuộn lấn sang phải một rãnh cho thanh cuộn, thẻ giữ đúng bề
+        // rộng cột nên không dính vào thanh cuộn.
+        let column_width = ui.available_width();
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x += SCROLL_GUTTER;
+        let mut list_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("card_list_area")
+                .max_rect(area)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        list_ui.spacing_mut().scroll.bar_inner_margin = SCROLL_GAP;
+        list_ui.spacing_mut().scroll.bar_outer_margin = 0.0;
+
         // id_salt riêng: mặc định mọi ScrollArea dùng chung id, sibling
         // cùng cột (ô nhập link) sẽ cuộn theo nhau.
         egui::ScrollArea::vertical()
             .id_salt("card_list_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show(&mut list_ui, |ui| {
+                ui.set_max_width(column_width);
                 if cards.is_empty() {
                     self.empty_state(ui, pal);
                     return;
@@ -2503,41 +2774,6 @@ impl App {
                     ui.add_space(CARD_RISE - rise);
                     let measured = (ui.cursor().max.y - top - CARD_RISE).max(1.0);
                     self.card_heights.insert(card.uid, measured);
-                }
-
-                // Thanh công cụ danh sách — chỉ hiện khi có nhiều hơn một video.
-                if cards.len() > 1 {
-                    let chosen_count = cards.iter().filter(|c| c.chosen).count();
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(pal.card_bg)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Đã chọn {chosen_count}/{}",
-                                        cards.len()
-                                    ))
-                                    .bold_font()
-                                    .size(SIZE_SECONDARY)
-                                    .color(pal.fg),
-                                );
-                                if ui.add(pill_button("Chọn tất cả")).clicked() {
-                                    self.set_all_chosen(true);
-                                }
-                                if ui.add(pill_button("Bỏ chọn")).clicked() {
-                                    self.set_all_chosen(false);
-                                }
-                                self.advanced_select_menu(ui, pal);
-                                if ui.add(pill_button("Xoá danh sách")).clicked() {
-                                    self.clear_confirm = true;
-                                }
-                            });
-                        });
                 }
 
                 ui.add_space(8.0);
@@ -2588,6 +2824,30 @@ impl App {
                 if let Some((url, title, format_id)) = actions.start {
                     self.start_download(&url, &title, format_id);
                 }
+                if let Some(url) = actions.reset {
+                    let old = self.cards.lock().ok().and_then(|mut cs| {
+                        let card = cs.iter_mut().find(|c| c.url == url)?;
+                        let card = Arc::make_mut(card);
+                        card.saved = false;
+                        card.job.take()
+                    });
+                    if let Some(id) = old {
+                        self.manager.forget(&id);
+                    }
+                }
+                if let Some(url) = actions.unqueue {
+                    self.waiting_ffmpeg.retain(|(u, _)| *u != url);
+                }
+                if let Some(url) = actions.dismiss_playlist {
+                    if let Ok(mut cs) = self.cards.lock() {
+                        if let Some(card) = cs.iter_mut().find(|c| c.url == url) {
+                            Arc::make_mut(card).offer_playlist = false;
+                        }
+                    }
+                }
+                if let Some(url) = actions.expand_playlist {
+                    self.expand_playlist(&url);
+                }
                 if let Some(job_id) = actions.cancel {
                     self.manager.cancel(&job_id);
                 }
@@ -2597,6 +2857,45 @@ impl App {
                 if let Some((src, name)) = actions.save_as {
                     self.save_copy(src, &name);
                 }
+            });
+    }
+
+    /// Thanh công cụ danh sách — chỉ hiện khi có nhiều hơn một video.
+    fn list_toolbar(&mut self, ui: &mut egui::Ui, pal: &Palette, cards: &[Arc<Card>]) {
+        let chosen_count = cards.iter().filter(|c| c.chosen).count();
+        egui::Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Thanh được ghim nên phải gọn: cột hẹp tối đa hai hàng.
+                ui.spacing_mut().button_padding.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Đã chọn {chosen_count}/{}", cards.len()))
+                            .bold_font()
+                            .size(SIZE_SECONDARY)
+                            .color(pal.fg),
+                    );
+                    if ui.add(pill_button("Chọn tất cả")).clicked() {
+                        self.set_all_chosen(true);
+                    }
+                    if ui.add(pill_button("Bỏ chọn")).clicked() {
+                        self.set_all_chosen(false);
+                    }
+                    self.advanced_select_menu(ui, pal);
+                    if cards.iter().any(|c| c.saved)
+                        && ui.add(pill_button("Dọn đã xong")).clicked()
+                    {
+                        self.remove_saved_cards(None);
+                    }
+                    if ui.add(pill_button("Xoá danh sách")).clicked() {
+                        self.clear_confirm = true;
+                    }
+                });
             });
     }
 
@@ -2658,7 +2957,7 @@ impl App {
             let steps = [
                 ("1", "Dán link video hoặc playlist vào ô phía trên"),
                 ("2", "Chọn MP4 (video) hoặc âm thanh, rồi bấm “Lấy thông tin”"),
-                ("3", "Bấm “Tải”. File tải xong sẽ chuyển sang mục “Đã tải”"),
+                ("3", "Bấm “Tải”. File tải xong được lưu vào mục “Đã tải”"),
             ];
             for (num, text) in steps {
                 egui::Frame::new()
@@ -2815,19 +3114,28 @@ impl App {
 
                         match &card.state {
                             CardState::Loading => {
-                                ui.label(
-                                    RichText::new("Đang lấy thông tin…")
-                                        .color(pal.muted)
-                                        .size(SIZE_SECONDARY),
-                                );
-                                if ui.add(pill_button("Bỏ khỏi danh sách")).clicked() {
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.label(
+                                        RichText::new("Đang lấy thông tin…")
+                                            .color(pal.muted)
+                                            .size(SIZE_SECONDARY),
+                                    );
+                                });
+                                if removed {
                                     actions.remove = Some(idx);
                                 }
                             }
                             CardState::InfoError(err) => {
-                                ui.label(
-                                    RichText::new("Không lấy được video").color(pal.error).bold_font(),
-                                );
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.label(
+                                        RichText::new("Không lấy được video")
+                                            .color(pal.error)
+                                            .bold_font(),
+                                    );
+                                });
+                                if removed {
+                                    actions.remove = Some(idx);
+                                }
                                 ui.label(RichText::new(err).color(pal.error).size(SIZE_SECONDARY));
                                 ui.add(
                                     egui::Label::new(
@@ -2838,14 +3146,9 @@ impl App {
                                     .truncate(),
                                 );
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(pill_button("Thử lại")).clicked() {
-                                        actions.retry_fetch = Some(card.url.clone());
-                                    }
-                                    if ui.add(pill_button("Bỏ khỏi danh sách")).clicked() {
-                                        actions.remove = Some(idx);
-                                    }
-                                });
+                                if ui.add(pill_button("Thử lại")).clicked() {
+                                    actions.retry_fetch = Some(card.url.clone());
+                                }
                             }
                             CardState::Ready => {
                                 let title = if card.title.is_empty() {
@@ -2853,33 +3156,20 @@ impl App {
                                 } else {
                                     card.title.as_str()
                                 };
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Min),
-                                        |ui| {
-                                            if close_button(ui, 22.0, pal)
-                                                .on_hover_text("Xoá khỏi danh sách")
-                                                .clicked()
-                                            {
-                                                actions.remove = Some(idx);
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Min),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(title)
-                                                                .color(pal.fg)
-                                                                .bold_font()
-                                                                .size(14.0),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
-                                        },
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .color(pal.fg)
+                                                .bold_font()
+                                                .size(14.0),
+                                        )
+                                        .truncate(),
                                     );
                                 });
+                                if removed {
+                                    actions.remove = Some(idx);
+                                }
                                 let dur = info::format_duration(card.duration);
                                 let meta = if card.uploader.is_empty() && dur.is_empty() {
                                     card.url.clone()
@@ -2897,6 +3187,28 @@ impl App {
                                 ui.label(
                                     RichText::new(meta).color(pal.muted).size(SIZE_SECONDARY),
                                 );
+
+                                if card.offer_playlist && card.job.is_none() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Link này nằm trong một playlist, đang lấy 1 video.",
+                                            )
+                                            .color(pal.chip_selected_fg)
+                                            .size(SIZE_SECONDARY),
+                                        );
+                                        let idle = !self.fetching.load(Ordering::Relaxed);
+                                        if ui
+                                            .add_enabled(idle, pill_button("Lấy cả playlist"))
+                                            .clicked()
+                                        {
+                                            actions.expand_playlist = Some(card.url.clone());
+                                        }
+                                        if ui.add(pill_button("Chỉ video này")).clicked() {
+                                            actions.dismiss_playlist = Some(card.url.clone());
+                                        }
+                                    });
+                                }
 
                                 // Chip chất lượng — ẩn khi job đã bắt đầu vì lúc
                                 // đó đổi chất lượng không còn tác dụng.
@@ -2939,6 +3251,19 @@ impl App {
         jobs: &HashMap<String, JobView>,
         actions: &mut CardActions,
     ) {
+        if self.waiting_ffmpeg.iter().any(|(url, _)| *url == card.url) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Chờ có ffmpeg rồi tự tải")
+                        .color(pal.accent)
+                        .size(SIZE_SECONDARY),
+                );
+                if ui.add(pill_button("Hủy")).clicked() {
+                    actions.unqueue = Some(card.url.clone());
+                }
+            });
+            return;
+        }
         let Some(job_id) = card.job.clone() else {
             // Chưa tải: chỉ có một video thì nút này là hành động chính (cam);
             // trong danh sách thì màu cam dành cho nút tải các video đã chọn.
@@ -3017,6 +3342,17 @@ impl App {
                                             job.filename.clone().unwrap_or_default(),
                                         ));
                                     }
+                                }
+                                // Chỉ cho tải bản khác khi đã ghi vào "Đã tải".
+                                if card.saved
+                                    && ui
+                                        .add(pill_button("Tải bản khác"))
+                                        .on_hover_text(
+                                            "Chọn lại chất lượng hoặc đổi MP4/âm thanh rồi tải",
+                                        )
+                                        .clicked()
+                                {
+                                    actions.reset = Some(card.url.clone());
                                 }
                             });
                         });
@@ -3195,7 +3531,11 @@ impl App {
             }
             Some(HistoryAction::Reveal(path)) => paths::reveal_in_file_manager(&path),
             Some(HistoryAction::SaveAs(path, name)) => self.save_copy(path, &name),
-            Some(HistoryAction::Redownload(url)) => self.fetch_urls(vec![url]),
+            Some(HistoryAction::Redownload(url)) => {
+                // Thẻ "đã xong" cũ của link này còn trong danh sách thì thay mới.
+                self.remove_saved_cards(Some(&url));
+                self.fetch_urls(vec![url]);
+            }
             Some(HistoryAction::Remove(path)) => {
                 let thumb = self
                     .history
@@ -3234,7 +3574,7 @@ impl App {
         );
         let mut row = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(rect.shrink(8.0))
+                .max_rect(rect.shrink2(Vec2::new(10.0, 12.0)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         let ui = &mut row;
@@ -4196,6 +4536,17 @@ impl eframe::App for App {
     /// vẫn được ghi vào danh sách.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.collect_finished();
+        self.resume_waiting_downloads();
+        // Đang cài ffmpeg mà có lượt chờ: chạy tiếp để tự tải khi xong, kể cả
+        // khi cửa sổ đang thu nhỏ.
+        if !self.waiting_ffmpeg.is_empty()
+            && self
+                .tools
+                .lock()
+                .is_ok_and(|t| matches!(t.ffmpeg_status, ToolStatus::Working(_, _)))
+        {
+            ctx.request_repaint_after(REPAINT_INTERVAL);
+        }
         // Yêu cầu refresh codec còn chờ từ lúc đang lấy thông tin: đợt cũ
         // xong mới khởi chạy, ngay trên luồng UI nên không đua với đợt mới.
         if !self.fetching.load(Ordering::Relaxed) {
@@ -4229,6 +4580,7 @@ impl eframe::App for App {
                     .collect();
                 cards
                     .iter()
+                    .filter(|c| !c.saved)
                     .filter_map(|c| c.job.as_deref())
                     .any(|id| active.contains(id))
             }
@@ -4261,7 +4613,7 @@ impl eframe::App for App {
             })
             || self.tools.lock().map(|t| {
                 matches!(t.ytdlp_status, ToolStatus::Working(_, _))
-                    || matches!(t.ffmpeg_status, ToolStatus::Working(_, _))
+                    || matches!(t.ffmpeg_status, ToolStatus::Working(_, _) | ToolStatus::Unknown)
                     || matches!(t.js_status, ToolStatus::Working(_, _))
             }).unwrap_or(false);
         if needs_repaint {
@@ -4269,6 +4621,7 @@ impl eframe::App for App {
         }
         // "Theo hệ thống": giao diện thực tế có thể đổi bất cứ lúc nào.
         self.effective_theme = ui.ctx().theme();
+        self.sync_title_bar(ui.ctx());
 
         // Esc đóng panel Cài đặt.
         // Đang gõ trong một ô nhập thì Esc chỉ bỏ focus (egui tự xử lý), lần Esc sau mới đóng.
@@ -4532,6 +4885,21 @@ fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
             .line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Hàng đầu của thẻ: nội dung bên trái, nút ✕ ở góc phải trên — mọi trạng thái
+/// của thẻ dùng chung một cách bỏ khỏi danh sách. Trả về `true` khi bấm ✕.
+fn card_header(ui: &mut egui::Ui, pal: &Palette, add_title: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut removed = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            removed = close_button(ui, 22.0, pal)
+                .on_hover_text("Bỏ khỏi danh sách")
+                .clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), add_title);
+        });
+    });
+    removed
 }
 
 /// Nút nhỏ hình viên thuốc. `small()` của egui bỏ hết đệm trên/dưới nên viền
@@ -5454,6 +5822,34 @@ fn finish_ytdlp_install(tools: &Arc<Mutex<ToolState>>, result: anyhow::Result<St
     }
 }
 
+/// App tự cài được ffmpeg không: chỉ trên Windows và khi người dùng không đặt
+/// đường dẫn riêng.
+fn can_install_ffmpeg(custom_path: &Option<String>) -> bool {
+    cfg!(target_os = "windows") && !has_custom_tool_path(Tool::Ffmpeg, &None, custom_path)
+}
+
+/// Cài ffmpeg và cập nhật trạng thái. Gọi sau khi `try_begin_install` thành công.
+async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
+    let result = install_with_progress(tools, Tool::Ffmpeg, UpdateChannel::Stable).await;
+    let path = ffmpeg::managed_path();
+    let version = match result {
+        Ok(_) => ffmpeg::version(&path).await.ok(),
+        Err(_) => None,
+    };
+    if let Ok(mut t) = tools.lock() {
+        match result {
+            Ok(_) => {
+                t.ffmpeg_path = Some(path);
+                t.ffmpeg_version = version;
+                t.ffmpeg_status = ToolStatus::Ready;
+                t.ffmpeg_update = UpdateCheck::UpToDate;
+            }
+            Err(e) => t.ffmpeg_status = ToolStatus::Failed(e.to_string()),
+        }
+    }
+    sync_manager_tools(tools, manager);
+}
+
 /// Báo đường dẫn công cụ hiện tại cho bộ quản lý tải (giữ nguyên thư mục lưu).
 fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
     // Giữ khoá trong lúc cập nhật để hai tác vụ (yt-dlp, ffmpeg) xong cùng lúc
@@ -5578,6 +5974,31 @@ fn has_video_id(url: &str) -> bool {
         }),
         None => false,
     }
+}
+
+/// Nhãn nút tải hàng loạt theo chế độ đang chọn.
+fn batch_download_label(mode: FormatMode, audio: AudioFormat, count: usize) -> String {
+    match mode {
+        FormatMode::Video => format!("⬇  Tải {count} video đã chọn"),
+        FormatMode::Audio => format!(
+            "⬇  Tải âm thanh {} ({count} mục đã chọn)",
+            audio.short_label()
+        ),
+    }
+}
+
+/// Chế độ "Tự động" gặp link vừa có mã video vừa có playlist
+/// (`watch?v=…&list=…`): lấy một video, nhưng nên hỏi có lấy cả danh sách không.
+fn should_offer_playlist(url: &str, mode: PlaylistMode) -> bool {
+    mode == PlaylistMode::Auto
+        && has_video_id(url)
+        && url.split_once('?').is_some_and(|(_, query)| {
+            let query = query.split('#').next().unwrap_or_default();
+            query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, value)| key == "list" && !value.is_empty())
+            })
+        })
 }
 
 /// Tải ảnh thumbnail và lưu vào cache để thẻ video hiển thị.
@@ -5712,8 +6133,8 @@ fn set_card_error(cards: &Arc<Mutex<Vec<Arc<Card>>>>, url: &str, message: &str) 
 /// `(mã job, mục đã tải)`.
 ///
 /// `outcome` cho biết trạng thái và file kết quả của một job. Thẻ có job xong
-/// nhưng không rõ file nằm đâu thì bỏ qua. Người gọi chỉ xoá thẻ sau khi
-/// lưu lịch sử thành công (xem `collect_finished`).
+/// nhưng không rõ file nằm đâu, hoặc đã ghi rồi, thì bỏ qua. Người gọi chỉ
+/// đánh dấu thẻ sau khi lưu lịch sử thành công (xem `collect_finished`).
 fn peek_finished(
     cards: &[Arc<Card>],
     outcome: impl Fn(&str) -> Option<(JobStatus, Option<PathBuf>)>,
@@ -5724,6 +6145,9 @@ fn peek_finished(
         let Some(job_id) = card.job.as_ref() else {
             continue;
         };
+        if card.saved {
+            continue;
+        }
         let Some((JobStatus::Done, Some(path))) = outcome(job_id) else {
             continue;
         };
@@ -6553,6 +6977,42 @@ mod tests {
         assert_eq!(item.title, "bai.mp3");
         assert!(item.audio);
         assert_eq!(item.finished_at, 42);
+    }
+
+    #[test]
+    fn saved_card_is_not_recorded_twice() {
+        let mut card = Card::new("u1".to_string());
+        card.job = Some("done".to_string());
+        card.saved = true;
+        let outcome = |_: &str| Some((JobStatus::Done, Some(PathBuf::from("out/bai.mp4"))));
+        assert!(peek_finished(&[Arc::new(card)], outcome, 42).is_empty());
+    }
+
+    #[test]
+    fn batch_label_follows_the_selected_mode() {
+        assert_eq!(
+            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 5),
+            "⬇  Tải 5 video đã chọn"
+        );
+        assert_eq!(
+            batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5),
+            "⬇  Tải âm thanh MP3 (5 mục đã chọn)"
+        );
+    }
+
+    #[test]
+    fn playlist_is_offered_only_for_video_links_with_a_list_in_auto_mode() {
+        let url = "https://www.youtube.com/watch?v=abc&list=PLx";
+        assert!(should_offer_playlist(url, PlaylistMode::Auto));
+        assert!(!should_offer_playlist(url, PlaylistMode::Single));
+        assert!(!should_offer_playlist(url, PlaylistMode::Full));
+        for other in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://www.youtube.com/watch?v=abc&list=",
+            "https://www.youtube.com/playlist?list=PLx",
+        ] {
+            assert!(!should_offer_playlist(other, PlaylistMode::Auto), "{other}");
+        }
     }
 
     #[test]
