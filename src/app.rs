@@ -2187,17 +2187,15 @@ impl App {
                             Err(_) => ("yt-dlp: …".to_string(), pal.muted),
                         };
 
-                        // Màu nút chuyển dần sang cam khi panel Cài đặt mở —
-                        // cùng ngôn ngữ tô nền dịu với nút "Đã tải".
                         let open_t = ui.ctx().animate_bool_with_time(
                             egui::Id::unique("settings_gear_anim"),
                             self.show_settings,
                             motion_time(ui, MOTION_TIME),
                         );
-                        // Chữ giữ nguyên màu (giống nút "Đã tải"); trạng thái
-                        // mở thể hiện bằng nền và viền.
+                        // Nền không đổi khi mở panel; trạng thái mở chỉ thể
+                        // hiện bằng viền cam, chữ giữ nguyên như nút "Đã tải".
                         let gear = egui::Button::new(RichText::new("⚙  Cài đặt").color(pal.fg))
-                        .fill(pal.card_bg.lerp_to_gamma(pal.accent_soft, open_t))
+                        .fill(pal.card_bg)
                         .stroke(Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)));
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
