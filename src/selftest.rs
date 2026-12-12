@@ -19,14 +19,17 @@ pub async fn run(
     template: Option<String>,
 ) -> Result<()> {
     paths::ensure_dirs()?;
-    paths::clear_tmp_dir();
     // Giữ khoá phiên suốt lúc chạy: GUI mở sau đó sẽ thấy phiên này còn sống
     // và không xoá thư mục tạm đang tải dở (xem `clear_dead_sessions`).
+    // Lấy khoá trước khi dọn thư mục tạm để GUI không xoá giữa chừng.
     let _session_lock = paths::SessionLock::session_only().ok();
+    paths::clear_tmp_dir();
     println!("== Rust yt-dlp GUI: self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 
-    let ytdlp = ytdlp::managed_path();
+    let ytdlp = ytdlp::find_existing()
+        .or_else(|| paths::find_in_path(ytdlp::binary_name()))
+        .unwrap_or_else(ytdlp::managed_path);
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
         let version = ytdlp::install_latest(UpdateChannel::Stable, None).await?;

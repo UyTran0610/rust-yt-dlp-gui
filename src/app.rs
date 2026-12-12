@@ -415,6 +415,9 @@ struct JobView {
     phase_label: &'static str,
 }
 
+/// Ảnh chụp thẻ + job dùng chung trong một khung hình (`logic` → `ui`).
+type FrameSnapshot = (Vec<Arc<Card>>, HashMap<String, JobView>);
+
 impl From<&crate::download::Job> for JobView {
     fn from(j: &crate::download::Job) -> Self {
         Self {
@@ -539,11 +542,15 @@ pub struct App {
     /// Mốc phát hiện job Done đầu tiên trong đợt — chờ ngắn để gộp nhiều lượt
     /// hoàn tất gần nhau thành một lần ghi `history.json`.
     finished_pending_since: Option<std::time::Instant>,
-    /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: `(url, chế độ lúc bấm)`.
+    /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: url → chế độ lúc bấm.
     /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
-    waiting_ffmpeg: Vec<(String, FormatMode)>,
+    /// HashMap để kiểm tra mỗi thẻ là O(1), không quét tuyến tính mỗi frame.
+    waiting_ffmpeg: HashMap<String, FormatMode>,
     /// Cửa sổ có focus ở khung hình trước không (xem `sync_title_bar`).
     title_bar_focused: bool,
+    /// Ảnh chụp thẻ+job của khung hiện tại: `logic` chụp một lần, `ui` dùng lại
+    /// thay vì khoá và quét cards/jobs lần nữa trong cùng khung.
+    frame_snapshot: Option<FrameSnapshot>,
 }
 
 /// Có cần gửi (lại) theme cho thanh tiêu đề không: chỉ khi cửa sổ thật sự
@@ -574,10 +581,9 @@ impl App {
         let session_lock = Some(session_lock);
         // Dọn thư mục tạm của các phiên đã chết ở nền: phiên trước tắt đột ngột
         // giữa lúc tải dở có thể để lại hàng GB, xoá đồng bộ sẽ treo khởi động.
-        rt.spawn_blocking(|| {
-            paths::clear_dead_sessions();
-            paths::clear_tmp_dir();
-        });
+        // Không clear_tmp_dir() ở đây: chạy sau clear_dead_sessions chậm sẽ xoá
+        // trúng thư mục tmp của lượt tải vừa bắt đầu ngay sau khi mở app.
+        rt.spawn_blocking(paths::clear_dead_sessions);
 
         // Font mặc định của egui không có dấu tiếng Việt → nhúng DejaVu Sans.
         let mut fonts = egui::FontDefinitions::default();
@@ -654,11 +660,18 @@ impl App {
         let output_dir = settings.output_dir();
         let theme = settings.theme;
 
+        // ffmpeg đã có trên đĩa thì ghi ngay vào cấu hình: tải bấm trước khi
+        // `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
+        let seeded_ffmpeg = Settings::tool_path(&settings.ffmpeg_path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(ffmpeg::find_existing)
+            .or_else(|| paths::find_in_path(ffmpeg::binary_name()));
         let manager = Arc::new(JobManager::new(
             rt.clone(),
             ToolConfig {
                 ytdlp: ytdlp::find_existing().unwrap_or_else(ytdlp::managed_path),
-                ffmpeg: None,
+                ffmpeg: seeded_ffmpeg.clone(),
                 ytdlp_version: None,
                 output_dir: output_dir.clone(),
             },
@@ -718,9 +731,13 @@ impl App {
             history_generation: 0,
             history_filter_cache: None,
             finished_pending_since: None,
-            waiting_ffmpeg: Vec::new(),
+            waiting_ffmpeg: HashMap::new(),
             title_bar_focused: false,
+            frame_snapshot: None,
         };
+        if let Ok(mut t) = app.tools.lock() {
+            t.ffmpeg_path = seeded_ffmpeg;
+        }
         app.apply_theme(cc.egui_ctx.clone());
         app.effective_theme = cc.egui_ctx.theme();
         cc.egui_ctx
@@ -913,6 +930,7 @@ impl App {
             g
         };
         self.rt.spawn(async move {
+            let has_custom = custom_ytdlp.is_some();
             match custom_ytdlp
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
@@ -949,6 +967,11 @@ impl App {
                     // không ghi đè đường dẫn tuỳ chỉnh hay bản trên PATH của người dùng.
                     if is_managed && check_due {
                       if let Ok(latest) = ytdlp::latest_version(channel).await {
+                        // Kênh/đường dẫn đổi trong lúc chờ: đợt mới đã xử lý,
+                        // không cài bản của kênh cũ đè lên tools\yt-dlp.exe.
+                        if tools.lock().map(|t| t.ytdlp_gen != gen).unwrap_or(false) {
+                            return;
+                        }
                         if is_newer_version(&latest, version.as_deref().unwrap_or("")) {
                           if try_begin_install(&tools, Tool::Ytdlp) {
                             match install_with_progress(&tools, Tool::Ytdlp, channel).await {
@@ -974,7 +997,16 @@ impl App {
                     // Mất mạng: bỏ qua, không báo lỗi khi vừa mở app.
                 }
                 None => {
-                    if try_begin_install(&tools, Tool::Ytdlp) {
+                    // Đã đặt đường dẫn riêng mà file không có: không tự tải
+                    // bản quản lý vào tools\ (sẽ không bao giờ được dùng).
+                    if has_custom {
+                        if let Ok(mut t) = tools.lock() {
+                            if t.ytdlp_gen == gen {
+                                t.ytdlp_status = ToolStatus::Missing;
+                                t.ytdlp_path = None;
+                            }
+                        }
+                    } else if try_begin_install(&tools, Tool::Ytdlp) {
                         let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
                         finish_ytdlp_install(&tools, result);
                     }
@@ -1010,6 +1042,9 @@ impl App {
                 }
                 t.js_path = found.as_ref().map(|r| r.path.clone());
                 t.js_kind = found.as_ref().map(|r| r.kind);
+                if found.is_none() {
+                    t.js_version = None;
+                }
                 t.js_status = match choice {
                     // Người dùng chủ động tắt → không coi là lỗi.
                     JsRuntimeChoice::None => ToolStatus::Ready,
@@ -1466,12 +1501,31 @@ impl App {
         self.notice.set(format!("Đã nhập {added} URL từ file"), false);
     }
 
+    /// Dọn sau khi thẻ đã bị gỡ khỏi danh sách: thumbnail, chiều cao đã đo,
+    /// job đã kết thúc. Một chỗ duy nhất để trường mới của thẻ không bị sót
+    /// ở một trong các nơi xoá thẻ. Không dùng cho thẻ đang tải bị xoá lẻ
+    /// (`remove_card`): ở đó phải huỷ rồi chờ tiến trình dừng mới quên job.
+    fn purge_cards(&mut self, removed: Vec<Arc<Card>>) {
+        let thumbs: Vec<String> = removed
+            .iter()
+            .filter(|c| !c.thumbnail.is_empty())
+            .map(|c| c.thumbnail.clone())
+            .collect();
+        self.drop_thumbnails(&thumbs);
+        for card in &removed {
+            self.card_heights.remove(&card.uid);
+            if let Some(id) = &card.job {
+                self.manager.forget(id);
+            }
+        }
+    }
+
     /// Xoá các thẻ không còn phiên tải đang chạy (giữ lại thẻ đang tải).
     fn clear_idle_cards(&mut self) {
         // Ghi lịch sử các job vừa xong trước khi quên job cùng thẻ bị xoá.
         self.collect_finished(true);
         self.fetch_cancel.store(true, Ordering::Relaxed);
-        let (forget_ids, thumb_urls, removed_uids) = {
+        let removed: Vec<Arc<Card>> = {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
@@ -1479,9 +1533,7 @@ impl App {
             let ids: Vec<String> = cards.iter().filter_map(|c| c.job.clone()).collect();
             let statuses = manager.statuses(&ids);
             let mut kept: Vec<Arc<Card>> = Vec::new();
-            let mut forget_ids: Vec<String> = Vec::new();
-            let mut thumb_urls: Vec<String> = Vec::new();
-            let mut removed_uids: Vec<u64> = Vec::new();
+            let mut removed: Vec<Arc<Card>> = Vec::new();
             for card in cards.drain(..) {
                 let active = match &card.job {
                     Some(id) => matches!(
@@ -1493,33 +1545,21 @@ impl App {
                 if active {
                     kept.push(card);
                 } else {
-                    if !card.thumbnail.is_empty() {
-                        thumb_urls.push(card.thumbnail.clone());
-                    }
-                    if let Some(id) = &card.job {
-                        forget_ids.push(id.clone());
-                    }
-                    removed_uids.push(card.uid);
+                    removed.push(card);
                 }
             }
             *cards = kept;
-            (forget_ids, thumb_urls, removed_uids)
+            removed
         };
-        for uid in &removed_uids {
-            self.card_heights.remove(uid);
-        }
-        self.drop_thumbnails(&thumb_urls);
-        for id in &forget_ids {
-            self.manager.forget(id);
-        }
+        self.purge_cards(removed);
         self.prune_waiting();
     }
 
     /// Bỏ các lượt chờ ffmpeg mà thẻ không còn nữa.
     fn prune_waiting(&mut self) {
         if let Ok(cards) = self.cards.lock() {
-            self.waiting_ffmpeg
-                .retain(|(url, _)| cards.iter().any(|c| &c.url == url));
+            let urls: HashSet<&str> = cards.iter().map(|c| c.url.as_str()).collect();
+            self.waiting_ffmpeg.retain(|url, _| urls.contains(url.as_str()));
         }
     }
 
@@ -1536,14 +1576,7 @@ impl App {
             *cards = kept;
             removed
         };
-        let thumbs: Vec<String> = removed.iter().map(|c| c.thumbnail.clone()).collect();
-        self.drop_thumbnails(&thumbs);
-        for card in removed {
-            self.card_heights.remove(&card.uid);
-            if let Some(id) = &card.job {
-                self.manager.forget(id);
-            }
-        }
+        self.purge_cards(removed);
     }
 
     /// Xoá một thẻ theo `uid`; nếu đang tải thì huỷ phiên tải trước.
@@ -1574,6 +1607,17 @@ impl App {
             }
         }
         self.prune_waiting();
+    }
+
+    /// Đợt lấy thông tin mới có bắt đầu được ngay không — kiểm tra trước khi
+    /// xoá thẻ cũ để retry/redownload không làm mất thẻ khi `fetch_urls` từ chối.
+    fn can_fetch(&self) -> bool {
+        !self.fetching.load(Ordering::Relaxed)
+            && self
+                .tools
+                .lock()
+                .map(|t| t.ytdlp_path.is_some())
+                .unwrap_or(false)
     }
 
     fn fetch_urls(&mut self, urls: Vec<String>) {
@@ -1646,15 +1690,7 @@ impl App {
                 cards.push(Arc::new(card));
             }
         }
-        let dropped_thumbs: Vec<String> =
-            dropped_saved.iter().map(|c| c.thumbnail.clone()).collect();
-        self.drop_thumbnails(&dropped_thumbs);
-        for card in &dropped_saved {
-            self.card_heights.remove(&card.uid);
-            if let Some(id) = &card.job {
-                self.manager.forget(id);
-            }
-        }
+        self.purge_cards(dropped_saved);
         self.spawn_fetch(ytdlp, pending, playlist_mode, skipped_urls);
     }
 
@@ -1678,8 +1714,8 @@ impl App {
             };
             std::mem::replace(slot, Arc::new(Card::new(url.to_string())))
         };
-        self.card_heights.remove(&old.uid);
-        self.waiting_ffmpeg.retain(|(u, _)| u != url);
+        self.purge_cards(vec![old]);
+        self.waiting_ffmpeg.remove(url);
         self.notice.clear();
         self.spawn_fetch(ytdlp, vec![url.to_string()], PlaylistMode::Full, 0);
     }
@@ -1908,15 +1944,18 @@ impl App {
             // 4b. URL nào không có kết quả (lỗi bên trong, task chết) thì báo lỗi
             //     cho thẻ — không để thẻ kẹt ở "Đang lấy thông tin…".
             let stuck: Vec<String> = match cards.lock() {
-                Ok(cs) => expected
-                    .iter()
-                    .filter(|url| {
-                        cs.iter().any(|c| {
-                            &c.url == *url && matches!(c.state, CardState::Loading)
-                        })
-                    })
-                    .cloned()
-                    .collect(),
+                Ok(cs) => {
+                    let loading: HashSet<&str> = cs
+                        .iter()
+                        .filter(|c| matches!(c.state, CardState::Loading))
+                        .map(|c| c.url.as_str())
+                        .collect();
+                    expected
+                        .iter()
+                        .filter(|url| loading.contains(url.as_str()))
+                        .cloned()
+                        .collect()
+                }
                 Err(_) => Vec::new(),
             };
             for url in stuck {
@@ -1972,12 +2011,13 @@ impl App {
             || Settings::trimmed(&self.settings.download_sections).is_some()
     }
 
-    /// Chưa dò xong (`Unknown`) thì coi như có, để không chặn nhầm.
+    /// `Unknown` (chưa dò xong) và chưa có đường dẫn → chưa chắc chắn có
+    /// ffmpeg: xếp vào `waiting_ffmpeg` thay vì tải thiếu --ffmpeg-location.
     fn ffmpeg_available(&self) -> bool {
         self.tools
             .lock()
-            .map(|t| t.ffmpeg_path.is_some() || matches!(t.ffmpeg_status, ToolStatus::Unknown))
-            .unwrap_or(true)
+            .map(|t| t.ffmpeg_path.is_some())
+            .unwrap_or(false)
     }
 
     fn start_download(&mut self, url: &str, title: &str, format_id: Option<String>) {
@@ -2014,11 +2054,10 @@ impl App {
         // Thiếu ffmpeg: để tải xong mới lỗi thì file tạm bị xoá, tốn băng
         // thông. Xếp hàng chờ, banner phía trên mời cài ngay.
         if self.needs_ffmpeg(mode) && !self.ffmpeg_available() {
-            self.waiting_ffmpeg.retain(|(u, _)| u != url);
-            self.waiting_ffmpeg.push((url.to_string(), mode));
+            self.waiting_ffmpeg.insert(url.to_string(), mode);
             return;
         }
-        self.waiting_ffmpeg.retain(|(u, _)| u != url);
+        self.waiting_ffmpeg.remove(url);
         let job_id = self
             .manager
             .start(url.to_string(), title.to_string(), mode, format_id);
@@ -2776,13 +2815,13 @@ impl App {
                 } else {
                     selected
                 };
-                clipboard::set_text(content);
+                ui.ctx().copy_text(content);
                 ui.close();
             }
             if ui.button("Cắt").clicked() {
                 let selected = clipboard::selected_text(&self.url_input, &edit_state_id, ui.ctx());
                 if !selected.is_empty() {
-                    clipboard::set_text(selected);
+                    ui.ctx().copy_text(selected);
                     clipboard::cut(&mut self.url_input, &edit_state_id, ui.ctx());
                 }
                 ui.close();
@@ -2816,12 +2855,14 @@ impl App {
         jobs: &HashMap<String, JobView>,
     ) {
         // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
+        let waiting_urls: HashSet<&str> =
+            self.waiting_ffmpeg.keys().map(|u| u.as_str()).collect();
         let ready_count = cards
             .iter()
             .filter(|c| {
                 c.state == CardState::Ready
                     && c.chosen
-                    && !self.waiting_ffmpeg.iter().any(|(url, _)| *url == c.url)
+                    && !waiting_urls.contains(c.url.as_str())
                     && status_needs_download(
                         c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
                     )
@@ -2948,28 +2989,29 @@ impl App {
                     self.remove_card(uid);
                 }
                 if let Some(url) = actions.retry_fetch {
-                    // Bỏ thẻ lỗi rồi lấy thông tin lại từ đầu (kèm ảnh thu nhỏ
-                    // cũ, không giữ lại ảnh của thẻ đã xoá).
-                    let thumb = self.cards.lock().ok().and_then(|mut cs| {
-                        let thumb = cs
-                            .iter()
-                            .find(|c| c.url == url)
-                            .map(|c| c.thumbnail.clone());
-                        let removed_uids: Vec<u64> = cs
-                            .iter()
-                            .filter(|c| c.url == url)
-                            .map(|c| c.uid)
-                            .collect();
-                        cs.retain(|c| c.url != url);
-                        for uid in removed_uids {
-                            self.card_heights.remove(&uid);
-                        }
-                        thumb
-                    });
-                    if let Some(thumb) = thumb {
-                        self.drop_thumbnail(&thumb);
+                    // Chỉ bỏ thẻ lỗi khi đợt lấy mới chắc chắn chạy được:
+                    // fetch_urls từ chối lúc đang lấy thì thẻ phải còn nguyên.
+                    if self.can_fetch() {
+                        let removed: Vec<Arc<Card>> = self.cards.lock().map(|mut cs| {
+                            let mut removed = Vec::new();
+                            cs.retain(|c| {
+                                if c.url == url {
+                                    removed.push(c.clone());
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            removed
+                        }).unwrap_or_default();
+                        self.purge_cards(removed);
+                        self.fetch_urls(vec![url]);
+                    } else {
+                        self.notice.set(
+                            "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
+                            false,
+                        );
                     }
-                    self.fetch_urls(vec![url]);
                 }
                 if let Some(uid) = actions.toggle_chosen {
                     if let Ok(mut cs) = self.cards.lock() {
@@ -2994,7 +3036,7 @@ impl App {
                     }
                 }
                 if let Some(url) = actions.unqueue {
-                    self.waiting_ffmpeg.retain(|(u, _)| *u != url);
+                    self.waiting_ffmpeg.remove(&url);
                 }
                 if let Some(url) = actions.dismiss_playlist {
                     if let Ok(mut cs) = self.cards.lock() {
@@ -3408,7 +3450,7 @@ impl App {
         jobs: &HashMap<String, JobView>,
         actions: &mut CardActions,
     ) {
-        if self.waiting_ffmpeg.iter().any(|(url, _)| *url == card.url) {
+        if self.waiting_ffmpeg.contains_key(&card.url) {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Chờ có ffmpeg rồi tự tải")
@@ -3686,9 +3728,16 @@ impl App {
             Some(HistoryAction::Reveal(path)) => paths::reveal_in_file_manager(&path),
             Some(HistoryAction::SaveAs(path, name)) => self.save_copy(path, &name),
             Some(HistoryAction::Redownload(url)) => {
-                // Thẻ "đã xong" cũ của link này còn trong danh sách thì thay mới.
-                self.remove_saved_cards(Some(&url));
-                self.fetch_urls(vec![url]);
+                // Chỉ thay thẻ cũ khi đợt lấy mới chắc chắn chạy được.
+                if self.can_fetch() {
+                    self.remove_saved_cards(Some(&url));
+                    self.fetch_urls(vec![url]);
+                } else {
+                    self.notice.set(
+                        "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
+                        false,
+                    );
+                }
             }
             Some(HistoryAction::Remove(path)) => {
                 let thumb = self
@@ -4577,6 +4626,9 @@ impl App {
                 // Ép kiểm tra kênh mới ngay: nếu không, chặn 24 giờ trong
                 // resolve_tools giữ nguyên trạng thái cập nhật của kênh cũ.
                 self.settings.last_update_check_at = 0;
+                if let Ok(mut t) = self.tools.lock() {
+                    t.ytdlp_update = UpdateCheck::Idle;
+                }
                 d.changed = true;
                 d.tools_changed = true;
             }
@@ -4734,28 +4786,28 @@ impl eframe::App for App {
                 }
             }
         }
-        // Còn phiên tải nào gắn với thẻ thì phải chạy tiếp để thu kết quả (kể
-        // cả job vừa xong ngay sau lần thu ở trên).
-        let pending = match (self.cards.lock(), self.manager.jobs.lock()) {
-            (Ok(cards), Ok(jobs)) => {
-                let active: HashSet<&str> = jobs
-                    .iter()
-                    .filter(|j| {
+        // Chụp thẻ+job một lần cho cả khung: `ui` dùng lại ảnh chụp này thay
+        // vì khoá và quét lại. Còn phiên tải gắn với thẻ thì chạy tiếp để thu
+        // kết quả (kể cả job vừa xong ngay sau lần thu ở trên).
+        let cards_snapshot: Vec<Arc<Card>> = self
+            .cards
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let jobs_snapshot = self.jobs_snapshot(&cards_snapshot);
+        let pending = cards_snapshot.iter().any(|c| {
+            !c.saved
+                && c.job
+                    .as_ref()
+                    .and_then(|id| jobs_snapshot.get(id))
+                    .is_some_and(|j| {
                         matches!(
                             j.status,
                             JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging
                         ) || (j.status == JobStatus::Done && j.path.is_some())
                     })
-                    .map(|j| j.id.as_str())
-                    .collect();
-                cards
-                    .iter()
-                    .filter(|c| !c.saved)
-                    .filter_map(|c| c.job.as_deref())
-                    .any(|id| active.contains(id))
-            }
-            _ => false,
-        };
+        });
+        self.frame_snapshot = Some((cards_snapshot, jobs_snapshot));
         if pending {
             ctx.request_repaint_after(REPAINT_INTERVAL);
         }
@@ -4797,13 +4849,20 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Ảnh chụp dùng chung cho cả khung hình: tránh clone + quét job lặp theo từng thẻ.
-        let cards_snapshot: Vec<Arc<Card>> = self
-            .cards
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_default();
-        let jobs_snapshot = self.jobs_snapshot(&cards_snapshot);
+        // Ảnh chụp do `logic` chụp đầu khung; khung không qua logic (hiếm)
+        // thì chụp tại đây.
+        let (cards_snapshot, jobs_snapshot) = match self.frame_snapshot.take() {
+            Some(snap) => snap,
+            None => {
+                let cards_snapshot: Vec<Arc<Card>> = self
+                    .cards
+                    .lock()
+                    .map(|c| c.clone())
+                    .unwrap_or_default();
+                let jobs_snapshot = self.jobs_snapshot(&cards_snapshot);
+                (cards_snapshot, jobs_snapshot)
+            }
+        };
         let needs_repaint = self.fetching.load(Ordering::Relaxed)
             || jobs_snapshot.values().any(|j| {
                 matches!(

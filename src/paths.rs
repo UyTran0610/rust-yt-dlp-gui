@@ -297,7 +297,9 @@ pub fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
     };
     let mut candidate = dir.join(format!("{stem}{ext}"));
     let mut n = 1;
-    while candidate.exists() {
+    // symlink_metadata: exists() trả false trên symlink hỏng/reparse point
+    // trong khi create_new vẫn báo AlreadyExists — vòng lặp sẽ đứng yên.
+    while candidate.symlink_metadata().is_ok() {
         candidate = dir.join(format!("{stem} ({n}){ext}"));
         n += 1;
     }
@@ -311,7 +313,9 @@ pub fn reveal_in_file_manager(path: &Path) {
         let mut cmd = std::process::Command::new("explorer");
         // raw_arg: Explorer cần /select,"<path>". Để Command tự quote cả cụm
         // "/select,<path>" thì Explorer mở nhầm thư mục Documents.
-        cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+        // Explorer không nhận "/" trong đường dẫn chọn file (mở nhầm Documents).
+        let display = path.display().to_string().replace('/', "\\");
+        cmd.raw_arg(format!("/select,\"{display}\""));
         crate::proc::hide_console(&mut cmd);
         let _ = cmd.spawn();
     }

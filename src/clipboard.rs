@@ -9,12 +9,6 @@ pub fn get_text() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn set_text(text: String) {
-    if let Ok(mut c) = arboard::Clipboard::new() {
-        let _ = c.set_text(text);
-    }
-}
-
 /// Vùng đang bôi đen trong ô nhập (đơn vị byte).
 pub fn selection(text: &str, id: &Id, ctx: &Context) -> Option<(usize, usize)> {
     let state = egui::widgets::text_edit::TextEditState::load(ctx, *id)?;
@@ -81,4 +75,27 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
 
 fn byte_to_char(text: &str, byte_pos: usize) -> usize {
     text[..byte_pos.min(text.len())].chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_byte_offsets_handle_vietnamese_multibyte() {
+        // T(1) i(1) ế(3 byte) n g: chỉ số ký tự 3 bắt đầu ở byte 5.
+        let text = "Tiếng Việt";
+        assert_eq!(char_to_byte(text, 0), 0);
+        assert_eq!(char_to_byte(text, 2), 2);
+        assert_eq!(char_to_byte(text, 3), 5);
+        assert_eq!(char_to_byte(text, 5), 7);
+        assert_eq!(byte_to_char(text, 5), 3);
+        assert_eq!(byte_to_char(text, 7), 5);
+        // Vượt cuối chuỗi → kẹp về cuối.
+        assert_eq!(char_to_byte(text, 999), text.len());
+        assert_eq!(byte_to_char(text, 999), text.chars().count());
+        // Chữ 2 byte ở đầu chuỗi.
+        assert_eq!(char_to_byte("àb", 1), 2);
+        assert_eq!(byte_to_char("àb", 2), 1);
+    }
 }

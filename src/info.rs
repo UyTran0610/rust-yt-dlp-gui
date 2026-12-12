@@ -195,13 +195,13 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     cmd.arg("--").arg(url);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
     let child = cmd
         .spawn()
         .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
     let pid = child.id();
     // Drop guard: huỷ future (xoá danh sách giữa đợt dò) cũng giết cả cây,
-    // không chỉ tiến trình cha PyInstaller.
+    // không chỉ tiến trình cha PyInstaller. Không kill_on_drop: sẽ giết cha
+    // trước khi taskkill của guard kịp tìm thấy PID.
     let mut guard = crate::proc::KillTreeOnDrop::new(pid);
     let out = tokio::select! {
         res = child.wait_with_output() => {
@@ -211,6 +211,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
             if let Some(pid) = pid {
                 crate::proc::kill_tree(pid);
             }
+            guard.disarm();
             bail!("yt-dlp không phản hồi trong 120 giây");
         }
     };
@@ -521,6 +522,38 @@ mod tests {
         let formats = build_formats(raw, None);
         assert_eq!(formats[0].size_bytes, None);
         assert_eq!(formats[0].label, "720p");
+    }
+
+    #[test]
+    fn build_formats_prefix_fallback_and_muxed_no_audio_add() {
+        // Chỉ có VP9: lọc "avc" rỗng thì giữ nguyên danh sách thay vì trống.
+        // Format muxed (đã có tiếng) không cộng thêm dung lượng âm thanh.
+        let raw = vec![
+            RawFormat {
+                format_id: Some("248".into()),
+                height: Some(1080),
+                fps: Some(30.0),
+                vcodec: Some("vp09.00.40.08".into()),
+                acodec: Some("opus".into()),
+                tbr: Some(2000.0),
+                filesize: Some(30_000_000),
+                filesize_approx: None,
+            },
+            RawFormat {
+                format_id: Some("251".into()),
+                height: None,
+                fps: None,
+                vcodec: Some("none".into()),
+                acodec: Some("opus".into()),
+                tbr: None,
+                filesize: Some(5_000_000),
+                filesize_approx: None,
+            },
+        ];
+        let formats = build_formats(raw, Some("avc"));
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].id, "248");
+        assert_eq!(formats[0].size_bytes, Some(30_000_000));
     }
 
     #[test]

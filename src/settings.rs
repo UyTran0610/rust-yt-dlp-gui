@@ -146,6 +146,14 @@ impl VideoCodec {
         }
     }
 
+    /// Bộ lọc video khi chưa có `format_id` cụ thể.
+    pub fn video_selector(self) -> &'static str {
+        match self {
+            VideoCodec::Best => "bestvideo",
+            VideoCodec::Compatible => "bestvideo[vcodec^=avc]",
+        }
+    }
+
     pub fn audio_selector(self) -> &'static str {
         match self {
             VideoCodec::Best => "bestaudio",

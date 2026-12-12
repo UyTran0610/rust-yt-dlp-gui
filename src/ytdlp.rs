@@ -73,12 +73,13 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
     cmd.arg(arg);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
     let child = cmd
         .spawn()
         .with_context(|| format!("Không chạy được {}", path.display()))?;
     let pid = child.id();
+    // Không kill_on_drop: guard dưới đây diệt cả cây khi future bị huỷ, còn
+    // kill_on_drop sẽ giết cha trước khi taskkill kịp tìm thấy PID.
     let mut guard = crate::proc::KillTreeOnDrop::new(pid);
     let out = tokio::select! {
         res = child.wait_with_output() => {
@@ -88,10 +89,14 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
             if let Some(pid) = pid {
                 crate::proc::kill_tree(pid);
             }
+            guard.disarm();
             bail!("{} không phản hồi trong 15 giây", path.display());
         }
     };
     guard.disarm();
+    if !out.status.success() {
+        bail!("{} thoát với lỗi khi đọc phiên bản", path.display());
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().next().unwrap_or_default().trim().to_string())
 }
@@ -118,28 +123,32 @@ pub(crate) async fn verify_and_extract_exe(
 }
 
 fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
-    let file = std::fs::File::open(zip_path)
-        .with_context(|| format!("Không mở được {}", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
     let tmp_target = paths::tools_dir().join(format!("{exe_name}.new"));
-    let mut extracted = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name().unwrap_or_default().to_string();
-        let base = name.rsplit('/').next().unwrap_or_default();
-        if base == exe_name {
-            let mut out = std::fs::File::create(&tmp_target)
-                .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
-            std::io::copy(&mut entry, &mut out)?;
-            extracted = true;
-            break;
+    // Zip lỗi giữa chừng (thiếu exe, hỏng) vẫn phải xoá zip đã tải và file
+    // `.new` dở dang — mỗi lỗi sớm trước đây để lại zip ~114 MB trong tools\.
+    let result = (|| -> Result<PathBuf> {
+        let file = std::fs::File::open(zip_path)
+            .with_context(|| format!("Không mở được {}", zip_path.display()))?;
+        let mut archive =
+            zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name().unwrap_or_default().to_string();
+            let base = name.rsplit('/').next().unwrap_or_default();
+            if base == exe_name {
+                let mut out = std::fs::File::create(&tmp_target)
+                    .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
+                std::io::copy(&mut entry, &mut out)?;
+                return Ok(tmp_target.clone());
+            }
         }
-    }
+        bail!("Không tìm thấy {exe_name} trong file tải về")
+    })();
     let _ = std::fs::remove_file(zip_path);
-    if !extracted {
-        bail!("Không tìm thấy {exe_name} trong file tải về");
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_target);
     }
-    Ok(tmp_target)
+    result
 }
 
 pub async fn version(path: &Path) -> Result<String> {
@@ -380,7 +389,7 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
         if backed_up {
             let _ = std::fs::rename(&backup, target);
         }
-        bail!("Không cài được bản yt-dlp mới");
+        bail!("Không cài được file mới: {}", target.display());
     }
     if backed_up {
         let _ = std::fs::remove_file(&backup);
@@ -546,6 +555,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("out.bin");
         (dir, dest)
+    }
+
+    #[test]
+    fn extract_exe_sync_removes_zip_on_bad_archive() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-extract-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("ffmpeg-build.zip");
+        std::fs::write(&zip_path, b"not a zip").unwrap();
+        assert!(extract_exe_sync(&zip_path, "ffmpeg.exe").is_err());
+        assert!(!zip_path.exists(), "zip hỏng phải bị xoá");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

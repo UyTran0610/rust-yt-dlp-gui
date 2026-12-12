@@ -102,6 +102,9 @@ pub struct Job {
     pub done_bytes: u64,
     /// Tổng dung lượng đã chốt của các luồng trước đó.
     pub done_total: u64,
+    /// Luồng hiện tại đã báo `finished` — lượt `downloading` kế tiếp với số
+    /// byte tụt xuống là luồng mới, kể cả khi `total_bytes_estimate` chưa chạm.
+    pub stream_finished: bool,
 }
 
 impl Job {
@@ -211,7 +214,7 @@ impl DownloadOptions {
                     // (format đã có sẵn âm thanh) thì lấy đúng format đã chọn
                     // — không rơi về "best" và tải nhầm chất lượng khác.
                     Some(fid) => format!("({fid}+{audio})/{fid}"),
-                    None => format!("bestvideo+{audio}/best"),
+                    None => format!("{}+{audio}/best", self.video_codec.video_selector()),
                 };
                 args.push("-f".into());
                 args.push(selector);
@@ -321,10 +324,12 @@ impl DownloadOptions {
 /// Cờ JS runtime (`--js-runtimes …`) cho một lựa chọn, nếu yt-dlp đủ mới và
 /// máy thật sự có runtime đó.
 pub fn js_runtime_args(choice: JsRuntimeChoice, ytdlp_version: Option<&str>) -> Vec<String> {
-    if choice == JsRuntimeChoice::None
-        || !version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION)
-    {
+    if !version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION) {
         return Vec::new();
+    }
+    // yt-dlp >= 2025.11.12 tự bật deno trên PATH: tắt hẳn khi người dùng chọn None.
+    if choice == JsRuntimeChoice::None {
+        return vec!["--no-js-runtimes".into()];
     }
     let Some(runtime) = jsruntime::resolve(choice) else {
         return Vec::new();
@@ -674,6 +679,7 @@ impl JobManager {
             stream_total: 0,
             done_bytes: 0,
             done_total: 0,
+            stream_finished: false,
         };
         if let Ok(mut jobs) = self.jobs.lock() {
             jobs.push(job);
@@ -694,13 +700,19 @@ impl JobManager {
         if let Ok(mut sched) = self.sched.lock() {
             sched.pending.retain(|pending| pending != id);
         }
+        // Lấy pid rồi thả khoá trước khi chờ taskkill: `run_job` cần khoá này
+        // để gỡ child sau khi pipe đóng. `kill_tree` chờ xong trong lúc cha
+        // còn sống rồi mới `start_kill` làm dự phòng.
+        let pid = self
+            .children
+            .lock()
+            .ok()
+            .and_then(|children| children.get(id).and_then(|c| c.id()));
+        if let Some(pid) = pid {
+            crate::proc::kill_tree(pid);
+        }
         if let Ok(mut children) = self.children.lock() {
             if let Some(child) = children.get_mut(id) {
-                // Giết cả cây tiến trình (yt-dlp có thể sinh tiến trình con
-                // Python/ffmpeg) — giết mình tiến trình cha không đủ.
-                if let Some(pid) = child.id() {
-                    crate::proc::kill_tree(pid);
-                }
                 let _ = child.start_kill();
             }
         }
@@ -979,7 +991,30 @@ async fn run_job(
         let mut chunk: Vec<u8> = Vec::new();
         loop {
             chunk.clear();
-            let read = reader.read_until(b'\n', &mut chunk).await.unwrap_or(0);
+            // Pipe treo khi tiến trình con giữ stdout mở sau khi cha chết:
+            // đã huỷ thì không chờ vô hạn, giết cây rồi thoát vòng đọc.
+            let read = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                reader.read_until(b'\n', &mut chunk),
+            )
+            .await
+            {
+                Ok(r) => r.unwrap_or(0),
+                Err(_) => {
+                    if ctx.is_cancelled(&id) {
+                        let pid = ctx
+                            .children
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&id).and_then(|c| c.id()));
+                        if let Some(pid) = pid {
+                            crate::proc::kill_tree(pid);
+                        }
+                        break;
+                    }
+                    continue;
+                }
+            };
             if read == 0 {
                 break;
             }
@@ -996,7 +1031,13 @@ async fn run_job(
         }
     }
 
-    let _ = stderr_task.await;
+    // Tiến trình con giữ stderr mở thì task này treo: quá hạn là huỷ, không chờ.
+    if tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task)
+        .await
+        .is_err()
+    {
+        // `timeout` đã huỷ future khi hết hạn — stderr_buf giữ phần đã đọc.
+    }
 
     // Lấy exit code: lấy child ra khỏi map rồi chờ thật, tối đa 10 giây.
     let taken_child = ctx
@@ -1050,7 +1091,7 @@ async fn run_job(
         return;
     }
 
-    let produced = match find_produced_files(&tmp_dir, mode).await {
+    let produced = match find_produced_files(&tmp_dir, mode, config.ffmpeg.is_some()).await {
         Produced::Files { media, extra } => (media, extra),
         Produced::OnlyFragments => {
             ctx.patch(&id, |j| {
@@ -1190,7 +1231,7 @@ async fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-async fn find_produced_files(dir: &Path, mode: FormatMode) -> Produced {
+async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> Produced {
     let mut all: Vec<PathBuf> = Vec::new();
     collect_files(dir, &mut all).await;
 
@@ -1204,14 +1245,25 @@ async fn find_produced_files(dir: &Path, mode: FormatMode) -> Produced {
         .filter(|p| is_subtitle(p))
         .cloned()
         .collect();
-    let fragments = all.iter().filter(|p| is_fragment(p)).count();
+    let frag_files: Vec<PathBuf> = all
+        .iter()
+        .filter(|p| is_fragment(p) && !is_subtitle(p))
+        .cloned()
+        .collect();
 
     if media.is_empty() {
-        return if fragments > 0 {
-            Produced::OnlyFragments
-        } else {
-            Produced::Empty
-        };
+        if frag_files.is_empty() {
+            return Produced::Empty;
+        }
+        // Một file duy nhất đuôi `.f<digits>` với mẫu tên tùy chỉnh (tiêu đề
+        // kết thúc ".f1") là file kết quả đã ghép khi có ffmpeg — không phải
+        // mảnh chưa ghép. Nhiều mảnh, hoặc thiếu ffmpeg, mới là chưa ghép.
+        if frag_files.len() > 1 || !has_ffmpeg {
+            return Produced::OnlyFragments;
+        }
+        let mut media = frag_files;
+        sort_by_preferred(&mut media, mode);
+        return Produced::Files { media, extra: Vec::new() };
     }
 
     // Chỉ giữ lại phụ đề thuộc về một file media (bỏ phụ đề mồ côi).
@@ -1321,9 +1373,20 @@ async fn move_to_output(
     };
 
     // Giữ chỗ đích bằng create_new: hai job chạy song song không thể cùng
-    // nhận một đích rồi job sau ghi đè job trước.
+    // nhận một đích rồi job sau ghi đè job trước. Đếm n ngay tại vòng lặp:
+    // unique_path dùng exists() nên symlink hỏng vẫn cho cùng ứng viên.
+    let (stem, ext) = match split_name(&clean_name) {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (clean_name.clone(), String::new()),
+    };
+    let mut n = 0u64;
     let dest = loop {
-        let candidate = paths::unique_path(&dest_dir, &clean_name);
+        let candidate = if n == 0 {
+            dest_dir.join(format!("{stem}{ext}"))
+        } else {
+            dest_dir.join(format!("{stem} ({n}){ext}"))
+        };
+        n += 1;
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1467,13 +1530,21 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
     let speed = parse_f64(parts[4]);
     let eta = parse_u64(parts[5]);
 
-    // Chỉ chuyển luồng khi luồng trước đã xong hẳn (hoặc không rõ tổng dung lượng).
-    // Byte tụt giữa chừng mà luồng chưa xong là yt-dlp đang thử tải lại, không phải luồng mới.
+    if parts[0] == "finished" {
+        job.stream_finished = true;
+    }
+
+    // Chuyển luồng khi luồng trước đã xong hẳn: báo `finished`, chạm tổng,
+    // hoặc không rõ tổng dung lượng. Byte tụt giữa chừng mà luồng chưa xong
+    // là yt-dlp đang thử tải lại, không phải luồng mới. `total_bytes_estimate`
+    // có thể lớn thừa (950 < 1000) nên không chỉ dựa vào chạm tổng.
     let new_stream = match downloaded {
         Some(d) => {
             d < job.stream_downloaded
                 && job.stream_downloaded > 0
-                && (job.stream_total == 0 || job.stream_downloaded >= job.stream_total)
+                && (job.stream_finished
+                    || job.stream_total == 0
+                    || job.stream_downloaded >= job.stream_total)
         }
         None => false,
     };
@@ -1483,6 +1554,7 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
         job.stream_index = job.stream_index.saturating_add(1);
         job.stream_downloaded = 0;
         job.stream_total = 0;
+        job.stream_finished = false;
     }
 
     if let Some(d) = downloaded {
@@ -1586,6 +1658,7 @@ mod tests {
             stream_total: 0,
             done_bytes: 0,
             done_total: 0,
+            stream_finished: false,
         }
     }
 
@@ -1645,13 +1718,28 @@ mod tests {
         // Chỉ có file mảnh → cần ffmpeg để ghép.
         std::fs::write(dir.join("video.f1600692025428656v.mp4"), b"x").unwrap();
         assert!(matches!(
-            find_produced_files(&dir, FormatMode::Video).await,
+            find_produced_files(&dir, FormatMode::Video, false).await,
             Produced::OnlyFragments
         ));
 
+        // Một file duy nhất đuôi .f<digits> (tiêu đề "Highlights.f1") với
+        // ffmpeg đã cấu hình là kết quả đã ghép, không phải mảnh chưa ghép.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Highlights.f1.mp4"), b"x").unwrap();
+        match find_produced_files(&dir, FormatMode::Video, true).await {
+            Produced::Files { media, .. } => {
+                assert!(media[0].ends_with("Highlights.f1.mp4"))
+            }
+            other => panic!("kỳ vọng file kết quả, có {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video.f1600692025428656v.mp4"), b"x").unwrap();
+
         // Có file ghép → dùng file đó.
         std::fs::write(dir.join("video [123].mp4"), b"y").unwrap();
-        match find_produced_files(&dir, FormatMode::Video).await {
+        match find_produced_files(&dir, FormatMode::Video, true).await {
             Produced::Files { media, .. } => assert!(media[0].ends_with("video [123].mp4")),
             other => panic!("kỳ vọng file kết quả, có {other:?}"),
         }
@@ -1668,7 +1756,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("video [123].mp4"), b"z").unwrap();
 
-        match find_produced_files(&dir, FormatMode::Video).await {
+        match find_produced_files(&dir, FormatMode::Video, true).await {
             Produced::Files { media, .. } => {
                 assert_eq!(media.len(), 1);
                 assert!(media[0].ends_with("video [123].mp4"));
@@ -1690,7 +1778,7 @@ mod tests {
         std::fs::write(dir.join("video [123].vi.vtt"), b"s").unwrap();
         std::fs::write(dir.join("khac.vi.vtt"), b"s").unwrap();
 
-        match find_produced_files(&dir, FormatMode::Video).await {
+        match find_produced_files(&dir, FormatMode::Video, true).await {
             Produced::Files { media, extra } => {
                 assert_eq!(media.len(), 1);
                 assert_eq!(extra.len(), 1, "chỉ giữ phụ đề thuộc về video");
@@ -1953,6 +2041,11 @@ mod tests {
         };
         let args = options.build_args(FormatMode::Video, None, None);
         assert!(args.iter().any(|a| a.contains("acodec^=mp4a")), "{args:?}");
+        // Không có format_id: vẫn phải lọc H.264, không rơi về bestvideo trần.
+        assert!(
+            args.iter().any(|a| a.contains("bestvideo[vcodec^=avc]")),
+            "{args:?}"
+        );
 
         let options = DownloadOptions {
             video_codec: VideoCodec::Best,
@@ -2006,6 +2099,50 @@ mod tests {
         assert_eq!(j.stream_label(), "Đang tải video");
         assert_eq!(j.downloaded, 100);
         assert_eq!(j.total, 1000);
+    }
+
+    #[test]
+    fn progress_finished_switches_stream_before_estimate_reached() {
+        let mut j = job(FormatMode::Video);
+        // Estimate 1000 (parts[3]) nhưng luồng dừng ở 950 rồi báo finished.
+        let est: Vec<&str> = vec!["downloading", "950", "NA", "1000", "250", "0"];
+        apply_progress(&mut j, &est);
+        assert_eq!(j.stream_total, 1000);
+        assert_eq!(j.stream_downloaded, 950);
+        let fin: Vec<&str> = vec!["finished", "950", "NA", "1000", "0", "0"];
+        apply_progress(&mut j, &fin);
+        assert_eq!(j.stream_index, 0);
+        apply_progress(&mut j, &progress("downloading", "100", "200", "250", "1"));
+        assert_eq!(j.stream_index, 1);
+        assert_eq!(j.stream_label(), "Đang tải âm thanh");
+    }
+
+    #[tokio::test]
+    async fn move_to_output_collision_gets_counter_suffix() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-move-collision-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp_dir = base.join("tmp");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("video.mp4"), b"cu").unwrap();
+        let source = tmp_dir.join("video.mp4");
+        std::fs::write(&source, b"moi").unwrap();
+        let dest = move_to_output(&source, &tmp_dir, &out_dir, "t", || false)
+            .await
+            .expect("phải chuyển được file");
+        assert!(dest.ends_with("video (1).mp4"), "{dest:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"moi");
+        assert_eq!(std::fs::read(out_dir.join("video.mp4")).unwrap(), b"cu");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn js_none_disables_runtimes_on_recent_ytdlp() {
+        let args = js_runtime_args(JsRuntimeChoice::None, Some("2026.11.23"));
+        assert_eq!(args, vec!["--no-js-runtimes".to_string()]);
+        assert!(js_runtime_args(JsRuntimeChoice::None, Some("2024.01.01")).is_empty());
+        assert!(js_runtime_args(JsRuntimeChoice::None, None).is_empty());
     }
 
     #[test]

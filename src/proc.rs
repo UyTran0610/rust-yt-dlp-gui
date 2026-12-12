@@ -33,19 +33,22 @@ pub fn hide_console_async(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Giết cả cây tiến trình theo pid (`taskkill /T /F`).
+/// Giết cả cây tiến trình theo pid (`taskkill /T /F`), chờ `taskkill` xong.
 ///
 /// Giết mỗi tiến trình cha không đủ: `yt-dlp.exe` (PyInstaller) sinh tiến
 /// trình con Python/ffmpeg, chỉ giết cha thì con thành mồ côi vẫn giữ file
-/// `tools\` đang mở. Chỉ spawn `taskkill` rồi bỏ — tiến trình tự chạy kể cả
-/// khi caller (kể cả `Drop`) thoát ngay sau đó.
+/// `tools\` đang mở. Phải *chờ* `taskkill` chạy xong trong lúc tiến trình cha
+/// còn sống: spawn rồi `start_kill()` ngay sẽ giết cha trước, `taskkill`
+/// không còn tìm thấy PID để diệt cây con.
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         let mut cmd = std::process::Command::new("taskkill");
         cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
         hide_console(&mut cmd);
-        let _ = cmd.spawn();
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = child.wait();
+        }
     }
     #[cfg(not(windows))]
     {
