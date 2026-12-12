@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use tokio::process::Command;
 
-use crate::settings::CookieSource;
+use crate::settings::{CookieSource, JsRuntimeChoice};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawFormat {
@@ -26,8 +26,6 @@ pub struct RawInfo {
     pub thumbnail: Option<String>,
     pub duration: Option<f64>,
     pub uploader: Option<String>,
-    pub filesize: Option<u64>,
-    pub filesize_approx: Option<u64>,
     pub formats: Option<Vec<RawFormat>>,
 }
 
@@ -40,6 +38,14 @@ pub struct FetchOptions {
     pub vcodec_prefix: Option<String>,
     /// Không bung playlist — lấy đúng một video.
     pub single: bool,
+    /// Proxy giống hệt lúc tải (`--proxy`): thiếu thì dò đi thẳng, lúc tải
+    /// lại qua proxy — dễ timeout hoặc thiếu định dạng.
+    pub proxy: Option<String>,
+    /// JS runtime giống hệt lúc tải: bản Deno app cài nằm trong `tools\`,
+    /// không có trên PATH nên probe phải truyền đường dẫn này.
+    pub js_runtime_choice: JsRuntimeChoice,
+    /// Phiên bản yt-dlp đang dùng — quyết định có truyền cờ `--js-runtimes`.
+    pub ytdlp_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,8 +66,6 @@ pub struct MediaInfo {
     pub duration: Option<f64>,
     pub uploader: String,
     pub formats: Vec<FormatOption>,
-    /// Dung lượng ước tính của cả video (nếu nguồn có cung cấp).
-    pub size_bytes: Option<u64>,
 }
 
 /// Kết quả dò một URL: một video đơn hoặc một playlist/kênh/album.
@@ -99,13 +103,19 @@ pub fn friendly_error(raw: &str) -> String {
     if lower.contains("http error 403") || lower.contains("forbidden") {
         return "Nền tảng từ chối truy cập".into();
     }
-    if lower.contains("http error 404") || lower.contains("not found") {
+    if lower.contains("http error 404")
+        || lower.contains("404 not found")
+        || lower.contains("video not found")
+    {
         return "Không tìm thấy video".into();
     }
     if lower.contains("copyright") {
         return "Video bị chặn vì lý do bản quyền".into();
     }
-    if lower.contains("geo") || lower.contains("not available in your country") {
+    if lower.contains("geo restrict")
+        || lower.contains("geo-restrict")
+        || lower.contains("not available in your country")
+    {
         return "Video không khả dụng ở khu vực của bạn".into();
     }
     if lower.contains("timed out") || lower.contains("timeout") {
@@ -143,20 +153,14 @@ pub fn friendly_error(raw: &str) -> String {
     }
 }
 
-/// Thêm tham số lấy cookie. File cookies.txt thắng trình duyệt: gửi cả hai
-/// thì yt-dlp trích cookie trình duyệt trước và lỗi của nó là lỗi chí tử,
-/// file hợp lệ không cứu được.
-fn apply_cookies(cmd: &mut Command, opts: &FetchOptions) {
-    if let Some(file) = opts
-        .cookies_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|f| !f.is_empty())
-    {
-        cmd.arg("--cookies").arg(file);
-    } else if let Some(browser) = opts.cookie_source.browser() {
-        cmd.arg("--cookies-from-browser").arg(browser);
-    }
+/// Thiết lập dùng chung cho mọi lệnh yt-dlp (probe lẫn tải): bỏ config của
+/// người dùng, ép UTF-8 (mặc định Python ghi theo code page Windows, JSON và
+/// tiêu đề có dấu sẽ hỏng) và ẩn cửa sổ console.
+pub(crate) fn apply_base(cmd: &mut Command) {
+    cmd.arg("--ignore-config");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUTF8", "1");
+    crate::proc::hide_console_async(cmd);
 }
 
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
@@ -169,29 +173,48 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
         .await
         .map_err(|_| anyhow::anyhow!("Không dành được ô chạy tiến trình"))?;
     let mut cmd = Command::new(ytdlp);
+    apply_base(&mut cmd);
     // `--flat-playlist` chỉ liệt kê video của playlist mà không trích xuất chi tiết.
     // Với một video đơn, yt-dlp vẫn trả về đầy đủ danh sách định dạng.
-    cmd.arg("--flat-playlist")
-        .arg("-J")
-        .arg("--no-warnings")
-        .arg("--ignore-config");
+    cmd.arg("--flat-playlist").arg("-J").arg("--no-warnings");
     if opts.single {
         cmd.arg("--no-playlist");
     }
-    // Ép UTF-8: mặc định Python ghi ra theo code page Windows, JSON sẽ có
-    // byte không hợp lệ và tiêu đề bị méo.
-    cmd.env("PYTHONIOENCODING", "utf-8");
-    cmd.env("PYTHONUTF8", "1");
-    apply_cookies(&mut cmd, opts);
-    cmd.arg(url);
-    // yt-dlp.exe là chương trình console: không cấm thì nó mở cửa sổ console
-    // đè lên cửa sổ app.
-    crate::proc::hide_console_async(&mut cmd);
+    // Cookie, proxy, JS runtime: dùng chung với lúc tải
+    // (`download::shared_ytdlp_args`) — thiếu proxy/runtime thì dò đi thẳng
+    // trong khi tải lại qua proxy, và chất lượng thấy được thấp hơn thật.
+    cmd.args(crate::download::shared_ytdlp_args(
+        &opts.cookie_source,
+        &opts.cookies_file,
+        &opts.proxy,
+        opts.js_runtime_choice,
+        opts.ytdlp_version.as_deref(),
+    ));
+    // `--` trước URL: URL (kể cả từ playlist do trang cấp) không bao giờ bị
+    // đọc thành một tuỳ chọn của yt-dlp.
+    cmd.arg("--").arg(url);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("yt-dlp không phản hồi trong 120 giây"))?
+    let child = cmd
+        .spawn()
         .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+    let pid = child.id();
+    // Drop guard: huỷ future (xoá danh sách giữa đợt dò) cũng giết cả cây,
+    // không chỉ tiến trình cha PyInstaller.
+    let mut guard = crate::proc::KillTreeOnDrop::new(pid);
+    let out = tokio::select! {
+        res = child.wait_with_output() => {
+            res.with_context(|| format!("Không chạy được {}", ytdlp.display()))?
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
+            if let Some(pid) = pid {
+                crate::proc::kill_tree(pid);
+            }
+            bail!("yt-dlp không phản hồi trong 120 giây");
+        }
+    };
+    guard.disarm();
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -281,7 +304,6 @@ fn build_media_info(raw: RawInfo, opts: &FetchOptions) -> MediaInfo {
             raw.formats.unwrap_or_default(),
             opts.vcodec_prefix.as_deref(),
         ),
-        size_bytes: raw.filesize.or(raw.filesize_approx),
     }
 }
 
@@ -516,6 +538,43 @@ mod tests {
         assert!(msg.contains("cookie"), "{msg}");
         assert!(msg.contains("Cài đặt"), "{msg}");
         assert!(!msg.contains("ERROR"), "{msg}");
+    }
+
+    #[test]
+    fn build_media_info_normalizes_thumbnail_and_formats() {
+        let raw = RawInfo {
+            title: Some("Tiêu đề".into()),
+            thumbnail: Some("https://i.ytimg.com/vi_webp/abc/hqdefault.webp".into()),
+            duration: Some(61.0),
+            uploader: Some("Kênh".into()),
+            formats: Some(vec![RawFormat {
+                format_id: Some("137".into()),
+                height: Some(1080),
+                fps: Some(30.0),
+                vcodec: Some("avc1".into()),
+                acodec: Some("none".into()),
+                tbr: Some(1.0),
+                filesize: Some(10),
+                filesize_approx: None,
+            }]),
+        };
+        let mi = build_media_info(raw, &FetchOptions::default());
+        assert_eq!(mi.title, "Tiêu đề");
+        assert_eq!(mi.thumbnail, "https://i.ytimg.com/vi/abc/hqdefault.jpg");
+        assert_eq!(mi.formats.len(), 1);
+        assert_eq!(normalize_thumbnail("https://a.com/x.webp".into()), "https://a.com/x.webp");
+    }
+
+    #[test]
+    fn friendly_error_does_not_turn_geo_tv_into_region_block() {
+        let msg = friendly_error("ERROR: geo.tv is unreachable");
+        assert!(!msg.contains("khu vực"), "{msg}");
+        let geo = friendly_error("ERROR: This video is geo-restricted in your country");
+        assert!(geo.contains("khu vực"), "{geo}");
+        let missing = friendly_error("ERROR: HTTP Error 404: Not Found");
+        assert!(missing.contains("Không tìm thấy"), "{missing}");
+        let file = friendly_error("ERROR: file not found: a.mp4");
+        assert!(!file.contains("Không tìm thấy video"), "{file}");
     }
 
     #[test]

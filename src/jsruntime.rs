@@ -167,18 +167,7 @@ fn deno_asset_name() -> &'static str {
 }
 
 pub async fn latest_version() -> Result<String> {
-    let client = crate::ytdlp::api_client();
-    let resp = client
-        .get(DENO_RELEASE_API)
-        .send()
-        .await
-        .context("Không kết nối được GitHub")?
-        .error_for_status()
-        .context("GitHub trả về lỗi khi tải thông tin release Deno")?;
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .context("Dữ liệu release Deno không hợp lệ")?;
+    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API).await?;
     let tag = json
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -201,7 +190,12 @@ pub async fn install_deno(
     let (url, size, digest) = deno_asset().await?;
 
     let zip_path = paths::tools_dir().join("deno-build.zip");
-    let max_bytes = if size > 0 { size } else { 200 * 1024 * 1024 };
+    // Trần cao hơn dung lượng GitHub báo một chút, như đường yt-dlp.
+    let max_bytes = if size > 0 {
+        size + size / 10
+    } else {
+        200 * 1024 * 1024
+    };
     crate::ytdlp::download_file(
         &url,
         &zip_path,
@@ -234,42 +228,11 @@ pub async fn install_deno(
 /// Asset Deno mới nhất từ GitHub API: (url tải, dung lượng, digest SHA-256).
 /// Thiếu digest thì coi như lỗi — không chạy file không kiểm chứng.
 async fn deno_asset() -> Result<(String, u64, String)> {
-    let client = crate::ytdlp::api_client();
-    let resp = client
-        .get(DENO_RELEASE_API)
-        .send()
-        .await
-        .context("Không kết nối được GitHub")?
-        .error_for_status()
-        .context("GitHub trả về lỗi khi tải thông tin release Deno")?;
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .context("Dữ liệu release Deno không hợp lệ")?;
-    let wanted = deno_asset_name();
-    let asset = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .and_then(|assets| {
-            assets
-                .iter()
-                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
-        })
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy {wanted} trong release Deno"))?;
-    let url = asset
-        .get("browser_download_url")
-        .and_then(|u| u.as_str())
-        .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Release Deno thiếu đường dẫn tải {wanted}"))?
-        .to_string();
-    let digest = asset
-        .get("digest")
-        .and_then(|v| v.as_str())
-        .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Release Deno thiếu digest SHA-256 cho {wanted}"))?
-        .to_string();
-    let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-    Ok((url, size, digest))
+    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API).await?;
+    let asset = crate::ytdlp::find_asset(&json, deno_asset_name())
+        .map_err(|e| e.context("Không tìm thấy asset Deno trong release"))?;
+    let info = crate::ytdlp::asset_with_digest(asset)?;
+    Ok((info.url, info.size, info.digest))
 }
 
 #[cfg(test)]

@@ -71,12 +71,27 @@ pub fn find_existing() -> Option<PathBuf> {
 pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String> {
     let mut cmd = Command::new(path);
     cmd.arg(arg);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     crate::proc::hide_console_async(&mut cmd);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| anyhow!("{} không phản hồi trong 15 giây", path.display()))?
+    let child = cmd
+        .spawn()
         .with_context(|| format!("Không chạy được {}", path.display()))?;
+    let pid = child.id();
+    let mut guard = crate::proc::KillTreeOnDrop::new(pid);
+    let out = tokio::select! {
+        res = child.wait_with_output() => {
+            res.with_context(|| format!("Không chạy được {}", path.display()))?
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+            if let Some(pid) = pid {
+                crate::proc::kill_tree(pid);
+            }
+            bail!("{} không phản hồi trong 15 giây", path.display());
+        }
+    };
+    guard.disarm();
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().next().unwrap_or_default().trim().to_string())
 }
@@ -146,62 +161,96 @@ pub struct Release {
     pub digest: String,
 }
 
-pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
-    let api = match channel {
-        UpdateChannel::Stable => API_LATEST,
-        UpdateChannel::Nightly => API_NIGHTLY,
-    };
+/// Tải JSON một release GitHub — dùng chung cho yt-dlp/Deno/ffmpeg dự phòng
+/// để ba nơi không tự viết lại việc gọi API và bóc asset.
+pub(crate) async fn github_release_json(api_url: &str) -> Result<serde_json::Value> {
     let client = api_client();
     let resp = client
-        .get(api)
+        .get(api_url)
         .send()
         .await
         .context("Không kết nối được GitHub")?
         .error_for_status()
         .context("GitHub trả về lỗi khi tải thông tin release")?;
     let json: serde_json::Value = resp.json().await.context("Dữ liệu release không hợp lệ")?;
+    Ok(json)
+}
 
-    let tag = json
-        .get("tag_name")
+/// Thông tin một asset đã bóc sẵn: tên, URL tải, dung lượng, digest.
+#[derive(Debug, Clone)]
+pub(crate) struct AssetInfo {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub digest: String,
+}
+
+/// Tìm asset theo đúng tên trong JSON release.
+pub(crate) fn find_asset<'a>(json: &'a serde_json::Value, wanted: &str) -> Result<&'a serde_json::Value> {
+    json.get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
+        })
+        .ok_or_else(|| anyhow!("Không tìm thấy {wanted} trong release"))
+}
+
+/// Bóc (url, dung lượng, digest) từ một asset. Thiếu digest thì lỗi —
+/// không chạy file không kiểm chứng được.
+pub(crate) fn asset_with_digest(asset: &serde_json::Value) -> Result<AssetInfo> {
+    let name = asset
+        .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let assets = json
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let wanted = binary_name();
-    let asset = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
-        .ok_or_else(|| anyhow!("Không tìm thấy binary yt-dlp trong release {tag}"))?;
-
-    let download_url = asset
+    let url = asset
         .get("browser_download_url")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Release {tag} thiếu đường dẫn tải về"))?
-        .to_string();
-    let asset_name = asset
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(wanted)
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| anyhow!("Release thiếu đường dẫn tải {name}"))?
         .to_string();
     let digest = asset
         .get("digest")
         .and_then(|v| v.as_str())
         .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| anyhow!("Release {tag} thiếu digest SHA-256 cho {asset_name}"))?
+        .ok_or_else(|| anyhow!("Release thiếu digest SHA-256 cho {name}"))?
         .to_string();
     let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-
-    Ok(Release {
-        tag,
-        asset_name,
-        download_url,
+    Ok(AssetInfo {
+        name,
+        url,
         size,
         digest,
+    })
+}
+
+pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
+    let api = match channel {
+        UpdateChannel::Stable => API_LATEST,
+        UpdateChannel::Nightly => API_NIGHTLY,
+    };
+    let json = github_release_json(api).await?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let wanted = binary_name();
+    let asset = find_asset(&json, wanted)
+        .map_err(|e| e.context(format!("Không tìm thấy binary yt-dlp trong release {tag}")))?;
+    let info = asset_with_digest(asset)?;
+    Ok(Release {
+        tag: tag.clone(),
+        asset_name: if info.name.is_empty() {
+            wanted.to_string()
+        } else {
+            info.name
+        },
+        download_url: info.url,
+        size: info.size,
+        digest: info.digest,
     })
 }
 
@@ -416,6 +465,24 @@ mod tests {
         .unwrap();
         assert!(verify_sha256(&path, &"0".repeat(64)).await.is_err());
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[test]
+    fn asset_with_digest_extracts_url_size_and_requires_digest() {
+        let json = serde_json::json!({
+            "tag_name": "v1",
+            "assets": [
+                {"name": "khac.zip", "browser_download_url": "https://x/k", "size": 1, "digest": "sha256:a"},
+                {"name": "dung.zip", "browser_download_url": "https://x/d", "size": 42, "digest": "sha256:b"}
+            ]
+        });
+        let info = asset_with_digest(find_asset(&json, "dung.zip").unwrap()).unwrap();
+        assert_eq!(info.url, "https://x/d");
+        assert_eq!(info.size, 42);
+        assert_eq!(info.digest, "sha256:b");
+        assert!(find_asset(&json, "khong-co.zip").is_err());
+        let no_digest = serde_json::json!({"name": "x.zip", "browser_download_url": "https://x/x"});
+        assert!(asset_with_digest(&no_digest).is_err());
     }
 
     fn replace_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {

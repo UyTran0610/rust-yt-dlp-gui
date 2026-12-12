@@ -194,17 +194,7 @@ fn pick_fallback_asset(assets: &[serde_json::Value]) -> Option<&serde_json::Valu
 /// Thiếu digest thì không cài, như yt-dlp/Deno.
 #[cfg(target_os = "windows")]
 async fn github_asset() -> Result<(String, u64, String)> {
-    let resp = crate::ytdlp::api_client()
-        .get(GITHUB_RELEASE_API)
-        .send()
-        .await
-        .context("Không kết nối được GitHub")?
-        .error_for_status()
-        .context("GitHub trả về lỗi khi tải thông tin release ffmpeg")?;
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .context("Dữ liệu release ffmpeg không hợp lệ")?;
+    let json = crate::ytdlp::github_release_json(GITHUB_RELEASE_API).await?;
     let assets = json
         .get("assets")
         .and_then(|v| v.as_array())
@@ -212,24 +202,8 @@ async fn github_asset() -> Result<(String, u64, String)> {
         .unwrap_or_default();
     let asset = pick_fallback_asset(&assets)
         .ok_or_else(|| anyhow!("Không tìm thấy bản ffmpeg LGPL cho Windows trong release dự phòng"))?;
-    let name = asset
-        .get("name")
-        .and_then(|n| n.as_str())
-        .unwrap_or_default();
-    let url = asset
-        .get("browser_download_url")
-        .and_then(|u| u.as_str())
-        .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| anyhow!("Release ffmpeg dự phòng thiếu đường dẫn tải {name}"))?
-        .to_string();
-    let digest = asset
-        .get("digest")
-        .and_then(|v| v.as_str())
-        .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| anyhow!("Release ffmpeg dự phòng thiếu digest SHA-256 cho {name}"))?
-        .to_string();
-    let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-    Ok((url, size, digest))
+    let info = crate::ytdlp::asset_with_digest(asset)?;
+    Ok((info.url, info.size, info.digest))
 }
 
 #[cfg(target_os = "windows")]

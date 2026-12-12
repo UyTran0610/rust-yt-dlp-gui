@@ -94,9 +94,7 @@ impl History {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        paths::write_file_atomic(path, text.as_bytes())?;
         Ok(())
     }
 

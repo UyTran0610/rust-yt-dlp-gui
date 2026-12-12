@@ -1,5 +1,6 @@
 //! Đường dẫn thư mục, tên file và tiện ích mở file explorer.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -127,6 +128,20 @@ pub fn clear_dead_sessions() {
 
 pub fn settings_file() -> PathBuf {
     app_data_dir().join("settings.json")
+}
+
+/// Ghi file bền vững: ghi vào file tạm cùng thư mục, flush xuống đĩa
+/// (`sync_all`) rồi mới rename đè. Thiếu flush thì mất điện ngay sau khi lưu
+/// có thể để lại file rỗng 0 byte (NTFS chưa kịp ghi metadata).
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 pub fn archive_file() -> PathBuf {

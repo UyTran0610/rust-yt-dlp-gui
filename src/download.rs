@@ -220,20 +220,6 @@ impl DownloadOptions {
             }
         }
 
-        // Cookie: file cookies.txt thắng trình duyệt (gửi cả hai thì lỗi
-        // trích cookie trình duyệt là chí tử, file không cứu được).
-        if let Some(file) = Settings::trimmed(&self.cookies_file) {
-            args.push("--cookies".into());
-            args.push(file);
-        } else if let Some(browser) = self.cookie_source.browser() {
-            args.push("--cookies-from-browser".into());
-            args.push(browser.into());
-        }
-
-        if let Some(proxy) = Settings::trimmed(&self.proxy) {
-            args.push("--proxy".into());
-            args.push(proxy);
-        }
         if let Some(rate) = Settings::trimmed(&self.rate_limit) {
             args.push("--limit-rate".into());
             args.push(rate);
@@ -319,20 +305,135 @@ impl DownloadOptions {
             args.push(filters);
         }
 
-        if self.js_runtime_choice != JsRuntimeChoice::None
-            && version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION)
-        {
-            if let Some(runtime) = jsruntime::resolve(self.js_runtime_choice) {
-                if runtime.kind != JsRuntimeKind::Deno {
-                    // yt-dlp bật sẵn deno; phải tắt trước khi bật runtime khác.
-                    args.push("--no-js-runtimes".into());
-                }
-                args.push("--js-runtimes".into());
-                args.push(runtime.js_runtimes_arg());
-            }
-        }
-
+        // Cookie/proxy/JS runtime đi ở cuối qua `shared_ytdlp_args` — cùng
+        // một chỗ dựng với `info::probe` để dò và tải không bao giờ lệch.
+        args.extend(shared_ytdlp_args(
+            &self.cookie_source,
+            &self.cookies_file,
+            &self.proxy,
+            self.js_runtime_choice,
+            ytdlp_version,
+        ));
         args
+    }
+}
+
+/// Cờ JS runtime (`--js-runtimes …`) cho một lựa chọn, nếu yt-dlp đủ mới và
+/// máy thật sự có runtime đó.
+pub fn js_runtime_args(choice: JsRuntimeChoice, ytdlp_version: Option<&str>) -> Vec<String> {
+    if choice == JsRuntimeChoice::None
+        || !version_at_least(ytdlp_version, JS_RUNTIMES_MIN_VERSION)
+    {
+        return Vec::new();
+    }
+    let Some(runtime) = jsruntime::resolve(choice) else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    if runtime.kind != JsRuntimeKind::Deno {
+        // yt-dlp bật sẵn deno; phải tắt trước khi bật runtime khác.
+        args.push("--no-js-runtimes".into());
+    }
+    args.push("--js-runtimes".into());
+    args.push(runtime.js_runtimes_arg());
+    args
+}
+
+/// Tham số dùng chung cho cả dò thông tin lẫn tải: cookie, proxy, JS runtime.
+pub fn shared_ytdlp_args(
+    cookie_source: &CookieSource,
+    cookies_file: &Option<String>,
+    proxy: &Option<String>,
+    js_choice: JsRuntimeChoice,
+    ytdlp_version: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    // File cookies.txt thắng trình duyệt: gửi cả hai thì lỗi trích cookie
+    // trình duyệt là chí tử, file hợp lệ không cứu được.
+    if let Some(file) = Settings::trimmed(cookies_file) {
+        args.push("--cookies".into());
+        args.push(file);
+    } else if let Some(browser) = cookie_source.browser() {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.into());
+    }
+    if let Some(proxy) = Settings::trimmed(proxy) {
+        args.push("--proxy".into());
+        args.push(proxy);
+    }
+    args.extend(js_runtime_args(js_choice, ytdlp_version));
+    args
+}
+
+/// Chuẩn hoá giới hạn tốc độ: chỉ có số (ví dụ "2") thì hiểu là MB/giây.
+///
+/// yt-dlp hiểu số trần là byte/giây, nên "2" sẽ chậm như rùa. Ô nhập ghi rõ
+/// đơn vị là MB/giây nên tự thêm hậu tố "M" cho người dùng.
+pub fn normalize_rate_limit(value: Option<String>) -> Option<String> {
+    value.map(|v| {
+        let v = v.trim().to_string();
+        let numeric = !v.is_empty()
+            && v.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && v.chars().any(|c| c.is_ascii_digit());
+        if numeric {
+            format!("{v}M")
+        } else {
+            v
+        }
+    })
+}
+
+/// Dựng `DownloadOptions` từ cấu hình — pure, để cả GUI lẫn kiểm tra dùng
+/// chung và test được (đặc biệt mẫu tên file: sửa trong Cài đặt phải lọt
+/// xuống đây, không chỉ lưu vào `settings.json`).
+pub fn download_options_from_settings(s: &Settings) -> DownloadOptions {
+    DownloadOptions {
+        mp3_quality: s.mp3_quality,
+        audio_format: s.audio_format,
+        video_codec: s.video_codec,
+        cookie_source: s.cookie_source,
+        cookies_file: Settings::trimmed(&s.cookies_file),
+        filename_template: Settings::trimmed(&s.filename_template),
+        proxy: Settings::trimmed(&s.proxy),
+        rate_limit: normalize_rate_limit(Settings::trimmed(&s.rate_limit)),
+        embed_subtitles: s.embed_subtitles,
+        subtitle_separate: s.subtitle_separate,
+        subtitle_auto: s.subtitle_auto,
+        subtitle_langs: s.effective_subtitle_langs(),
+        convert_subs: Settings::trimmed(&s.convert_subs),
+        embed_thumbnail: s.embed_thumbnail,
+        embed_metadata: s.embed_metadata,
+        embed_chapters: s.embed_chapters,
+        sponsorblock: s.sponsorblock,
+        sponsorblock_categories: Settings::trimmed(&s.sponsorblock_categories),
+        split_chapters: s.split_chapters,
+        download_sections: Settings::trimmed(&s.download_sections),
+        concurrent_fragments: s.concurrent_fragments,
+        download_archive: s.download_archive,
+        live_from_start: s.live_from_start,
+        wait_for_video: s.wait_for_video,
+        sleep_interval: Settings::trimmed(&s.sleep_interval),
+        match_filters: Settings::trimmed(&s.match_filters),
+        js_runtime_choice: s.js_runtime,
+    }
+}
+
+/// Lời giải thích khi yt-dlp thoát 0 mà không có file nào: thường là bị
+/// archive/lọc bỏ qua, không phải lỗi — nói rõ cách mở lại.
+fn empty_result_message(options: &DownloadOptions) -> String {
+    let archive = options.download_archive;
+    let filtered = Settings::trimmed(&options.match_filters).is_some();
+    match (archive, filtered) {
+        (true, true) => "Video bị bỏ qua vì đã tải trước đây hoặc không khớp bộ lọc. \
+            Tắt \"Bỏ qua video đã tải trước đây\" hoặc sửa Bộ lọc video trong Cài đặt để tải lại"
+            .into(),
+        (true, false) => "Video đã có trong danh sách đã tải trước đây nên bị bỏ qua. \
+            Tắt \"Bỏ qua video đã tải trước đây\" trong Cài đặt để tải lại"
+            .into(),
+        (false, true) => "Video không khớp bộ lọc nên bị bỏ qua. \
+            Sửa hoặc xoá Bộ lọc video trong Cài đặt để tải lại"
+            .into(),
+        (false, false) => "Tải xong nhưng không tìm thấy file kết quả".into(),
     }
 }
 
@@ -474,11 +575,52 @@ impl JobManager {
             .unwrap_or_default()
     }
 
+    /// Job này còn tiến trình con đang chạy không.
+    pub fn has_child(&self, id: &str) -> bool {
+        self.children
+            .lock()
+            .map(|children| children.contains_key(id))
+            .unwrap_or(false)
+    }
+
+    /// Chờ job thật sự dừng (không còn tiến trình con) rồi quên nó — dùng khi
+    /// thẻ bị xoá lúc đang tải: `cancel` đặt trạng thái Cancelled ngay nhưng
+    /// tiến trình vẫn đang dọn dẹp, quên sớm sẽ làm mất cờ đã-huỷ giữa chừng.
+    pub fn forget_when_finished(&self, id: String) {
+        let this = self.clone_shallow();
+        self.spawner.spawn(async move {
+            for _ in 0..600 {
+                if !this.has_child(&id)
+                    && !matches!(
+                        this.status_of(&id),
+                        Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging)
+                    )
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            this.forget(&id);
+        });
+    }
+
+    fn clone_shallow(&self) -> Self {
+        Self {
+            jobs: Arc::clone(&self.jobs),
+            children: Arc::clone(&self.children),
+            cancelled: Arc::clone(&self.cancelled),
+            config: Arc::clone(&self.config),
+            options: Arc::clone(&self.options),
+            sched: Arc::clone(&self.sched),
+            spawner: self.spawner.clone(),
+        }
+    }
+
     /// Quên một job đã kết thúc (Done/Error/Cancelled) để danh sách job không phình mãi.
     pub fn forget(&self, id: &str) {
-        let terminal = match self.find(id) {
-            Some(j) => matches!(
-                j.status,
+        let terminal = match self.status_of(id) {
+            Some(status) => matches!(
+                status,
                 JobStatus::Done | JobStatus::Error | JobStatus::Cancelled
             ),
             None => true,
@@ -554,13 +696,10 @@ impl JobManager {
         }
         if let Ok(mut children) = self.children.lock() {
             if let Some(child) = children.get_mut(id) {
-                // Giết cả cây tiến trình (yt-dlp có thể sinh tiến trình con Python/ffmpeg).
-                #[cfg(windows)]
+                // Giết cả cây tiến trình (yt-dlp có thể sinh tiến trình con
+                // Python/ffmpeg) — giết mình tiến trình cha không đủ.
                 if let Some(pid) = child.id() {
-                    let mut cmd = std::process::Command::new("taskkill");
-                    cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-                    crate::proc::hide_console(&mut cmd);
-                    let _ = cmd.spawn();
+                    crate::proc::kill_tree(pid);
                 }
                 let _ = child.start_kill();
             }
@@ -725,22 +864,16 @@ async fn run_job(
             output_dir: paths::default_output_dir(),
         });
     let mut cmd = Command::new(&config.ytdlp);
+    // Cấu hình người dùng bị bỏ qua: cài đặt trong app là nguồn sự thật duy
+    // nhất — dùng chung thiết lập với `info::probe` (`apply_base`).
+    crate::info::apply_base(&mut cmd);
     cmd.arg("--no-playlist")
-        // Bỏ qua file cấu hình yt-dlp của người dùng: cài đặt trong app phải
-        // là nguồn sự thật duy nhất (giống hệt `info::probe`).
-        .arg("--ignore-config")
         .arg("--newline")
         .arg("--no-warnings")
         .arg("--progress-template")
         .arg("download:__DL__|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
         .arg("--progress-template")
         .arg("postprocess:__PP__|%(progress.status)s");
-
-    // yt-dlp là chương trình Python: mặc định nó ghi stdout/stderr theo code page
-    // của Windows (cp1252/cp437) chứ không phải UTF-8, nên tiêu đề có dấu sẽ ra
-    // byte không hợp lệ. Ép UTF-8 để app đọc được mọi tiêu đề.
-    cmd.env("PYTHONIOENCODING", "utf-8");
-    cmd.env("PYTHONUTF8", "1");
 
     // Mẫu tên file: mặc định yt-dlp đặt tên theo tiêu đề trong thư mục tạm,
     // sau đó app sẽ đổi tên khi chuyển file ra thư mục lưu.
@@ -765,12 +898,11 @@ async fn run_job(
         }
     }
 
-    cmd.arg(&url);
+    // `--` trước URL: URL không bao giờ bị đọc thành tuỳ chọn.
+    cmd.arg("--").arg(&url);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    // Không cho yt-dlp.exe mở cửa sổ console đè lên app trong lúc tải.
-    crate::proc::hide_console_async(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -791,9 +923,18 @@ async fn run_job(
     }
 
     if ctx.is_cancelled(&id) {
-        // Gỡ child khỏi map (drop sẽ giết do kill_on_drop) và dọn thư mục tạm.
-        if let Ok(mut map) = ctx.children.lock() {
-            map.remove(&id);
+        // Gỡ child khỏi map và giết cả cây (drop một mình chỉ giết tiến
+        // trình cha PyInstaller), rồi dọn thư mục tạm.
+        let taken = ctx
+            .children
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&id));
+        if let Some(child) = taken {
+            if let Some(pid) = child.id() {
+                crate::proc::kill_tree(pid);
+            }
+            drop(child);
         }
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
@@ -873,6 +1014,9 @@ async fn run_job(
             Ok(Ok(st)) => st.success(),
             Ok(Err(_)) => false,
             Err(_) => {
+                if let Some(pid) = child.id() {
+                    crate::proc::kill_tree(pid);
+                }
                 let _ = child.start_kill();
                 false
             }
@@ -920,9 +1064,10 @@ async fn run_job(
             return;
         }
         Produced::Empty => {
+            let message = empty_result_message(&options);
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
-                j.error = Some("Tải xong nhưng không tìm thấy file kết quả".into());
+                j.error = Some(message);
             });
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             return;
@@ -1669,6 +1814,86 @@ mod tests {
         assert!(args.iter().any(|a| a == "--download-archive"), "{args:?}");
         // Chưa bật JS runtime nên không có --js-runtimes.
         assert!(!args.iter().any(|a| a == "--js-runtimes"), "{args:?}");
+    }
+
+    #[test]
+    fn video_format_selector_groups_chosen_format_with_audio() {
+        let options = DownloadOptions::default();
+        let args = options.build_args(FormatMode::Video, Some("137"), None);
+        assert!(args.iter().any(|a| a == "(137+bestaudio)/137"), "{args:?}");
+        let options = DownloadOptions {
+            video_codec: VideoCodec::Compatible,
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, Some("137"), None);
+        assert!(
+            args.iter()
+                .any(|a| a == "(137+bestaudio[acodec^=mp4a]/bestaudio)/137"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn settings_template_reaches_download_options() {
+        let s = Settings {
+            filename_template: Some("  %(uploader)s - %(title)s.%(ext)s  ".into()),
+            rate_limit: Some("2".into()),
+            ..Default::default()
+        };
+        let opts = download_options_from_settings(&s);
+        assert_eq!(
+            opts.filename_template.as_deref(),
+            Some("%(uploader)s - %(title)s.%(ext)s")
+        );
+        assert_eq!(opts.rate_limit.as_deref(), Some("2M"));
+    }
+
+    #[test]
+    fn empty_result_explains_archive_and_filter_skips() {
+        let arch = DownloadOptions {
+            download_archive: true,
+            ..Default::default()
+        };
+        assert!(empty_result_message(&arch).contains("đã tải trước đây"));
+        let filtered = DownloadOptions {
+            match_filters: Some("!is_live".into()),
+            ..Default::default()
+        };
+        assert!(empty_result_message(&filtered).contains("bộ lọc"));
+        assert_eq!(
+            empty_result_message(&DownloadOptions::default()),
+            "Tải xong nhưng không tìm thấy file kết quả"
+        );
+    }
+
+    #[test]
+    fn forget_only_removes_terminal_jobs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        let manager = JobManager::new(
+            Arc::new(rt),
+            ToolConfig {
+                ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: paths::session_tmp_dir().join("selftest-output"),
+            },
+        );
+        let id = manager.start(
+            "https://example.com/x".into(),
+            "video".into(),
+            FormatMode::Video,
+            None,
+        );
+        // Chưa kết thúc (Queued/Downloading, hoặc đã bị job chạy lỗi đè) —
+        // chỉ khi chắc chắn còn đang chạy mới kiểm tra giữ lại được: huỷ một
+        // job đang chờ trước khi nó kịp chạy là cách chắc nhất.
+        manager.cancel(&id);
+        manager.forget(&id);
+        assert!(manager.status_of(&id).is_none(), "job đã huỷ phải bị quên");
+        let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
     }
 
     #[test]

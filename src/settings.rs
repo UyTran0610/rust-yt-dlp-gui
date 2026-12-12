@@ -537,9 +537,7 @@ impl Settings {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        paths::write_file_atomic(path, text.as_bytes())?;
         Ok(())
     }
 
@@ -553,6 +551,18 @@ impl Settings {
 
     pub fn set_output_dir(&mut self, dir: PathBuf) {
         self.output_dir = Some(dir.to_string_lossy().to_string());
+    }
+
+    /// Đường dẫn công cụ đã chuẩn hoá: cắt khoảng trắng và dấu ngoặc kép
+    /// quanh đường dẫn (dán bằng "Copy as path" của Explorer có ngoặc kép).
+    /// Mọi nơi đọc đường dẫn riêng đều dùng hàm này để không lệch nhau.
+    pub fn tool_path(value: &Option<String>) -> Option<String> {
+        let v = value.as_ref()?.trim().trim_matches('"').trim();
+        if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        }
     }
 
     /// Chuỗi đã cắt khoảng trắng, `None` nếu rỗng.
@@ -686,6 +696,20 @@ mod tests {
         assert!(Settings::load_from(&path).is_err());
         assert!(path.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_path_strips_quotes_from_copied_paths() {
+        assert_eq!(
+            Settings::tool_path(&Some(r#""C:\tools\yt-dlp.exe""#.to_string())),
+            Some(r"C:\tools\yt-dlp.exe".to_string())
+        );
+        assert_eq!(
+            Settings::tool_path(&Some("  C:/tools/ffmpeg.exe  ".to_string())),
+            Some("C:/tools/ffmpeg.exe".to_string())
+        );
+        assert_eq!(Settings::tool_path(&Some("   ".to_string())), None);
+        assert_eq!(Settings::tool_path(&None), None);
     }
 
     #[test]

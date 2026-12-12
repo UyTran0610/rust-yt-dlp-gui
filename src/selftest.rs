@@ -62,6 +62,7 @@ pub async fn run(
         println!("\n-- đọc metadata: {url}");
         let opts = info::FetchOptions {
             cookie_source: CookieSource::None,
+            ytdlp_version: ytdlp::version(&ytdlp).await.ok(),
             ..Default::default()
         };
         match info::probe(&ytdlp, url, &opts).await {
@@ -112,8 +113,6 @@ async fn run_download(
     let output_dir = paths::session_tmp_dir().join("selftest-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
 
-    let rt = tokio::runtime::Handle::current();
-    let _ = rt;
     let version = ytdlp::version(ytdlp).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),

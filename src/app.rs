@@ -9,8 +9,19 @@ use std::sync::{Arc, Mutex};
 use egui::{Color32, Rect, RichText, Stroke, Vec2, pos2};
 use tokio::task::JoinSet;
 
-use crate::download::{DownloadOptions, FormatMode, JobManager, JobStatus, ToolConfig};
+use crate::download::{
+    download_options_from_settings, FormatMode, JobManager, JobStatus, ToolConfig,
+};
 use crate::history::{self, DownloadedItem, History};
+use crate::tools::{
+    can_install_ffmpeg, custom_tool_path_missing, finish_ytdlp_install, has_custom_tool_path,
+    install_with_progress, is_newer_version, run_ffmpeg_install, sync_manager_tools, tool_parts,
+    try_begin_install, Tool, ToolState, ToolStatus, UpdateCheck,
+};
+use crate::urls::{
+    batch_download_label, decode_import_text, inserted_middle, parse_range, parse_urls,
+    should_offer_playlist, wants_single_video,
+};
 use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
     SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
@@ -455,164 +466,6 @@ struct CardActions {
     dismiss_playlist: Option<String>,
 }
 
-#[derive(Clone)]
-enum ToolStatus {
-    Unknown,
-    Missing,
-    Ready,
-    Working(u64, u64),
-    Failed(String),
-}
-
-#[derive(Clone, PartialEq)]
-enum UpdateCheck {
-    Idle,
-    Checking,
-    UpToDate,
-    /// Có bản mới (số phiên bản).
-    Available(String),
-    Failed(String),
-}
-
-/// Công cụ nào (dùng khi chuyển tiếp tiến trình tải).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Ytdlp,
-    Ffmpeg,
-    /// JavaScript runtime cho yt-dlp (Deno/Node).
-    Js,
-}
-
-impl Tool {
-    fn name(self) -> &'static str {
-        match self {
-            Tool::Ytdlp => "yt-dlp",
-            Tool::Ffmpeg => "ffmpeg",
-            Tool::Js => "JavaScript runtime",
-        }
-    }
-
-    /// Nhắc nhở khi công cụ chưa cài.
-    fn missing_hint(self) -> &'static str {
-        match self {
-            Tool::Ytdlp => "Chưa cài. Cần để tải video",
-            Tool::Ffmpeg => "Chưa cài. Cần cho ghép video và chuyển âm thanh",
-            Tool::Js => "Chưa có. YouTube cần Deno để tải đủ định dạng",
-        }
-    }
-
-    async fn latest_version(self, channel: UpdateChannel) -> anyhow::Result<String> {
-        match self {
-            Tool::Ytdlp => ytdlp::latest_version(channel).await,
-            Tool::Ffmpeg => ffmpeg::latest_version().await,
-            Tool::Js => jsruntime::latest_version().await,
-        }
-    }
-
-    /// Cài công cụ, trả về phiên bản sau khi cài (ffmpeg trả chuỗi rỗng).
-    async fn install(
-        self,
-        channel: UpdateChannel,
-        progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
-    ) -> anyhow::Result<String> {
-        match self {
-            Tool::Ytdlp => ytdlp::install_latest(channel, progress).await,
-            Tool::Ffmpeg => ffmpeg::install_latest(progress).await.map(|_| String::new()),
-            Tool::Js => jsruntime::install_deno(progress).await,
-        }
-    }
-}
-
-/// Các trường trạng thái của một công cụ — gom lại để không phải rải `match tool`.
-struct ToolParts<'a> {
-    path: &'a mut Option<PathBuf>,
-    version: &'a mut Option<String>,
-    status: &'a mut ToolStatus,
-    update: &'a mut UpdateCheck,
-}
-
-fn tool_parts<'a>(state: &'a mut ToolState, tool: Tool) -> ToolParts<'a> {
-    match tool {
-        Tool::Ytdlp => ToolParts {
-            path: &mut state.ytdlp_path,
-            version: &mut state.ytdlp_version,
-            status: &mut state.ytdlp_status,
-            update: &mut state.ytdlp_update,
-        },
-        Tool::Ffmpeg => ToolParts {
-            path: &mut state.ffmpeg_path,
-            version: &mut state.ffmpeg_version,
-            status: &mut state.ffmpeg_status,
-            update: &mut state.ffmpeg_update,
-        },
-        Tool::Js => ToolParts {
-            path: &mut state.js_path,
-            version: &mut state.js_version,
-            status: &mut state.js_status,
-            update: &mut state.js_update,
-        },
-    }
-}
-
-/// Người dùng đã đặt đường dẫn riêng cho công cụ này chưa? Khi đã đặt, app
-/// không được cài/cập nhật bản quản lý: khởi động sau sẽ ưu tiên đường dẫn
-/// riêng nên bản quản lý vừa cài sẽ không bao giờ được dùng.
-fn has_custom_tool_path(
-    tool: Tool,
-    ytdlp_path: &Option<String>,
-    ffmpeg_path: &Option<String>,
-) -> bool {
-    let raw = match tool {
-        Tool::Ytdlp => ytdlp_path,
-        Tool::Ffmpeg => ffmpeg_path,
-        Tool::Js => return false,
-    };
-    Settings::trimmed(raw).is_some()
-}
-
-struct ToolState {
-    ytdlp_path: Option<PathBuf>,
-    ytdlp_version: Option<String>,
-    ytdlp_status: ToolStatus,
-    ytdlp_update: UpdateCheck,
-    /// Thế hệ dò yt-dlp/ffmpeg: probe cũ về trễ không được đè đường dẫn mới
-    /// (exe treo tới timeout 15 giây, người dùng đã sửa đường dẫn trong lúc chờ).
-    ytdlp_gen: u64,
-    ffmpeg_path: Option<PathBuf>,
-    ffmpeg_version: Option<String>,
-    ffmpeg_status: ToolStatus,
-    ffmpeg_update: UpdateCheck,
-    ffmpeg_gen: u64,
-    /// JS runtime đang dùng cho yt-dlp.
-    js_path: Option<PathBuf>,
-    js_kind: Option<jsruntime::JsRuntimeKind>,
-    js_version: Option<String>,
-    js_status: ToolStatus,
-    js_update: UpdateCheck,
-}
-
-impl Default for ToolState {
-    fn default() -> Self {
-        Self {
-            ytdlp_path: None,
-            ytdlp_version: None,
-            ytdlp_status: ToolStatus::Unknown,
-            ytdlp_update: UpdateCheck::Idle,
-            ytdlp_gen: 0,
-            ffmpeg_path: None,
-            ffmpeg_version: None,
-            ffmpeg_status: ToolStatus::Unknown,
-            ffmpeg_update: UpdateCheck::Idle,
-            ffmpeg_gen: 0,
-            js_path: None,
-            js_kind: None,
-            js_version: None,
-            js_status: ToolStatus::Unknown,
-            js_update: UpdateCheck::Idle,
-        }
-    }
-}
-
 pub struct App {
     rt: Arc<tokio::runtime::Runtime>,
     client: reqwest::Client,
@@ -678,6 +531,8 @@ pub struct App {
     thumb_failed: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Kết quả `is_file` gần nhất của từng dòng lịch sử kèm mốc kiểm tra.
     history_exists: Arc<Mutex<HashMap<PathBuf, (bool, std::time::Instant)>>>,
+    /// Các đường dẫn đang có đợt kiểm tra đĩa ở nền (chặn spawn trùng mỗi frame).
+    history_exists_inflight: Arc<Mutex<HashSet<PathBuf>>>,
     /// Tăng mỗi lần history thay đổi; khoá của bộ lọc tìm kiếm đã tính.
     history_generation: u64,
     history_filter_cache: Option<(String, u64, Vec<usize>)>,
@@ -859,6 +714,7 @@ impl App {
             thumb_inflight: Arc::new(Mutex::new(HashSet::new())),
             thumb_failed: Arc::new(Mutex::new(HashMap::new())),
             history_exists: Arc::new(Mutex::new(HashMap::new())),
+            history_exists_inflight: Arc::new(Mutex::new(HashSet::new())),
             history_generation: 0,
             history_filter_cache: None,
             finished_pending_since: None,
@@ -950,35 +806,22 @@ impl App {
 
     /// Đồng bộ tuỳ chọn tải xuống từ cấu hình sang bộ quản lý job.
     fn apply_download_options(&self) {
-        self.manager.set_options(DownloadOptions {
-            mp3_quality: self.settings.mp3_quality,
-            audio_format: self.settings.audio_format,
-            video_codec: self.settings.video_codec,
+        self.manager
+            .set_options(download_options_from_settings(&self.settings));
+    }
+
+    /// Tuỳ chọn dò thông tin — dùng chung cookie/proxy/JS runtime với lúc tải
+    /// để "Lấy thông tin" không đi thẳng khi đã đặt proxy.
+    fn fetch_options(&self) -> info::FetchOptions {
+        info::FetchOptions {
             cookie_source: self.settings.cookie_source,
             cookies_file: Settings::trimmed(&self.settings.cookies_file),
-            filename_template: Settings::trimmed(&self.settings.filename_template),
+            vcodec_prefix: self.settings.video_codec.vcodec_prefix().map(str::to_string),
+            single: false,
             proxy: Settings::trimmed(&self.settings.proxy),
-            rate_limit: normalize_rate_limit(Settings::trimmed(&self.settings.rate_limit)),
-            embed_subtitles: self.settings.embed_subtitles,
-            subtitle_separate: self.settings.subtitle_separate,
-            subtitle_auto: self.settings.subtitle_auto,
-            subtitle_langs: self.settings.effective_subtitle_langs(),
-            convert_subs: Settings::trimmed(&self.settings.convert_subs),
-            embed_thumbnail: self.settings.embed_thumbnail,
-            embed_metadata: self.settings.embed_metadata,
-            embed_chapters: self.settings.embed_chapters,
-            sponsorblock: self.settings.sponsorblock,
-            sponsorblock_categories: Settings::trimmed(&self.settings.sponsorblock_categories),
-            split_chapters: self.settings.split_chapters,
-            download_sections: Settings::trimmed(&self.settings.download_sections),
-            concurrent_fragments: self.settings.concurrent_fragments,
-            download_archive: self.settings.download_archive,
-            live_from_start: self.settings.live_from_start,
-            wait_for_video: self.settings.wait_for_video,
-            sleep_interval: Settings::trimmed(&self.settings.sleep_interval),
-            match_filters: Settings::trimmed(&self.settings.match_filters),
             js_runtime_choice: self.settings.js_runtime,
-        });
+            ytdlp_version: self.tools.lock().ok().and_then(|t| t.ytdlp_version.clone()),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1003,7 +846,7 @@ impl App {
             let auto_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
             let tools = Arc::clone(&self.tools);
             let manager = Arc::clone(&self.manager);
-            let custom = self.settings.ffmpeg_path.clone();
+            let custom = Settings::tool_path(&self.settings.ffmpeg_path);
             let gen = {
                 let mut g = 0;
                 if let Ok(mut t) = self.tools.lock() {
@@ -1059,7 +902,7 @@ impl App {
         // --- yt-dlp: đường dẫn trong cài đặt → bản app quản lý → PATH → tải mới ---
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
-        let custom_ytdlp = self.settings.ytdlp_path.clone();
+        let custom_ytdlp = Settings::tool_path(&self.settings.ytdlp_path);
         let channel = self.settings.update_channel;
         let gen = {
             let mut g = 0;
@@ -1088,6 +931,12 @@ impl App {
                     }
                     let version_err_saved = version_err.clone();
                     if let Ok(mut t) = tools.lock() {
+                        // Đang cài dở (đổi kênh cập nhật giữa chừng): không đè
+                        // Working thành Ready, nếu không đợt cài thứ hai sẽ
+                        // ghi cùng file `.new` và hỏng file.
+                        if matches!(t.ytdlp_status, ToolStatus::Working(_, _)) {
+                            return;
+                        }
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
                         t.ytdlp_status = match version_err {
@@ -1142,29 +991,44 @@ impl App {
     ///
     /// yt-dlp từ 2025.11.12 cần runtime này để giải mã chữ ký YouTube.
     fn refresh_js_runtime(&self) {
+        // Dò PATH có thể chạm ổ mạng đã chết và treo luồng UI vài giây — chạy
+        // ở blocking pool, xong mới cập nhật trạng thái và đọc phiên bản.
         let choice = self.settings.js_runtime;
-        let found = jsruntime::resolve(choice);
-        if let Ok(mut t) = self.tools.lock() {
-            t.js_path = found.as_ref().map(|r| r.path.clone());
-            t.js_kind = found.as_ref().map(|r| r.kind);
-            t.js_status = match choice {
-                // Người dùng chủ động tắt → không coi là lỗi.
-                JsRuntimeChoice::None => ToolStatus::Ready,
-                // Có file chưa đủ: chờ probe phiên bản ở nền xác nhận chạy được.
-                _ if found.is_some() => ToolStatus::Unknown,
-                _ => ToolStatus::Missing,
-            };
-        }
-        // Đọc phiên bản ở nền để không làm chậm giao diện. Chỉ ghi khi đường
-        // dẫn vẫn là runtime vừa dò (tránh probe cũ đè lựa chọn mới hơn).
         let tools = Arc::clone(&self.tools);
-        if let Some(runtime) = found {
-            self.rt.spawn(async move {
+        let rt = Arc::clone(&self.rt);
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let found = rt
+                .spawn_blocking(move || jsruntime::resolve(choice))
+                .await
+                .unwrap_or(None);
+            {
+                let Ok(mut t) = tools.lock() else { return };
+                // Đang cài Deno: không đè Working thành Unknown.
+                if matches!(t.js_status, ToolStatus::Working(_, _)) {
+                    return;
+                }
+                t.js_path = found.as_ref().map(|r| r.path.clone());
+                t.js_kind = found.as_ref().map(|r| r.kind);
+                t.js_status = match choice {
+                    // Người dùng chủ động tắt → không coi là lỗi.
+                    JsRuntimeChoice::None => ToolStatus::Ready,
+                    // Có file chưa đủ: chờ probe phiên bản ở nền xác nhận chạy được.
+                    _ if found.is_some() => ToolStatus::Unknown,
+                    _ => ToolStatus::Missing,
+                };
+            }
+            ctx.request_repaint();
+            // Đọc phiên bản ở nền. Chỉ ghi khi đường dẫn vẫn là runtime vừa
+            // dò (tránh probe cũ đè lựa chọn mới hơn).
+            if let Some(runtime) = found {
                 let path = runtime.path.clone();
                 match jsruntime::version(&path).await {
                     Ok(version) => {
                         if let Ok(mut t) = tools.lock() {
-                            if t.js_path.as_deref() == Some(path.as_path()) {
+                            if t.js_path.as_deref() == Some(path.as_path())
+                                && !matches!(t.js_status, ToolStatus::Working(_, _))
+                            {
                                 t.js_version = Some(version);
                                 t.js_status = ToolStatus::Ready;
                             }
@@ -1172,14 +1036,17 @@ impl App {
                     }
                     Err(e) => {
                         if let Ok(mut t) = tools.lock() {
-                            if t.js_path.as_deref() == Some(path.as_path()) {
+                            if t.js_path.as_deref() == Some(path.as_path())
+                                && !matches!(t.js_status, ToolStatus::Working(_, _))
+                            {
                                 t.js_status = ToolStatus::Failed(e.to_string());
                             }
                         }
                     }
                 }
-            });
-        }
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn update_ytdlp(&mut self) {
@@ -1293,10 +1160,10 @@ impl App {
             let Ok(jobs) = self.manager.jobs.lock() else {
                 return;
             };
-            let index: HashMap<String, usize> = jobs
+            let index: HashMap<&str, usize> = jobs
                 .iter()
                 .enumerate()
-                .map(|(i, j)| (j.id.clone(), i))
+                .map(|(i, j)| (j.id.as_str(), i))
                 .collect();
             let outcome = |id: &str| {
                 index
@@ -1315,10 +1182,10 @@ impl App {
         }
 
         let mut items = Vec::with_capacity(finished.len());
-        let mut job_ids: Vec<String> = Vec::with_capacity(finished.len());
+        let mut job_ids: HashSet<String> = HashSet::with_capacity(finished.len());
         for (job_id, mut item) in finished {
             item.size_bytes = std::fs::metadata(&item.path).map(|m| m.len()).unwrap_or(0);
-            job_ids.push(job_id);
+            job_ids.insert(job_id);
             items.push(item);
         }
         let message = match items.as_slice() {
@@ -1369,13 +1236,31 @@ impl App {
 
     /// Bỏ ảnh khỏi cache khi xoá thẻ — trừ ảnh mà mục "Đã tải" còn dùng.
     fn drop_thumbnail(&self, url: &str) {
-        if url.is_empty() || self.history.items.iter().any(|i| i.thumbnail == url) {
+        self.drop_thumbnails(&[url.to_string()]);
+    }
+
+    /// Gỡ nhiều thumbnail một lần: dựng `HashSet` ảnh lịch sử còn dùng một
+    /// lần cho cả đợt thay vì quét toàn bộ lịch sử cho từng thẻ bị xoá.
+    fn drop_thumbnails(&self, urls: &[String]) {
+        if urls.is_empty() {
             return;
         }
-        if let Ok(mut thumbs) = self.thumbs.lock() {
-            thumbs.remove(url);
+        let in_history: HashSet<&str> = self
+            .history
+            .items
+            .iter()
+            .map(|i| i.thumbnail.as_str())
+            .collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for url in urls {
+            if url.is_empty() || in_history.contains(url.as_str()) || !seen.insert(url.as_str()) {
+                continue;
+            }
+            if let Ok(mut thumbs) = self.thumbs.lock() {
+                thumbs.remove(url);
+            }
+            self.egui_ctx.forget_image(&thumb_uri(url));
         }
-        self.egui_ctx.forget_image(&thumb_uri(url));
     }
 
     /// Thumbnail của thẻ/row đang thấy bị thiếu (chưa tải hoặc đã bị evict) thì tải lại một lần.
@@ -1427,10 +1312,43 @@ impl App {
     /// File lịch sử còn trên đĩa không — dùng cache TTL thay vì `is_file()`
     /// mỗi khung hình (ổ ngoài ngủ/ổ mạng sẽ làm khựng giao diện).
     fn history_file_exists(&self, path: &Path) -> bool {
-        let Ok(mut cache) = self.history_exists.lock() else {
-            return path.is_file();
-        };
-        cached_file_exists(&mut cache, path, std::time::Instant::now(), HISTORY_EXISTS_TTL)
+        let now = std::time::Instant::now();
+        let cached = self
+            .history_exists
+            .lock()
+            .ok()
+            .and_then(|cache| cached_file_exists(&cache, path, now, HISTORY_EXISTS_TTL));
+        if let Some(exists) = cached {
+            return exists;
+        }
+        // Hết TTL/chưa có: kiểm tra đĩa ở nền (ổ ngoài/ổ mạng có thể treo vài
+        // giây), frame này vẽ giá trị cũ — hoặc mặc định "còn file".
+        let should_spawn = self
+            .history_exists_inflight
+            .lock()
+            .map(|mut set| set.insert(path.to_path_buf()))
+            .unwrap_or(false);
+        if should_spawn {
+            let cache = Arc::clone(&self.history_exists);
+            let inflight = Arc::clone(&self.history_exists_inflight);
+            let ctx = self.egui_ctx.clone();
+            let owned = path.to_path_buf();
+            self.rt.spawn_blocking(move || {
+                let exists = owned.is_file();
+                if let Ok(mut cache) = cache.lock() {
+                    cache.insert(owned.clone(), (exists, std::time::Instant::now()));
+                }
+                if let Ok(mut set) = inflight.lock() {
+                    set.remove(&owned);
+                }
+                ctx.request_repaint();
+            });
+        }
+        self.history_exists
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(path).map(|(exists, _)| *exists))
+            .unwrap_or(true)
     }
 
     /// Lưu cài đặt; lỗi phải báo cho người dùng thay vì nuốt im lặng
@@ -1523,10 +1441,11 @@ impl App {
             self.notice.set("File danh sách quá lớn (tối đa 2 MB)", true);
             return;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             self.notice.set("Không đọc được file danh sách URL", true);
             return;
         };
+        let text = decode_import_text(&bytes);
         let incoming = parse_urls(&text);
         if incoming.is_empty() {
             self.notice.set("File không chứa URL nào hợp lệ", true);
@@ -1589,9 +1508,7 @@ impl App {
         for uid in &removed_uids {
             self.card_heights.remove(uid);
         }
-        for url in &thumb_urls {
-            self.drop_thumbnail(url);
-        }
+        self.drop_thumbnails(&thumb_urls);
         for id in &forget_ids {
             self.manager.forget(id);
         }
@@ -1619,9 +1536,10 @@ impl App {
             *cards = kept;
             removed
         };
+        let thumbs: Vec<String> = removed.iter().map(|c| c.thumbnail.clone()).collect();
+        self.drop_thumbnails(&thumbs);
         for card in removed {
             self.card_heights.remove(&card.uid);
-            self.drop_thumbnail(&card.thumbnail);
             if let Some(id) = &card.job {
                 self.manager.forget(id);
             }
@@ -1647,6 +1565,9 @@ impl App {
             match self.manager.find(&id).map(|j| j.status) {
                 Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging) => {
                     self.manager.cancel(&id);
+                    // Thẻ đã đi: chờ tiến trình dừng hẳn rồi quên job, nếu
+                    // không job (và options của nó) nằm trong manager cả phiên.
+                    self.manager.forget_when_finished(id);
                 }
                 Some(_) => self.manager.forget(&id),
                 None => {}
@@ -1725,9 +1646,11 @@ impl App {
                 cards.push(Arc::new(card));
             }
         }
+        let dropped_thumbs: Vec<String> =
+            dropped_saved.iter().map(|c| c.thumbnail.clone()).collect();
+        self.drop_thumbnails(&dropped_thumbs);
         for card in &dropped_saved {
             self.card_heights.remove(&card.uid);
-            self.drop_thumbnail(&card.thumbnail);
             if let Some(id) = &card.job {
                 self.manager.forget(id);
             }
@@ -1780,12 +1703,7 @@ impl App {
         let fetch_cancel = Arc::clone(&self.fetch_cancel);
         let notice = self.notice.clone();
         let egui_ctx = self.egui_ctx.clone();
-        let fetch_opts = info::FetchOptions {
-            cookie_source: self.settings.cookie_source,
-            cookies_file: Settings::trimmed(&self.settings.cookies_file),
-            vcodec_prefix: self.settings.video_codec.vcodec_prefix().map(str::to_string),
-            single: false,
-        };
+        let fetch_opts = self.fetch_options();
 
         rt.spawn(async move {
             // 1. Dò từng URL: là video đơn hay playlist/kênh/album.
@@ -2182,12 +2100,8 @@ impl App {
         let Some(ytdlp) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) else {
             return;
         };
-        let opts = info::FetchOptions {
-            cookie_source: self.settings.cookie_source,
-            cookies_file: Settings::trimmed(&self.settings.cookies_file),
-            vcodec_prefix: self.settings.video_codec.vcodec_prefix().map(str::to_string),
-            single: true,
-        };
+        let mut opts = self.fetch_options();
+        opts.single = true;
         if self.fetching.load(Ordering::Relaxed) {
             // Đang có đợt lấy thông tin chạy với codec cũ: giữ yêu cầu mới
             // nhất, `logic` sẽ khởi chạy khi đợt đó xong. Đổi codec nhiều
@@ -3947,6 +3861,12 @@ impl App {
         // `has_custom_tool_path`) — hiện gợi ý thay cho nút.
         let custom_path =
             has_custom_tool_path(tool, &self.settings.ytdlp_path, &self.settings.ffmpeg_path);
+        let custom_missing = custom_tool_path_missing(
+            tool,
+            &self.settings.ytdlp_path,
+            &self.settings.ffmpeg_path,
+            path.as_deref(),
+        );
         let other_runtime = tool == Tool::Js
             && !matches!(
                 self.tools.lock().ok().and_then(|t| t.js_kind),
@@ -4019,9 +3939,11 @@ impl App {
             ToolStatus::Missing | ToolStatus::Failed(_) => {
                 if custom_path {
                     ui.label(
-                        RichText::new(
-                            "Đang dùng đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải",
-                        )
+                        RichText::new(if custom_missing {
+                            "Không tìm thấy file ở đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải"
+                        } else {
+                            "Đang dùng đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải"
+                        })
                         .color(pal.muted)
                         .size(SIZE_SECONDARY),
                     );
@@ -4040,9 +3962,13 @@ impl App {
             }
             ToolStatus::Ready if custom_path => {
                 ui.label(
-                    RichText::new("Đang dùng đường dẫn riêng. Hãy tự cập nhật file đó")
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                    RichText::new(if custom_missing {
+                        "Không tìm thấy file ở đường dẫn riêng; đang dùng bản tự tìm"
+                    } else {
+                        "Đang dùng đường dẫn riêng. Hãy tự cập nhật file đó"
+                    })
+                    .color(pal.muted)
+                    .size(SIZE_SECONDARY),
                 );
             }
             ToolStatus::Ready => {
@@ -4219,9 +4145,10 @@ impl App {
             );
             if resp.changed() {
                 self.settings.filename_template = Some(template);
-                // Chỉ ghi đĩa khi rời ô nhập, không ghi mỗi ký tự.
-                d.changed |= resp.lost_focus();
             }
+            // Ngoài khối `changed()`: changed và lost_focus không bao giờ
+            // cùng đúng một frame. Chỉ ghi đĩa khi rời ô nhập.
+            d.changed |= resp.lost_focus();
             setting_hint(
                 ui,
                 "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s; \
@@ -4968,9 +4895,7 @@ impl eframe::App for App {
                                 .map(|i| i.thumbnail.clone())
                                 .collect();
                             self.update_history(|history| history.items.clear());
-                            for thumb in &thumbs {
-                                self.drop_thumbnail(thumb);
-                            }
+                            self.drop_thumbnails(&thumbs);
                             close = true;
                         }
                     });
@@ -5892,24 +5817,6 @@ fn path_field(
     edit
 }
 
-/// Chuẩn hoá giới hạn tốc độ: chỉ có số (ví dụ "2") thì hiểu là MB/giây.
-///
-/// yt-dlp hiểu số trần là byte/giây, nên "2" sẽ chậm như rùa. Ô nhập ghi rõ
-/// đơn vị là MB/giây nên tự thêm hậu tố "M" cho người dùng.
-fn normalize_rate_limit(value: Option<String>) -> Option<String> {
-    value.map(|v| {
-        let v = v.trim().to_string();
-        let numeric = !v.is_empty()
-            && v.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && v.chars().any(|c| c.is_ascii_digit());
-        if numeric {
-            format!("{v}M")
-        } else {
-            v
-        }
-    })
-}
-
 /// Hiển thị một đường dẫn: rút gọn ở giữa, đầy đủ khi rê chuột.
 fn path_line(ui: &mut egui::Ui, path: &Path, pal: &Palette) {
     let full = path.to_string_lossy().to_string();
@@ -6045,114 +5952,6 @@ fn format_eta(seconds: u64) -> String {
     }
 }
 
-/// Claim quyền cài một công cụ: chỉ đặt Working và trả true nếu chưa ai cài.
-/// Hai đợt cài song song cùng ghi một file tạm `.new` sẽ hỏng file.
-fn try_begin_install(tools: &Arc<Mutex<ToolState>>, tool: Tool) -> bool {
-    let Ok(mut t) = tools.lock() else {
-        return false;
-    };
-    let parts = tool_parts(&mut t, tool);
-    if matches!(&*parts.status, ToolStatus::Working(_, _)) {
-        return false;
-    }
-    *parts.status = ToolStatus::Working(0, 0);
-    true
-}
-
-fn set_status(tools: &Arc<Mutex<ToolState>>, tool: Tool, status: ToolStatus) {
-    if let Ok(mut t) = tools.lock() {
-        *tool_parts(&mut t, tool).status = status;
-    }
-}
-
-/// Tải bản mới nhất của một công cụ, chuyển tiến trình tải vào `ToolState`.
-///
-/// Trả về phiên bản sau khi cài (yt-dlp, Deno) hoặc chuỗi rỗng (ffmpeg).
-async fn install_with_progress(
-    tools: &Arc<Mutex<ToolState>>,
-    tool: Tool,
-    channel: UpdateChannel,
-) -> anyhow::Result<String> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
-    let tools2 = Arc::clone(tools);
-    let forwarder = tokio::spawn(async move {
-        while let Some((done, total)) = rx.recv().await {
-            set_status(&tools2, tool, ToolStatus::Working(done, total));
-        }
-    });
-    let result = tool.install(channel, Some(&tx)).await;
-    // Phải đóng kênh trước khi chờ: còn giữ `tx` thì `rx.recv()` không bao giờ
-    // trả về None, tác vụ treo mãi. Đây là lỗi khiến lần đầu mở app yt-dlp
-    // không hiện phiên bản và ffmpeg đứng "Đang kiểm tra…" mãi.
-    drop(tx);
-    let _ = forwarder.await;
-    result
-}
-
-fn finish_ytdlp_install(tools: &Arc<Mutex<ToolState>>, result: anyhow::Result<String>) {
-    if let Ok(mut t) = tools.lock() {
-        match result {
-            Ok(version) => {
-                t.ytdlp_path = Some(ytdlp::managed_path());
-                t.ytdlp_version = Some(version);
-                t.ytdlp_status = ToolStatus::Ready;
-                t.ytdlp_update = UpdateCheck::UpToDate;
-            }
-            Err(e) => t.ytdlp_status = ToolStatus::Failed(e.to_string()),
-        }
-    }
-}
-
-/// App tự cài được ffmpeg không: chỉ trên Windows và khi người dùng không đặt
-/// đường dẫn riêng.
-fn can_install_ffmpeg(custom_path: &Option<String>) -> bool {
-    cfg!(target_os = "windows") && !has_custom_tool_path(Tool::Ffmpeg, &None, custom_path)
-}
-
-/// Cài ffmpeg và cập nhật trạng thái. Gọi sau khi `try_begin_install` thành công.
-async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
-    let result = install_with_progress(tools, Tool::Ffmpeg, UpdateChannel::Stable).await;
-    let path = ffmpeg::managed_path();
-    let version = match result {
-        Ok(_) => ffmpeg::version(&path).await.ok(),
-        Err(_) => None,
-    };
-    if let Ok(mut t) = tools.lock() {
-        match result {
-            Ok(_) => {
-                t.ffmpeg_path = Some(path);
-                t.ffmpeg_version = version;
-                t.ffmpeg_status = ToolStatus::Ready;
-                t.ffmpeg_update = UpdateCheck::UpToDate;
-            }
-            Err(e) => t.ffmpeg_status = ToolStatus::Failed(e.to_string()),
-        }
-    }
-    sync_manager_tools(tools, manager);
-}
-
-/// Báo đường dẫn công cụ hiện tại cho bộ quản lý tải (giữ nguyên thư mục lưu).
-fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
-    // Giữ khoá trong lúc cập nhật để hai tác vụ (yt-dlp, ffmpeg) xong cùng lúc
-    // không ghi đè nhau bằng dữ liệu cũ.
-    if let Ok(t) = tools.lock() {
-        manager.set_tools(
-            t.ytdlp_path.clone().unwrap_or_else(ytdlp::managed_path),
-            t.ffmpeg_path.clone(),
-        );
-        manager.set_ytdlp_version(t.ytdlp_version.clone());
-    }
-}
-
-/// `latest` có mới hơn `current` không. Không đọc được bản hiện tại → coi là có.
-fn is_newer_version(latest: &str, current: &str) -> bool {
-    let cur = crate::download::version_numbers(current);
-    if cur.is_empty() {
-        return true;
-    }
-    crate::download::version_numbers(latest) > cur
-}
-
 /// Chạy các future từ `make` với tối đa `limit` future cùng lúc.
 /// Khi `cancel` bật, dừng nạp việc mới và bỏ các task đang chờ (kết quả đã xong giữ lại một phần).
 async fn run_with_concurrency<I, F, Fut, T>(
@@ -6243,58 +6042,6 @@ async fn resolve_targets(
     .await
 }
 
-/// Theo chế độ playlist, URL này cần lấy đúng một video hay bung toàn bộ.
-fn wants_single_video(url: &str, mode: PlaylistMode) -> bool {
-    match mode {
-        PlaylistMode::Single => true,
-        PlaylistMode::Full => false,
-        // "Tự động": URL có mã video → lấy đúng video đó; còn lại (kênh,
-        // album, playlist thuần) → bung toàn bộ danh sách.
-        PlaylistMode::Auto => has_video_id(url),
-    }
-}
-
-/// URL có chứa mã video không (`watch?v=…`, `/shorts/…`, `/live/…`).
-fn has_video_id(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("/shorts/") || lower.contains("/live/") || lower.contains("/embed/") {
-        return true;
-    }
-    match url.split_once('?') {
-        Some((_, query)) => query.split('&').any(|pair| {
-            pair.split_once('=')
-                .map(|(key, value)| key.eq_ignore_ascii_case("v") && !value.is_empty())
-                .unwrap_or(false)
-        }),
-        None => false,
-    }
-}
-
-/// Nhãn nút tải hàng loạt theo chế độ đang chọn.
-fn batch_download_label(mode: FormatMode, audio: AudioFormat, count: usize) -> String {
-    match mode {
-        FormatMode::Video => format!("⬇  Tải {count} video đã chọn"),
-        FormatMode::Audio => format!(
-            "⬇  Tải âm thanh {} ({count} mục đã chọn)",
-            audio.short_label()
-        ),
-    }
-}
-
-/// Chế độ "Tự động" gặp link vừa có mã video vừa có playlist
-/// (`watch?v=…&list=…`): lấy một video, nhưng nên hỏi có lấy cả danh sách không.
-fn should_offer_playlist(url: &str, mode: PlaylistMode) -> bool {
-    mode == PlaylistMode::Auto
-        && has_video_id(url)
-        && url.split_once('?').is_some_and(|(_, query)| {
-            let query = query.split('#').next().unwrap_or_default();
-            query.split('&').any(|pair| {
-                pair.split_once('=')
-                    .is_some_and(|(key, value)| key == "list" && !value.is_empty())
-            })
-        })
-}
-
 /// Tải ảnh thumbnail và lưu vào cache để thẻ video hiển thị.
 /// URL thumbnail do nguồn bên ngoài cấp: đọc theo chunk và bỏ nếu quá 5 MB,
 /// không nạp toàn bộ thân trả lời vào RAM.
@@ -6336,22 +6083,19 @@ fn thumb_retry_due(
     }
 }
 
-/// Kết quả `is_file` có cache theo TTL: trong TTL không chạm đĩa, hết TTL
-/// kiểm tra lại và ghi đè.
+/// Kết quả `is_file` còn hạn trong cache: `Some` khi còn trong TTL, `None`
+/// khi chưa có/hết hạn — nơi gọi kiểm tra lại ở nền thay vì chạm đĩa ngay
+/// trên luồng UI.
 fn cached_file_exists(
-    cache: &mut HashMap<PathBuf, (bool, std::time::Instant)>,
+    cache: &HashMap<PathBuf, (bool, std::time::Instant)>,
     path: &Path,
     now: std::time::Instant,
     ttl: std::time::Duration,
-) -> bool {
-    if let Some((exists, at)) = cache.get(path) {
-        if now.duration_since(*at) < ttl {
-            return *exists;
-        }
-    }
-    let exists = path.is_file();
-    cache.insert(path.to_path_buf(), (exists, now));
-    exists
+) -> Option<bool> {
+    cache
+        .get(path)
+        .filter(|(_, at)| now.duration_since(*at) < ttl)
+        .map(|(exists, _)| *exists)
 }
 
 /// Thu nhỏ thumbnail về bề rộng hiển thị (gấp đôi 120px cho màn DPI cao) trước khi cache:
@@ -6551,141 +6295,6 @@ fn status_needs_download(status: Option<JobStatus>) -> bool {
     }
 }
 
-/// Các tiền tố tìm kiếm mà yt-dlp hiểu (không phải URL).
-const SEARCH_PREFIXES: [&str; 7] = [
-    "ytsearch",
-    "ytmsearch",
-    "scsearch",
-    "bbsearch",
-    "itunes",
-    "book",
-    "generic",
-];
-
-/// Dòng này là từ khoá tìm kiếm của yt-dlp hay không.
-fn is_search_query(line: &str) -> bool {
-    SEARCH_PREFIXES.iter().any(|prefix| {
-        line.starts_with(prefix)
-            && line[prefix.len()..]
-                .chars()
-                .next()
-                .map(|c| c == ':' || c.is_ascii_digit())
-                .unwrap_or(false)
-    })
-}
-
-/// Tách danh sách mục từ nội dung ô nhập, bỏ trùng lặp.
-///
-/// Mỗi dòng có thể là một URL, nhiều URL ngăn cách bằng dấu phẩy, hoặc một
-/// từ khoá tìm kiếm của yt-dlp (`ytsearch5:…`). Trường hợp tìm kiếm giữ
-/// nguyên cả phần truy vấn kể cả khoảng trắng.
-fn parse_urls(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if is_search_query(line) {
-            if seen.insert(line.to_string()) {
-                out.push(line.to_string());
-            }
-            continue;
-        }
-        for part in line.split_whitespace() {
-            // Dấu phẩy cuối token là dấu phân cách ("url1, url2"), không phải
-            // một phần của URL — nhưng dấu phẩy trong URL thì giữ nguyên.
-            let part = part.trim_end_matches(',');
-            let Some(url) = normalize_url(part) else {
-                continue;
-            };
-            if seen.insert(url.clone()) {
-                out.push(url);
-            }
-        }
-    }
-    out
-}
-
-/// Phần văn bản vừa được thêm vào `new` so với `old`, tính theo tiền tố/
-/// hậu tố chung dài nhất. Xoá ký tự ở bất cứ đâu cho phần thêm rỗng — khác
-/// cách so `starts_with` cũ, vốn biến một lần sửa ở giữa thành "dán toàn bộ".
-fn inserted_middle<'a>(old: &str, new: &'a str) -> &'a str {
-    let old_b = old.as_bytes();
-    let new_b = new.as_bytes();
-    let mut prefix = 0;
-    while prefix < old_b.len().min(new_b.len())
-        && old_b[prefix] == new_b[prefix]
-        && new.is_char_boundary(prefix + 1)
-        && old.is_char_boundary(prefix + 1)
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < (old_b.len() - prefix).min(new_b.len() - prefix)
-        && old_b[old_b.len() - 1 - suffix] == new_b[new_b.len() - 1 - suffix]
-        && new.is_char_boundary(new_b.len() - suffix - 1)
-        && old.is_char_boundary(old_b.len() - suffix - 1)
-    {
-        suffix += 1;
-    }
-    &new[prefix..new_b.len() - suffix]
-}
-
-/// Chuẩn hoá một mảnh nhập thành URL dùng được, hoặc None nếu không phải URL.
-///
-/// Chấp nhận mọi scheme có `://` (http, https, rtmp…) và link magnet.
-/// Dạng "www.youtube.com/…" thiếu scheme thì thêm `https://` vào.
-fn normalize_url(text: &str) -> Option<String> {
-    let t = text.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t.starts_with("magnet:") {
-        return Some(t.to_string());
-    }
-    if let Some((scheme, rest)) = t.split_once("://") {
-        let ok_scheme = !scheme.is_empty()
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
-        return (ok_scheme && !rest.is_empty()).then(|| t.to_string());
-    }
-    if t.starts_with("www.") && t.len() > 4 {
-        return Some(format!("https://{t}"));
-    }
-    None
-}
-
-/// Đọc khoảng phạm vi "2-5" (đánh số từ 1) → (start, end) không bao gồm end.
-fn parse_range(text: &str, len: usize) -> Option<(usize, usize)> {
-    let text = text.trim();
-    if text.is_empty() || len == 0 {
-        return None;
-    }
-    let (a, b) = match text.split_once('-') {
-        Some((a, b)) => (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?),
-        None => {
-            let n = text.parse::<usize>().ok()?;
-            (n, n)
-        }
-    };
-    if a == 0 || b == 0 {
-        return None;
-    }
-    // Đầu vượt quá danh sách là sai — không được âm thầm lấy thẻ cuối.
-    if a > len {
-        return None;
-    }
-    let start = a.min(len);
-    let end = b.min(len);
-    if start == 0 || start > end {
-        return None;
-    }
-    Some((start - 1, end))
-}
-
 /// Định dạng số byte cho người dùng.
 fn format_bytes(bytes: f64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
@@ -6736,39 +6345,10 @@ mod tests {
         assert!(!title_bar_theme_due(Some(true), true));
     }
 
-    #[test]
-    fn parse_urls_splits_on_whitespace_and_comma() {
-        let urls = parse_urls("https://a.com/x, https://b.com/y\nhttps://c.com/z");
-        assert_eq!(urls.len(), 3);
-        assert_eq!(urls[0], "https://a.com/x");
-        assert_eq!(urls[1], "https://b.com/y");
-        assert_eq!(urls[2], "https://c.com/z");
-    }
-
-    #[test]
-    fn parse_urls_keeps_commas_inside_url() {
-        let urls = parse_urls("https://a.com/watch?ids=1,2,3");
-        assert_eq!(urls, vec!["https://a.com/watch?ids=1,2,3".to_string()]);
-    }
-
-    #[test]
-    fn parse_urls_removes_duplicates_and_ignores_junk() {
-        let urls = parse_urls("https://a.com https://a.com không phải url");
-        assert_eq!(urls, vec!["https://a.com".to_string()]);
-    }
-
-    #[test]
-    fn parse_range_reads_one_based_ranges() {
-        assert_eq!(parse_range("2-5", 10), Some((1, 5)));
-        assert_eq!(parse_range("3", 10), Some((2, 3)));
-        assert_eq!(parse_range("0-2", 10), None);
-        assert_eq!(parse_range("5-2", 10), None);
-        assert_eq!(parse_range("abc", 10), None);
-        assert_eq!(parse_range("", 10), None);
-        // Vượt quá độ dài danh sách → bị chặn lại.
-        assert_eq!(parse_range("8-20", 10), Some((7, 10)));
-    }
-
+    
+    
+    
+    
     #[test]
     fn format_eta_is_human_readable() {
         assert_eq!(format_eta(0), "");
@@ -6783,92 +6363,13 @@ mod tests {
         assert_eq!(format_bytes_short(1.5 * 1024.0 * 1024.0), "1.5 MB");
     }
 
-    #[test]
-    fn rate_limit_without_unit_means_megabytes() {
-        let n = |s: &str| normalize_rate_limit(Some(s.to_string()));
-        assert_eq!(n("2"), Some("2M".to_string()));
-        assert_eq!(n(" 1.5 "), Some("1.5M".to_string()));
-        // Đã có đơn vị thì giữ nguyên.
-        assert_eq!(n("500K"), Some("500K".to_string()));
-        assert_eq!(n("2M"), Some("2M".to_string()));
-        // Rỗng hoặc không có chữ số thì không đụng tới.
-        assert_eq!(n(""), Some(String::new()));
-        assert_eq!(n("."), Some(".".to_string()));
-        assert_eq!(normalize_rate_limit(None), None);
-    }
-
-    #[test]
-    fn parse_urls_ignores_empty_input() {
-        assert!(parse_urls("").is_empty());
-        assert!(parse_urls("   \n ").is_empty());
-    }
-
-    #[test]
-    fn newer_version_is_detected() {
-        // yt-dlp: phiên bản theo ngày.
-        assert!(is_newer_version("2025.02.01", "2025.01.15"));
-        assert!(!is_newer_version("2025.01.15", "2025.01.15"));
-        // Bản nightly đang dùng mới hơn bản stable mới nhất.
-        assert!(!is_newer_version("2025.01.15", "2025.01.15.232817"));
-        // ffmpeg: chuỗi rút gọn có hậu tố bản dựng.
-        assert!(is_newer_version("7.1.2", "7.1.1 (essentials)"));
-        assert!(!is_newer_version("7.1.1", "7.1.1 (essentials)"));
-        assert!(is_newer_version("8.0", "7.1.1 (essentials)"));
-        // Không biết bản đang cài → cho phép cập nhật.
-        assert!(is_newer_version("7.1.1", ""));
-    }
-
-    #[test]
-    fn parse_urls_keeps_search_queries_with_spaces() {
-        // Từ khoá tìm kiếm của yt-dlp phải giữ nguyên cả phần truy vấn.
-        let urls = parse_urls("ytsearch5:bài hát hay nhất\nhttps://a.com/x");
-        assert_eq!(urls.len(), 2);
-        assert_eq!(urls[0], "ytsearch5:bài hát hay nhất");
-        assert_eq!(urls[1], "https://a.com/x");
-    }
-
-    #[test]
-    fn parse_urls_recognises_other_search_prefixes() {
-        assert!(is_search_query("ytsearch:abc"));
-        assert!(is_search_query("ytsearch10:abc"));
-        assert!(is_search_query("scsearch:abc"));
-        assert!(is_search_query("ytmsearch:abc"));
-        assert!(!is_search_query("https://a.com/x"));
-        assert!(!is_search_query("ytdlp"));
-        assert!(!is_search_query("bookworm"));
-    }
-
-    #[test]
-    fn watch_urls_are_detected_as_single_video() {
-        assert!(has_video_id("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
-        assert!(has_video_id(
-            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLabc"
-        ));
-        assert!(has_video_id("https://www.youtube.com/shorts/abcdef"));
-        assert!(has_video_id("https://www.youtube.com/live/abcdef"));
-        // Kênh / playlist thuần không có mã video.
-        assert!(!has_video_id("https://www.youtube.com/@ten/videos"));
-        assert!(!has_video_id(
-            "https://www.youtube.com/playlist?list=PLabc"
-        ));
-        assert!(!has_video_id("https://vimeo.com/12345"));
-    }
-
-    #[test]
-    fn playlist_mode_decides_what_to_expand() {
-        let watch = "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLabc";
-        let channel = "https://www.youtube.com/@ten/videos";
-
-        // "Tự động": URL có mã video → lấy đúng video đó.
-        assert!(wants_single_video(watch, PlaylistMode::Auto));
-        // Kênh → bung toàn bộ danh sách.
-        assert!(!wants_single_video(channel, PlaylistMode::Auto));
-        // "Chỉ video này" → không bao giờ bung.
-        assert!(wants_single_video(channel, PlaylistMode::Single));
-        // "Luôn bung" → không bao giờ lấy đúng một video.
-        assert!(!wants_single_video(watch, PlaylistMode::Full));
-    }
-
+    
+    
+    
+    
+    
+    
+    
     #[test]
     fn quality_chip_ids_differ_between_cards() {
         let scope = egui::Id::unique(("cards", 0u32));
@@ -7272,31 +6773,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_range_rejects_start_past_the_end() {
-        // Đầu vượt quá danh sách → báo sai, không âm thầm lấy thẻ cuối.
-        assert_eq!(parse_range("20-30", 5), None);
-        assert_eq!(parse_range("6", 5), None);
-        // Đuôi vượt thì vẫn lấy tới cuối.
-        assert_eq!(parse_range("3-30", 5), Some((2, 5)));
-    }
-
-    #[test]
-    fn parse_urls_keeps_magnet_and_other_schemes() {
-        let magnet = "magnet:?xt=urn:btih:abc123";
-        assert_eq!(parse_urls(magnet), vec![magnet.to_string()]);
-        assert_eq!(
-            parse_urls("rtmp://a.com/live"),
-            vec!["rtmp://a.com/live".to_string()]
-        );
-        // Thiếu scheme → thêm https://.
-        assert_eq!(
-            parse_urls("www.a.com/x"),
-            vec!["https://www.a.com/x".to_string()]
-        );
-        assert!(parse_urls("không phải url").is_empty());
-    }
-
+    
+    
     #[test]
     fn apply_info_fills_the_card_and_ignores_unknown_url() {
         let cards = Arc::new(Mutex::new(vec![Arc::new(Card::new(
@@ -7314,7 +6792,6 @@ mod tests {
                 fps: Some(30.0),
                 size_bytes: Some(123),
             }],
-            size_bytes: None,
         };
         apply_info(&cards, "https://khong-co.com/y", &mi, false);
         assert_eq!(cards.lock().unwrap().len(), 1);
@@ -7347,7 +6824,6 @@ mod tests {
                 fps: None,
                 size_bytes: None,
             }],
-            size_bytes: None,
         };
         // Refresh codec về trễ: thẻ đang tải phải giữ nguyên lựa chọn cũ.
         apply_info(&cards, "https://a.com/x", &mi, true);
@@ -7403,33 +6879,8 @@ mod tests {
         assert!(peek_finished(&[Arc::new(card)], outcome, 42).is_empty());
     }
 
-    #[test]
-    fn batch_label_follows_the_selected_mode() {
-        assert_eq!(
-            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 5),
-            "⬇  Tải 5 video đã chọn"
-        );
-        assert_eq!(
-            batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5),
-            "⬇  Tải âm thanh MP3 (5 mục đã chọn)"
-        );
-    }
-
-    #[test]
-    fn playlist_is_offered_only_for_video_links_with_a_list_in_auto_mode() {
-        let url = "https://www.youtube.com/watch?v=abc&list=PLx";
-        assert!(should_offer_playlist(url, PlaylistMode::Auto));
-        assert!(!should_offer_playlist(url, PlaylistMode::Single));
-        assert!(!should_offer_playlist(url, PlaylistMode::Full));
-        for other in [
-            "https://www.youtube.com/watch?v=abc",
-            "https://www.youtube.com/watch?v=abc&list=",
-            "https://www.youtube.com/playlist?list=PLx",
-        ] {
-            assert!(!should_offer_playlist(other, PlaylistMode::Auto), "{other}");
-        }
-    }
-
+    
+    
     #[test]
     fn set_card_error_marks_the_card() {
         let cards = Arc::new(Mutex::new(vec![Arc::new(Card::new(
@@ -7500,20 +6951,7 @@ mod tests {
         assert!(small.len() < png.len());
     }
 
-    #[test]
-    fn custom_tool_path_blocks_managed_install() {
-        let custom = Some("C:/my/yt-dlp.exe".to_string());
-        let blank = Some("   ".to_string());
-        // Đường dẫn riêng đã điền → không được cài bản app quản lý đè lên.
-        assert!(has_custom_tool_path(Tool::Ytdlp, &custom, &None));
-        assert!(has_custom_tool_path(Tool::Ffmpeg, &None, &custom));
-        // Trống / toàn khoảng trắng → coi như không đặt đường dẫn riêng.
-        assert!(!has_custom_tool_path(Tool::Ytdlp, &None, &None));
-        assert!(!has_custom_tool_path(Tool::Ytdlp, &blank, &None));
-        // JS runtime không có đường dẫn riêng trong cài đặt.
-        assert!(!has_custom_tool_path(Tool::Js, &custom, &custom));
-    }
-
+    
     #[test]
     fn failed_card_can_be_retried_but_finished_one_cannot() {
         assert!(status_needs_download(None));
@@ -7527,33 +6965,7 @@ mod tests {
         assert!(!status_needs_download(Some(JobStatus::Done)));
     }
 
-    #[test]
-    fn inserted_middle_only_returns_added_text() {
-        // Thêm vào cuối (dán link mới xuống dòng dưới).
-        assert_eq!(
-            inserted_middle("https://a.com/1", "https://a.com/1\nhttps://b.com/2"),
-            "\nhttps://b.com/2"
-        );
-        // Xoá ký tự đầu / xoá ở giữa / xoá dòng đầu: không có phần thêm.
-        assert_eq!(inserted_middle("https://a.com/1", "ttps://a.com/1"), "");
-        assert_eq!(inserted_middle("https://a.com/xyz", "https://a.com/xz"), "");
-        assert_eq!(
-            inserted_middle("https://a.com/1\nhttps://b.com/2", "https://b.com/2"),
-            ""
-        );
-        // Gõ thêm một ký tự ở giữa: phần thêm chỉ là ký tự đó.
-        assert_eq!(inserted_middle("https://a.com/x", "https://a.com/xy"), "y");
-        // Dán URL thay vùng chọn ở giữa: phần thêm là chính URL đã dán.
-        assert_eq!(
-            inserted_middle("abc XYZ def", "abc https://b.com/2 def"),
-            "https://b.com/2"
-        );
-        // Chữ đa byte: dán URL sau chữ tiếng Việt vẫn nhận ra URL.
-        assert!(inserted_middle("tiếng ", "tiếng https://b.com/2").contains("://"));
-        // Xoá ký tự thường sau chữ đa byte: không panic, không thành URL.
-        assert!(inserted_middle("aếx", "aế").len() < 8);
-    }
-
+    
     #[tokio::test]
     async fn concurrency_cancel_aborts_stuck_tasks() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -7617,17 +7029,17 @@ mod tests {
         let mut cache: HashMap<PathBuf, (bool, Instant)> = HashMap::new();
         let now = Instant::now();
         let ttl = Duration::from_secs(10);
-        assert!(cached_file_exists(&mut cache, &path, now, ttl));
+        // Chưa có trong cache → None (nơi gọi sẽ kiểm tra ở nền).
+        assert_eq!(cached_file_exists(&cache, &path, now, ttl), None);
+        cache.insert(path.clone(), (true, now));
         std::fs::remove_file(&path).unwrap();
         // Trong TTL: dùng kết quả cũ, không chạm đĩa.
-        assert!(cached_file_exists(&mut cache, &path, now, ttl));
-        // Hết TTL: kiểm tra lại và cập nhật.
-        assert!(!cached_file_exists(
-            &mut cache,
-            &path,
-            now + Duration::from_secs(11),
-            ttl
-        ));
+        assert_eq!(cached_file_exists(&cache, &path, now, ttl), Some(true));
+        // Hết TTL: hết hạn → None để kiểm tra lại ở nền.
+        assert_eq!(
+            cached_file_exists(&cache, &path, now + Duration::from_secs(11), ttl),
+            None
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
