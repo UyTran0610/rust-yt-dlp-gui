@@ -39,7 +39,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           # Cargo.toml cho metadata exe (build.rs), build-release.ps1 cho tên file zip.
-          'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi' | ForEach-Object {
+          'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi', 'README.md' | ForEach-Object {
             (Get-Content $_ -Raw) -replace '0\.1\.0', $env:VERSION | Set-Content $_ -NoNewline
           }
 

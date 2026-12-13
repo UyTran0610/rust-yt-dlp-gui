@@ -49,7 +49,7 @@ hay quyền quản trị.
 **Công cụ đi kèm**
 
 - Tự tải và cập nhật yt-dlp, có mục kiểm tra cập nhật trong Cài đặt. Chọn được kênh **ổn định** hoặc **nightly** (vá lỗi trong ngày khi YouTube đổi thuật toán).
-- Tải ffmpeg bằng nút **Tải ffmpeg** trong Cài đặt (Windows); dùng cho ghép video, chuyển đổi âm thanh, nhúng phụ đề và thumbnail.
+- Tự tải ffmpeg lần đầu mở app trên Windows (khoảng 114 MB, tắt bằng đường dẫn ffmpeg riêng trong Cài đặt); nút **Tải ffmpeg** trong Cài đặt để tải lại khi cần. Dùng cho ghép video, chuyển đổi âm thanh, nhúng phụ đề và thumbnail.
 - Quản lý **JavaScript runtime** (Deno, Node.js, QuickJS, Bun) — bắt buộc với yt-dlp từ 2025.11.12 để giải mã chữ ký YouTube. Ứng dụng tự dò runtime có sẵn và có nút **Tải Deno** để cài vào thư mục `tools\`.
 - Chỉ định đường dẫn yt-dlp / ffmpeg tuỳ chỉnh trong Cài đặt.
 
@@ -62,7 +62,7 @@ hay quyền quản trị.
 ## Yêu cầu
 
 - Windows 10/11, 64-bit.
-- Không cần cài sẵn yt-dlp, ffmpeg, Deno hay Python: yt-dlp tự tải; ffmpeg và Deno tải bằng nút trong Cài đặt.
+- Không cần cài sẵn yt-dlp, ffmpeg, Deno hay Python: yt-dlp và ffmpeg tự tải lần đầu mở app; Deno tải bằng nút trong Cài đặt.
 - Kết nối Internet để tải công cụ và truy cập GitHub Releases.
 
 Mã nguồn có nhánh xử lý cho macOS và Linux (tên file binary, mở trình quản lý file), nhưng bản dựng chính thức
@@ -83,7 +83,7 @@ Gói zip gồm:
 
 Khi khởi động, ứng dụng tìm yt-dlp theo thứ tự sau: đường dẫn bạn chỉ định trong Cài đặt, thư mục `tools\` trong
 thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải bản mới nhất từ GitHub Releases vào
-`tools\`. ffmpeg được tìm theo cùng thứ tự nhưng không tự tải; bạn chủ động tải bằng nút **Tải ffmpeg** trong Cài đặt.
+`tools\`. ffmpeg được tìm theo cùng thứ tự và tự tải lần đầu mở app nếu chưa có (trừ khi bạn đặt đường dẫn ffmpeg riêng trong Cài đặt); nút **Tải ffmpeg** dùng để tải lại.
 
 ## Sử dụng
 
@@ -128,7 +128,7 @@ Cờ `--js-runtimes` chỉ được truyền khi yt-dlp từ 2025.11.12 trở l�
 
 ## Cập nhật ffmpeg
 
-Trong **Cài đặt**, mục **ffmpeg** có nút **Tải ffmpeg**. Khi đã cài, bấm **Kiểm tra cập nhật** để xem bản mới;
+Lần đầu mở app, ứng dụng tự tải ffmpeg nếu chưa có (trừ khi đã đặt đường dẫn riêng). Trong **Cài đặt**, mục **ffmpeg** có nút **Tải ffmpeg** để tải lại. Khi đã cài, bấm **Kiểm tra cập nhật** để xem bản mới;
 nếu có, nút **Cập nhật lên …** hiện ra.
 Ứng dụng tải bản Windows "essentials" (khoảng 114 MB) từ gyan.dev, rồi giải nén `ffmpeg.exe` vào `tools\`.
 
@@ -210,6 +210,9 @@ src/
   proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
   settings.rs   lưu và đọc cấu hình người dùng (settings.json)
   selftest.rs   logic tự kiểm tra phần lõi, dùng cho công cụ dòng lệnh
+  history.rs    danh sách file đã tải xong (history.json)
+  tools.rs      trạng thái và cài đặt yt-dlp/ffmpeg/JS runtime dùng chung GUI/CLI
+  urls.rs       phân tích URL dán/nhập file, nhận diện playlist và phạm vi chọn
 assets/
   fonts/        Inter (Regular, Bold) và DejaVu Sans (Regular, Bold, Mono), nhúng sẵn
                 để hiển thị đúng dấu tiếng Việt và các ký hiệu

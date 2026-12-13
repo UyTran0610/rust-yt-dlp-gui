@@ -9,14 +9,12 @@ use std::sync::{Arc, Mutex};
 use egui::{Color32, Rect, RichText, Stroke, Vec2, pos2};
 use tokio::task::JoinSet;
 
-use crate::download::{
-    download_options_from_settings, FormatMode, JobManager, JobStatus, ToolConfig,
-};
+use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
 use crate::history::{self, DownloadedItem, History};
 use crate::tools::{
-    can_install_ffmpeg, custom_tool_path_missing, finish_ytdlp_install, has_custom_tool_path,
-    install_with_progress, is_newer_version, run_ffmpeg_install, sync_manager_tools, tool_parts,
-    try_begin_install, Tool, ToolState, ToolStatus, UpdateCheck,
+    can_install_ffmpeg, custom_tool_path_missing, ffmpeg_ready, finish_ytdlp_install,
+    has_custom_tool_path, install_with_progress, is_newer_version, run_ffmpeg_install,
+    sync_manager_tools, tool_parts, try_begin_install, Tool, ToolState, ToolStatus, UpdateCheck,
 };
 use crate::urls::{
     batch_download_label, decode_import_text, inserted_middle, parse_range, parse_urls,
@@ -400,7 +398,7 @@ impl Card {
     }
 }
 
-/// Ảnh chụp nhẹ của một job cho mỗi frame: không clone `DownloadOptions` như `Job` đầy đủ.
+/// Ảnh chụp nhẹ của một job cho mỗi frame: không clone `Settings` như `Job` đầy đủ.
 #[derive(Clone)]
 struct JobView {
     status: JobStatus,
@@ -823,8 +821,7 @@ impl App {
 
     /// Đồng bộ tuỳ chọn tải xuống từ cấu hình sang bộ quản lý job.
     fn apply_download_options(&self) {
-        self.manager
-            .set_options(download_options_from_settings(&self.settings));
+        self.manager.set_options(self.settings.clone());
     }
 
     /// Tuỳ chọn dò thông tin — dùng chung cookie/proxy/JS runtime với lúc tải
@@ -838,6 +835,7 @@ impl App {
             proxy: Settings::trimmed(&self.settings.proxy),
             js_runtime_choice: self.settings.js_runtime,
             ytdlp_version: self.tools.lock().ok().and_then(|t| t.ytdlp_version.clone()),
+            playlist_limit: Some(MAX_INFO_PROBES),
         }
     }
 
@@ -1597,7 +1595,7 @@ impl App {
         if let Some(id) = removed.job.clone() {
             match self.manager.find(&id).map(|j| j.status) {
                 Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging) => {
-                    self.manager.cancel(&id);
+                    self.manager.cancel_background(&id);
                     // Thẻ đã đi: chờ tiến trình dừng hẳn rồi quên job, nếu
                     // không job (và options của nó) nằm trong manager cả phiên.
                     self.manager.forget_when_finished(id);
@@ -1768,27 +1766,13 @@ impl App {
                     let Ok(info::Probe::Playlist(list)) = result else {
                         continue;
                     };
-                    if list.entries.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = cs.iter().position(|c| c.url == *url) {
-                        existing.remove(url);
-                        let mut new_cards: Vec<Arc<Card>> = Vec::new();
-                        for entry in &list.entries {
-                            if !existing.insert(entry.url.clone()) {
-                                continue;
-                            }
-                            if budget == 0 {
-                                truncated_count += 1;
-                                continue;
-                            }
-                            budget -= 1;
-                            let mut card = Card::new(entry.url.clone());
-                            card.title = entry.title.clone();
-                            new_cards.push(Arc::new(card));
-                        }
-                        cs.splice(pos..pos + 1, new_cards);
-                    }
+                    truncated_count += splice_playlist_entries(
+                        &mut cs,
+                        &mut existing,
+                        url,
+                        &list.entries,
+                        &mut budget,
+                    );
                 }
             }
 
@@ -1807,7 +1791,7 @@ impl App {
             for (url, result) in &resolved {
                 match result {
                     Ok(info::Probe::Video(mi)) => {
-                        apply_info(&cards, url, mi, false);
+                        apply_info(&cards, url, mi, false, None);
                         if !mi.thumbnail.is_empty() {
                             thumb_urls.push(mi.thumbnail.clone());
                         }
@@ -1884,7 +1868,7 @@ impl App {
                 async move {
                     match info::fetch(&ytdlp, &url, &opts).await {
                         Ok(mi) => {
-                            apply_info(&cards, &url, &mi, false);
+                            apply_info(&cards, &url, &mi, false, None);
                             Some(mi.thumbnail)
                         }
                         Err(e) => {
@@ -2011,12 +1995,12 @@ impl App {
             || Settings::trimmed(&self.settings.download_sections).is_some()
     }
 
-    /// `Unknown` (chưa dò xong) và chưa có đường dẫn → chưa chắc chắn có
-    /// ffmpeg: xếp vào `waiting_ffmpeg` thay vì tải thiếu --ffmpeg-location.
+    /// Chưa dò xong phiên bản (kể cả dò lỗi) → chưa chắc chắn có ffmpeg:
+    /// xếp vào `waiting_ffmpeg` thay vì tải thiếu --ffmpeg-location.
     fn ffmpeg_available(&self) -> bool {
         self.tools
             .lock()
-            .map(|t| t.ffmpeg_path.is_some())
+            .map(|t| ffmpeg_ready(&t))
             .unwrap_or(false)
     }
 
@@ -2151,6 +2135,7 @@ impl App {
         if !Self::spawn_codec_refresh(
             Arc::clone(&self.rt),
             Arc::clone(&self.cards),
+            Arc::clone(&self.manager),
             Arc::clone(&self.fetch_cancel),
             Arc::clone(&self.fetching),
             self.notice.clone(),
@@ -2163,9 +2148,11 @@ impl App {
 
     /// Khởi chạy đợt làm mới định dạng. Trả về `false` nếu chưa chiếm được
     /// cờ `fetching` (đợt khác đang chạy) để người gọi giữ yêu cầu chờ lại.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_codec_refresh(
         rt: Arc<tokio::runtime::Runtime>,
         cards: Arc<Mutex<Vec<Arc<Card>>>>,
+        manager: Arc<JobManager>,
         fetch_cancel: Arc<AtomicBool>,
         fetching: Arc<AtomicBool>,
         notice: Notice,
@@ -2180,10 +2167,26 @@ impl App {
                 // việc thay vì lặp vô hạn mỗi khung hình.
                 return true;
             };
-            cards
+            let candidates: Vec<(String, Option<String>, bool)> = cards
                 .iter()
-                .filter(|c| c.state == CardState::Ready && (c.job.is_none() || c.saved))
-                .map(|c| c.url.clone())
+                .filter(|c| c.state == CardState::Ready)
+                .map(|c| (c.url.clone(), c.job.clone(), c.saved))
+                .collect();
+            let ids: Vec<String> = candidates
+                .iter()
+                .filter_map(|(_, job, _)| job.clone())
+                .collect();
+            let statuses = manager.statuses(&ids);
+            candidates
+                .into_iter()
+                .filter(|(_, job, saved)| {
+                    refresh_allowed(
+                        job.as_deref(),
+                        *saved,
+                        job.as_ref().and_then(|id| statuses.get(id).copied()),
+                    )
+                })
+                .map(|(url, _, _)| url)
                 .collect()
         };
         if urls.is_empty() {
@@ -2214,13 +2217,14 @@ impl App {
             let results = run_with_concurrency(urls, FETCH_CONCURRENCY, &fetch_cancel, |url| {
                 let ytdlp = ytdlp.clone();
                 let cards = cards.clone();
+                let manager = Arc::clone(&manager);
                 let opts = opts.clone();
                 async move {
                     // Lỗi: giữ thẻ cũ nguyên trạng. Đánh dấu lỗi ở đây sẽ
                     // xoá thông tin tốt sẵn có chỉ vì refresh trượt.
                     match info::fetch(&ytdlp, &url, &opts).await {
                         Ok(mi) => {
-                            apply_info(&cards, &url, &mi, true);
+                            apply_info(&cards, &url, &mi, true, Some(&manager));
                             true
                         }
                         Err(_) => false,
@@ -2675,7 +2679,7 @@ impl App {
             .tools
             .lock()
             .ok()
-            .map(|t| (t.ffmpeg_path.is_some(), t.ffmpeg_status.clone()))
+            .map(|t| (ffmpeg_ready(&t), t.ffmpeg_status.clone()))
         else {
             return;
         };
@@ -3049,7 +3053,7 @@ impl App {
                     self.expand_playlist(&url);
                 }
                 if let Some(job_id) = actions.cancel {
-                    self.manager.cancel(&job_id);
+                    self.manager.cancel_background(&job_id);
                 }
                 if let Some(path) = actions.reveal {
                     paths::reveal_in_file_manager(&path);
@@ -4776,6 +4780,7 @@ impl eframe::App for App {
                 if !Self::spawn_codec_refresh(
                     Arc::clone(&self.rt),
                     Arc::clone(&self.cards),
+                    Arc::clone(&self.manager),
                     Arc::clone(&self.fetch_cancel),
                     Arc::clone(&self.fetching),
                     self.notice.clone(),
@@ -6259,11 +6264,60 @@ async fn cache_thumbnail(
     true
 }
 
+/// Thẻ có được làm mới định dạng sau khi đổi codec không: chưa tải, đã lưu,
+/// hoặc job đã kết thúc bằng lỗi/huỷ (thử lại sẽ dùng `selected` cũ nên phải
+/// làm mới). Job đang chạy/chờ/xong-chưa-lưu thì giữ nguyên.
+fn refresh_allowed(job: Option<&str>, saved: bool, status: Option<JobStatus>) -> bool {
+    match job {
+        None => true,
+        Some(_) => {
+            saved || matches!(status, Some(JobStatus::Error | JobStatus::Cancelled))
+        }
+    }
+}
+
+/// Thay thẻ placeholder của playlist bằng thẻ của từng mục, tôn trọng ngân
+/// sách thẻ của cả đợt và danh sách URL đã có thẻ. Trả về số mục bị cắt vì
+/// hết ngân sách. Playlist rỗng/không còn thẻ placeholder thì giữ nguyên.
+fn splice_playlist_entries(
+    cards: &mut Vec<Arc<Card>>,
+    existing: &mut HashSet<String>,
+    url: &str,
+    entries: &[info::PlaylistEntry],
+    budget: &mut usize,
+) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let Some(pos) = cards.iter().position(|c| c.url == url) else {
+        return 0;
+    };
+    existing.remove(url);
+    let mut new_cards: Vec<Arc<Card>> = Vec::new();
+    let mut truncated = 0usize;
+    for entry in entries {
+        if !existing.insert(entry.url.clone()) {
+            continue;
+        }
+        if *budget == 0 {
+            truncated += 1;
+            continue;
+        }
+        *budget -= 1;
+        let mut card = Card::new(entry.url.clone());
+        card.title = entry.title.clone();
+        new_cards.push(Arc::new(card));
+    }
+    cards.splice(pos..pos + 1, new_cards);
+    truncated
+}
+
 fn apply_info(
     cards: &Arc<Mutex<Vec<Arc<Card>>>>,
     url: &str,
     mi: &info::MediaInfo,
     refresh_only: bool,
+    manager: Option<&JobManager>,
 ) {
     let Ok(mut cs) = cards.lock() else {
         return;
@@ -6273,10 +6327,16 @@ fn apply_info(
     };
     // Refresh codec về trễ không được đè thẻ đã bắt đầu tải hoặc đã tải xong
     // trong lúc probe còn chạy — kiểm tra ngay dưới khoá, không phải lúc nhặt URL.
-    if refresh_only
-        && !(matches!(card.state, CardState::Ready) && (card.job.is_none() || card.saved))
-    {
-        return;
+    if refresh_only {
+        let status = card
+            .job
+            .as_deref()
+            .and_then(|id| manager.and_then(|m| m.status_of(id)));
+        if !matches!(card.state, CardState::Ready)
+            || !refresh_allowed(card.job.as_deref(), card.saved, status)
+        {
+            return;
+        }
     }
     // Thẻ có thể đang được vẽ ở khung hình trước → copy-on-write.
     let card = Arc::make_mut(card);
@@ -6852,15 +6912,84 @@ mod tests {
                 size_bytes: Some(123),
             }],
         };
-        apply_info(&cards, "https://khong-co.com/y", &mi, false);
+        apply_info(&cards, "https://khong-co.com/y", &mi, false, None);
         assert_eq!(cards.lock().unwrap().len(), 1);
-        apply_info(&cards, "https://a.com/x", &mi, false);
+        apply_info(&cards, "https://a.com/x", &mi, false, None);
         let cs = cards.lock().unwrap();
         let card = &cs[0];
         assert_eq!(card.title, "Tiêu đề");
         assert_eq!(card.selected.as_deref(), Some("137"));
         assert_eq!(card.formats.len(), 1);
         assert!(matches!(card.state, CardState::Ready));
+    }
+
+    #[test]
+    fn refresh_allowed_covers_terminal_jobs() {
+        // Đổi codec: thẻ chưa tải, đã lưu, hoặc job đã kết thúc (lỗi/huỷ — bấm
+        // thử lại sẽ dùng selected cũ) đều được làm mới; job đang chạy thì giữ.
+        assert!(refresh_allowed(None, false, None));
+        assert!(refresh_allowed(Some("j"), true, Some(JobStatus::Downloading)));
+        assert!(refresh_allowed(Some("j"), false, Some(JobStatus::Error)));
+        assert!(refresh_allowed(Some("j"), false, Some(JobStatus::Cancelled)));
+        assert!(!refresh_allowed(Some("j"), false, Some(JobStatus::Downloading)));
+        assert!(!refresh_allowed(Some("j"), false, Some(JobStatus::Queued)));
+        assert!(!refresh_allowed(Some("j"), false, Some(JobStatus::Merging)));
+        assert!(!refresh_allowed(Some("j"), false, Some(JobStatus::Done)));
+        assert!(!refresh_allowed(Some("j"), false, None));
+    }
+
+    fn splice_test_card(url: &str, title: &str) -> Arc<Card> {
+        let mut c = Card::new(url.to_string());
+        c.title = title.into();
+        Arc::new(c)
+    }
+
+    fn splice_test_entry(url: &str, title: &str) -> info::PlaylistEntry {
+        info::PlaylistEntry {
+            url: url.into(),
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn splice_playlist_entries_respects_budget_and_duplicates() {
+        let mut cards = vec![
+            splice_test_card("playlist", "Playlist"),
+            splice_test_card("https://a.com/old", "Có sẵn"),
+        ];
+        let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
+        let entries = vec![
+            splice_test_entry("https://a.com/old", "trùng thẻ cũ"),
+            splice_test_entry("https://a.com/b", "B"),
+            splice_test_entry("https://a.com/c", "C"),
+            splice_test_entry("https://a.com/b", "B trùng trong playlist"),
+        ];
+        let mut budget = 1usize;
+        let truncated =
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &entries, &mut budget);
+        let urls: Vec<&str> = cards.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.com/b", "https://a.com/old"]);
+        assert_eq!(cards[0].title, "B");
+        assert_eq!(truncated, 1);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn splice_playlist_entries_leaves_cards_when_unknown_or_empty() {
+        let mut cards = vec![splice_test_card("playlist", "Playlist")];
+        let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
+        let entries = vec![splice_test_entry("https://a.com/b", "B")];
+        let mut budget = 5usize;
+        assert_eq!(
+            splice_playlist_entries(&mut cards, &mut existing, "khong-co", &entries, &mut budget),
+            0
+        );
+        assert_eq!(
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], &mut budget),
+            0
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].url, "playlist");
     }
 
     #[test]
@@ -6885,14 +7014,14 @@ mod tests {
             }],
         };
         // Refresh codec về trễ: thẻ đang tải phải giữ nguyên lựa chọn cũ.
-        apply_info(&cards, "https://a.com/x", &mi, true);
+        apply_info(&cards, "https://a.com/x", &mi, true, None);
         {
             let cs = cards.lock().unwrap();
             assert_eq!(cs[0].title, "cũ");
             assert_eq!(cs[0].selected.as_deref(), Some("999"));
         }
         // Áp thông tin thường (fetch ban đầu) vẫn ghi đè.
-        apply_info(&cards, "https://a.com/x", &mi, false);
+        apply_info(&cards, "https://a.com/x", &mi, false, None);
         let cs = cards.lock().unwrap();
         assert_eq!(cs[0].title, "mới");
         assert_eq!(cs[0].selected.as_deref(), Some("137"));

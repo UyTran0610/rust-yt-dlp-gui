@@ -46,6 +46,9 @@ pub struct FetchOptions {
     pub js_runtime_choice: JsRuntimeChoice,
     /// Phiên bản yt-dlp đang dùng — quyết định có truyền cờ `--js-runtimes`.
     pub ytdlp_version: Option<String>,
+    /// Trần số mục playlist lấy khi dò (`--playlist-items`). Bỏ qua trần ở
+    /// yt-dlp thì app vẫn phải tải+parse toàn bộ JSON phẳng rồi mới cắt.
+    pub playlist_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +166,17 @@ pub(crate) fn apply_base(cmd: &mut Command) {
     crate::proc::hide_console_async(cmd);
 }
 
+/// Giá trị `--playlist-items` khi dò playlist có trần; video đơn (single) và
+/// trần 0 thì không truyền.
+fn playlist_items_arg(opts: &FetchOptions) -> Option<String> {
+    if opts.single {
+        return None;
+    }
+    opts.playlist_limit
+        .filter(|n| *n > 0)
+        .map(|n| format!("1-{n}"))
+}
+
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
 pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
@@ -179,6 +193,8 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     cmd.arg("--flat-playlist").arg("-J").arg("--no-warnings");
     if opts.single {
         cmd.arg("--no-playlist");
+    } else if let Some(items) = playlist_items_arg(opts) {
+        cmd.arg("--playlist-items").arg(items);
     }
     // Cookie, proxy, JS runtime: dùng chung với lúc tải
     // (`download::shared_ytdlp_args`) — thiếu proxy/runtime thì dò đi thẳng
@@ -554,6 +570,21 @@ mod tests {
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].id, "248");
         assert_eq!(formats[0].size_bytes, Some(30_000_000));
+    }
+
+    #[test]
+    fn playlist_items_arg_caps_only_non_single_probes() {
+        // Trần thẻ nằm ở bước dò: không giới hạn ở yt-dlp thì playlist khổng lồ
+        // vẫn tải+parse toàn bộ JSON phẳng trước khi app cắt xuống 500 thẻ.
+        let mut opts = FetchOptions::default();
+        assert_eq!(playlist_items_arg(&opts), None);
+        opts.playlist_limit = Some(500);
+        assert_eq!(playlist_items_arg(&opts).as_deref(), Some("1-500"));
+        opts.single = true;
+        assert_eq!(playlist_items_arg(&opts), None);
+        opts.single = false;
+        opts.playlist_limit = Some(0);
+        assert_eq!(playlist_items_arg(&opts), None);
     }
 
     #[test]

@@ -11,8 +11,7 @@ use crate::info::friendly_error;
 use crate::jsruntime::{self, JsRuntimeKind};
 use crate::paths;
 use crate::settings::{
-    AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, Settings, SponsorBlockMode,
-    VideoCodec, DEFAULT_SPONSORBLOCK_CATEGORIES,
+    CookieSource, JsRuntimeChoice, Settings, SponsorBlockMode, DEFAULT_SPONSORBLOCK_CATEGORIES,
 };
 
 /// Số phiên tải được chạy đồng thời. Các phiên còn lại giữ trạng thái
@@ -79,7 +78,7 @@ pub struct Job {
     pub format_id: Option<String>,
     /// Tuỳ chọn lúc bấm tải — chụp tại thời điểm xếp hàng, không đọc lại
     /// cài đặt mới khi phiên tới lượt chạy.
-    pub options: DownloadOptions,
+    pub options: Settings,
     pub status: JobStatus,
     pub percent: f32,
     /// Tổng số byte đã tải (cộng dồn qua các luồng).
@@ -136,53 +135,10 @@ pub struct ToolConfig {
     pub output_dir: PathBuf,
 }
 
-/// Tuỳ chọn tải xuống do người dùng chọn (không phải cấu hình đường dẫn).
-#[derive(Clone, Debug, Default)]
-pub struct DownloadOptions {
-    pub mp3_quality: Mp3Quality,
-    pub audio_format: AudioFormat,
-    pub video_codec: VideoCodec,
-    pub cookie_source: CookieSource,
-    /// File `cookies.txt` (dùng thay cho cookie trình duyệt).
-    pub cookies_file: Option<String>,
-    /// Mẫu tên file cho yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`.
-    pub filename_template: Option<String>,
-    pub proxy: Option<String>,
-    pub rate_limit: Option<String>,
-    pub embed_subtitles: bool,
-    /// Tải phụ đề thành file rời bên cạnh media.
-    pub subtitle_separate: bool,
-    /// Lấy cả phụ đề tự động của YouTube.
-    pub subtitle_auto: bool,
-    /// Ngôn ngữ phụ đề, ví dụ `vi,en.*`.
-    pub subtitle_langs: Option<String>,
-    /// Định dạng chuyển đổi phụ đề, ví dụ `srt`.
-    pub convert_subs: Option<String>,
-    pub embed_thumbnail: bool,
-    /// Nhúng metadata (tên bài, ca sĩ, album…).
-    pub embed_metadata: bool,
-    pub embed_chapters: bool,
-    pub sponsorblock: SponsorBlockMode,
-    /// Các loại đoạn SponsorBlock, ví dụ `sponsor,intro`.
-    pub sponsorblock_categories: Option<String>,
-    pub split_chapters: bool,
-    /// Chỉ tải một đoạn, ví dụ `*01:20-03:45`.
-    pub download_sections: Option<String>,
-    /// Số luồng tải song song cho video chia mảnh (0 = mặc định).
-    pub concurrent_fragments: u32,
-    /// Ghi nhớ video đã tải để bỏ qua khi tải lại playlist.
-    pub download_archive: bool,
-    pub live_from_start: bool,
-    pub wait_for_video: bool,
-    /// Nghỉ giữa các video khi tải playlist, ví dụ `5-10`.
-    pub sleep_interval: Option<String>,
-    /// Bộ lọc video, ví dụ `!is_live`.
-    pub match_filters: Option<String>,
-    /// JS runtime dùng cho yt-dlp (`None` = không dùng).
-    pub js_runtime_choice: JsRuntimeChoice,
-}
+// Tuỳ chọn tải nằm ngay trên Settings (xem settings.rs): Job chụp một bản
+// Settings lúc xếp hàng nên không cần struct song song thứ hai.
 
-impl DownloadOptions {
+impl Settings {
     fn build_args(
         &self,
         mode: FormatMode,
@@ -223,7 +179,7 @@ impl DownloadOptions {
             }
         }
 
-        if let Some(rate) = Settings::trimmed(&self.rate_limit) {
+        if let Some(rate) = normalize_rate_limit(Settings::trimmed(&self.rate_limit)) {
             args.push("--limit-rate".into());
             args.push(rate);
         }
@@ -237,7 +193,7 @@ impl DownloadOptions {
         if self.subtitle_auto {
             args.push("--write-auto-subs".into());
         }
-        if let Some(langs) = Settings::trimmed(&self.subtitle_langs) {
+        if let Some(langs) = self.effective_subtitle_langs() {
             args.push("--sub-langs".into());
             args.push(langs);
         }
@@ -314,7 +270,7 @@ impl DownloadOptions {
             &self.cookie_source,
             &self.cookies_file,
             &self.proxy,
-            self.js_runtime_choice,
+            self.js_runtime,
             ytdlp_version,
         ));
         args
@@ -388,44 +344,12 @@ pub fn normalize_rate_limit(value: Option<String>) -> Option<String> {
     })
 }
 
-/// Dựng `DownloadOptions` từ cấu hình — pure, để cả GUI lẫn kiểm tra dùng
-/// chung và test được (đặc biệt mẫu tên file: sửa trong Cài đặt phải lọt
-/// xuống đây, không chỉ lưu vào `settings.json`).
-pub fn download_options_from_settings(s: &Settings) -> DownloadOptions {
-    DownloadOptions {
-        mp3_quality: s.mp3_quality,
-        audio_format: s.audio_format,
-        video_codec: s.video_codec,
-        cookie_source: s.cookie_source,
-        cookies_file: Settings::trimmed(&s.cookies_file),
-        filename_template: Settings::trimmed(&s.filename_template),
-        proxy: Settings::trimmed(&s.proxy),
-        rate_limit: normalize_rate_limit(Settings::trimmed(&s.rate_limit)),
-        embed_subtitles: s.embed_subtitles,
-        subtitle_separate: s.subtitle_separate,
-        subtitle_auto: s.subtitle_auto,
-        subtitle_langs: s.effective_subtitle_langs(),
-        convert_subs: Settings::trimmed(&s.convert_subs),
-        embed_thumbnail: s.embed_thumbnail,
-        embed_metadata: s.embed_metadata,
-        embed_chapters: s.embed_chapters,
-        sponsorblock: s.sponsorblock,
-        sponsorblock_categories: Settings::trimmed(&s.sponsorblock_categories),
-        split_chapters: s.split_chapters,
-        download_sections: Settings::trimmed(&s.download_sections),
-        concurrent_fragments: s.concurrent_fragments,
-        download_archive: s.download_archive,
-        live_from_start: s.live_from_start,
-        wait_for_video: s.wait_for_video,
-        sleep_interval: Settings::trimmed(&s.sleep_interval),
-        match_filters: Settings::trimmed(&s.match_filters),
-        js_runtime_choice: s.js_runtime,
-    }
-}
+// Không còn mapper Settings → options: Job lưu thẳng Settings và build_args/
+// shared_ytdlp_args tự trim/normalize như trước.
 
 /// Lời giải thích khi yt-dlp thoát 0 mà không có file nào: thường là bị
 /// archive/lọc bỏ qua, không phải lỗi — nói rõ cách mở lại.
-fn empty_result_message(options: &DownloadOptions) -> String {
+fn empty_result_message(options: &Settings) -> String {
     let archive = options.download_archive;
     let filtered = Settings::trimmed(&options.match_filters).is_some();
     match (archive, filtered) {
@@ -493,7 +417,7 @@ pub struct JobManager {
     children: Arc<Mutex<HashMap<String, Child>>>,
     cancelled: Arc<Mutex<HashSet<String>>>,
     config: Arc<Mutex<ToolConfig>>,
-    options: Arc<Mutex<DownloadOptions>>,
+    options: Arc<Mutex<Settings>>,
     sched: Arc<Mutex<SchedulerState>>,
     spawner: Spawner,
 }
@@ -514,7 +438,7 @@ impl JobManager {
             children: Arc::new(Mutex::new(HashMap::new())),
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             config: Arc::new(Mutex::new(config)),
-            options: Arc::new(Mutex::new(DownloadOptions::default())),
+            options: Arc::new(Mutex::new(Settings::default())),
             sched: Arc::new(Mutex::new(SchedulerState::default())),
             spawner,
         }
@@ -541,7 +465,7 @@ impl JobManager {
         }
     }
 
-    pub fn set_options(&self, options: DownloadOptions) {
+    pub fn set_options(&self, options: Settings) {
         if let Ok(mut cur) = self.options.lock() {
             *cur = options;
         }
@@ -693,7 +617,19 @@ impl JobManager {
         id
     }
 
+    /// Huỷ đồng bộ: chờ taskkill xong mới về. Chỉ dùng khi thoát app, nơi
+    /// tiến trình phải chết trước khi cửa sổ đóng.
     pub fn cancel(&self, id: &str) {
+        self.cancel_inner(id, false);
+    }
+
+    /// Huỷ từ luồng UI: đánh dấu huỷ ngay nhưng việc chờ taskkill chạy ở
+    /// luồng riêng, tránh cửa sổ đơ tới khi taskkill thoát.
+    pub fn cancel_background(&self, id: &str) {
+        self.cancel_inner(id, true);
+    }
+
+    fn cancel_inner(&self, id: &str, background: bool) {
         if let Ok(mut set) = self.cancelled.lock() {
             set.insert(id.to_string());
         }
@@ -708,12 +644,29 @@ impl JobManager {
             .lock()
             .ok()
             .and_then(|children| children.get(id).and_then(|c| c.id()));
-        if let Some(pid) = pid {
-            crate::proc::kill_tree(pid);
-        }
-        if let Ok(mut children) = self.children.lock() {
-            if let Some(child) = children.get_mut(id) {
-                let _ = child.start_kill();
+        if background {
+            if let Some(pid) = pid {
+                // Thứ tự kill_tree → start_kill giữ nguyên trong luồng nền:
+                // chạy start_kill trước sẽ giết cha, taskkill mất đích.
+                let children = Arc::clone(&self.children);
+                let job_id = id.to_string();
+                std::thread::spawn(move || {
+                    crate::proc::kill_tree(pid);
+                    if let Ok(mut children) = children.lock() {
+                        if let Some(child) = children.get_mut(&job_id) {
+                            let _ = child.start_kill();
+                        }
+                    }
+                });
+            }
+        } else {
+            if let Some(pid) = pid {
+                crate::proc::kill_tree(pid);
+            }
+            if let Ok(mut children) = self.children.lock() {
+                if let Some(child) = children.get_mut(id) {
+                    let _ = child.start_kill();
+                }
             }
         }
         self.update(id, |job| {
@@ -774,7 +727,7 @@ impl RunCtx {
     fn job_params(
         &self,
         id: &str,
-    ) -> Option<(String, String, FormatMode, Option<String>, DownloadOptions)> {
+    ) -> Option<(String, String, FormatMode, Option<String>, Settings)> {
         let jobs = self.jobs.lock().ok()?;
         jobs.iter().find(|j| j.id == id).map(|j| {
             (
@@ -843,7 +796,7 @@ async fn run_job(
     title: String,
     mode: FormatMode,
     format_id: Option<String>,
-    options: DownloadOptions,
+    options: Settings,
 ) {
     // Giữ permit suốt phiên tải: probe metadata dùng chung ngân sách này.
     let _permit = match process_slots().clone().acquire_owned().await {
@@ -1129,6 +1082,7 @@ async fn run_job(
     // thư mục lưu, giữ nguyên cấu trúc thư mục con của mẫu tên file.
     let (media, extra) = produced;
     let mut moved: Vec<PathBuf> = Vec::new();
+    let mut move_error: Option<String> = None;
     for file in media.iter().chain(extra.iter()) {
         if ctx.is_cancelled(&id) {
             ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
@@ -1141,22 +1095,19 @@ async fn run_job(
         match move_to_output(file, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id)).await {
             Ok(dest) => moved.push(dest),
             Err(message) => {
-                // Dọn file đã chuyển trước đó, giống nhánh hủy ở trên:
-                // không để sót bản cũ trong thư mục lưu rồi tạo bản "(1)".
-                for done in &moved {
-                    let _ = tokio::fs::remove_file(done).await;
-                }
-                let cancelled = ctx.is_cancelled(&id);
-                ctx.patch(&id, |j| {
-                    if cancelled {
-                        j.status = JobStatus::Cancelled;
-                    } else {
-                        j.status = JobStatus::Error;
-                        j.error = Some(message);
+                // Giữ các file đã chuyển được thay vì xoá như nhánh huỷ: media
+                // đứng trước trong danh sách nên chỉ cần một file là job xong.
+                // Lỗi ở file phụ (phụ đề) không được làm mất video đã tải.
+                if ctx.is_cancelled(&id) {
+                    ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+                    for done in &moved {
+                        let _ = tokio::fs::remove_file(done).await;
                     }
-                });
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                return;
+                    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                    return;
+                }
+                move_error = Some(message);
+                break;
             }
         }
     }
@@ -1173,7 +1124,10 @@ async fn run_job(
     let Some(dest) = moved.into_iter().next() else {
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
-            j.error = Some("Tải xong nhưng không tìm thấy file kết quả".into());
+            j.error = Some(
+                move_error
+                    .unwrap_or_else(|| "Tải xong nhưng không tìm thấy file kết quả".into()),
+            );
         });
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         return;
@@ -1406,9 +1360,16 @@ async fn move_to_output(
         // file vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
         // Chép vào file tạm cùng thư mục đích trước rồi rename đè placeholder:
         // tắt app giữa chừng không để lại file `.mp4` cụt ở tên cuối.
+        // Tên tạm lấy từ đích đã giữ chỗ (đã gồm hậu tố " (1)" nếu trùng):
+        // hai job song song không thể cùng chọn một file tạm như khi dùng
+        // clean_name trần — unique_path chỉ kiểm tra-exists chứ không giữ chỗ.
+        let dest_name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| clean_name.clone());
         let tmp_dest = paths::unique_path(
             &dest_dir,
-            &format!("{clean_name}.part-{}", std::process::id()),
+            &format!("{dest_name}.part-{}", std::process::id()),
         );
         let copied = async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1627,6 +1588,16 @@ fn new_id() -> String {
 
 /// Sao chép file sang vị trí khác (dùng cho chức năng "Lưu thành…").
 pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
+    // Dialog gợi ý sẵn đúng thư mục + tên file: dest == src phải bị chặn tường
+    // minh thay vì trông chờ fs::copy tự tránh truncate file nguồn.
+    let same = source == dest
+        || matches!(
+            (source.canonicalize(), dest.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        );
+    if same {
+        anyhow::bail!("File đích trùng với file nguồn");
+    }
     std::fs::copy(source, dest)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("Không lưu được file: {e}"))
@@ -1635,6 +1606,7 @@ pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{AudioFormat, VideoCodec};
 
     fn job(mode: FormatMode) -> Job {
         Job {
@@ -1643,7 +1615,7 @@ mod tests {
             title: "t".into(),
             mode,
             format_id: None,
-            options: DownloadOptions::default(),
+            options: Settings::default(),
             status: JobStatus::Downloading,
             percent: 0.0,
             downloaded: 0,
@@ -1870,7 +1842,7 @@ mod tests {
 
     #[test]
     fn download_options_build_expected_arguments() {
-        let options = DownloadOptions {
+        let options = Settings {
             audio_format: AudioFormat::M4a,
             embed_subtitles: true,
             subtitle_auto: true,
@@ -1906,10 +1878,10 @@ mod tests {
 
     #[test]
     fn video_format_selector_groups_chosen_format_with_audio() {
-        let options = DownloadOptions::default();
+        let options = Settings::default();
         let args = options.build_args(FormatMode::Video, Some("137"), None);
         assert!(args.iter().any(|a| a == "(137+bestaudio)/137"), "{args:?}");
-        let options = DownloadOptions {
+        let options = Settings {
             video_codec: VideoCodec::Compatible,
             ..Default::default()
         };
@@ -1922,34 +1894,34 @@ mod tests {
     }
 
     #[test]
-    fn settings_template_reaches_download_options() {
+    fn settings_rate_limit_is_normalized_in_build_args() {
+        // Job lưu thẳng Settings thô: chuẩn hoá "2" → "2M" xảy ra ở build_args
+        // thay vì mapper như trước.
         let s = Settings {
-            filename_template: Some("  %(uploader)s - %(title)s.%(ext)s  ".into()),
             rate_limit: Some("2".into()),
             ..Default::default()
         };
-        let opts = download_options_from_settings(&s);
-        assert_eq!(
-            opts.filename_template.as_deref(),
-            Some("%(uploader)s - %(title)s.%(ext)s")
+        let args = s.build_args(FormatMode::Video, None, None);
+        assert!(
+            args.windows(2).any(|w| w == ["--limit-rate", "2M"]),
+            "{args:?}"
         );
-        assert_eq!(opts.rate_limit.as_deref(), Some("2M"));
     }
 
     #[test]
     fn empty_result_explains_archive_and_filter_skips() {
-        let arch = DownloadOptions {
+        let arch = Settings {
             download_archive: true,
             ..Default::default()
         };
         assert!(empty_result_message(&arch).contains("đã tải trước đây"));
-        let filtered = DownloadOptions {
+        let filtered = Settings {
             match_filters: Some("!is_live".into()),
             ..Default::default()
         };
         assert!(empty_result_message(&filtered).contains("bộ lọc"));
         assert_eq!(
-            empty_result_message(&DownloadOptions::default()),
+            empty_result_message(&Settings::default()),
             "Tải xong nhưng không tìm thấy file kết quả"
         );
     }
@@ -1986,7 +1958,7 @@ mod tests {
 
     #[test]
     fn cookies_file_wins_over_browser() {
-        let options = DownloadOptions {
+        let options = Settings {
             cookie_source: CookieSource::Firefox,
             cookies_file: Some("cookies.txt".into()),
             ..Default::default()
@@ -1998,7 +1970,7 @@ mod tests {
 
     #[test]
     fn wait_for_video_passes_required_range() {
-        let options = DownloadOptions {
+        let options = Settings {
             wait_for_video: true,
             ..Default::default()
         };
@@ -2012,8 +1984,8 @@ mod tests {
 
     #[test]
     fn js_runtimes_flag_is_added_for_recent_ytdlp() {
-        let options = DownloadOptions {
-            js_runtime_choice: JsRuntimeChoice::Auto,
+        let options = Settings {
+            js_runtime: JsRuntimeChoice::Auto,
             ..Default::default()
         };
         let args = options.build_args(FormatMode::Video, None, Some("2026.11.23"));
@@ -2025,8 +1997,8 @@ mod tests {
 
     #[test]
     fn js_runtimes_flag_is_skipped_for_old_ytdlp() {
-        let options = DownloadOptions {
-            js_runtime_choice: JsRuntimeChoice::Auto,
+        let options = Settings {
+            js_runtime: JsRuntimeChoice::Auto,
             ..Default::default()
         };
         let args = options.build_args(FormatMode::Video, None, Some("2024.01.01"));
@@ -2035,7 +2007,7 @@ mod tests {
 
     #[test]
     fn video_codec_picks_h264_and_aac() {
-        let options = DownloadOptions {
+        let options = Settings {
             video_codec: VideoCodec::Compatible,
             ..Default::default()
         };
@@ -2047,7 +2019,7 @@ mod tests {
             "{args:?}"
         );
 
-        let options = DownloadOptions {
+        let options = Settings {
             video_codec: VideoCodec::Best,
             ..Default::default()
         };
@@ -2134,6 +2106,21 @@ mod tests {
         assert!(dest.ends_with("video (1).mp4"), "{dest:?}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"moi");
         assert_eq!(std::fs::read(out_dir.join("video.mp4")).unwrap(), b"cu");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_to_same_path_is_rejected_and_keeps_contents() {
+        // "Lưu thành…" gợi ý sẵn đúng tên file trong đúng thư mục: người dùng
+        // xác nhận ghi đè mà dest == src thì fs::copy sẽ truncate rồi đọc EOF.
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-copy-same-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("video.mp4");
+        std::fs::write(&file, b"noi-dung-goc").unwrap();
+
+        assert!(copy_to(&file, &file.clone()).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"noi-dung-goc");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2287,7 +2274,7 @@ mod tests {
                 output_dir: paths::session_tmp_dir().join("selftest-output"),
             },
         );
-        manager.set_options(DownloadOptions {
+        manager.set_options(Settings {
             proxy: Some("socks5://127.0.0.1:1080".into()),
             ..Default::default()
         });
@@ -2297,7 +2284,7 @@ mod tests {
             FormatMode::Video,
             None,
         );
-        manager.set_options(DownloadOptions {
+        manager.set_options(Settings {
             proxy: Some("socks5://127.0.0.1:9999".into()),
             ..Default::default()
         });

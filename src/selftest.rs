@@ -9,7 +9,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
-use crate::settings::{CookieSource, UpdateChannel};
+use crate::settings::{CookieSource, Settings, UpdateChannel};
 use crate::{ffmpeg, info, jsruntime, paths, ytdlp};
 
 pub async fn run(
@@ -124,7 +124,7 @@ async fn run_download(
         output_dir: output_dir.clone(),
     }));
     if let Some(tpl) = template {
-        manager.set_options(crate::download::DownloadOptions {
+        manager.set_options(Settings {
             filename_template: Some(tpl),
             ..Default::default()
         });

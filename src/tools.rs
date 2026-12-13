@@ -303,6 +303,13 @@ pub fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
     }
 }
 
+/// ffmpeg dùng được thật khi đã dò phiên bản thành công. Chỉ có đường dẫn
+/// không đủ: file hỏng/đổi tên vẫn có `ffmpeg_path` nhưng chạy ghép sẽ lỗi
+/// sau khi đã tải hết băng thông.
+pub fn ffmpeg_ready(state: &ToolState) -> bool {
+    state.ffmpeg_path.is_some() && state.ffmpeg_version.is_some()
+}
+
 /// `latest` có mới hơn `current` không. Không đọc được bản hiện tại → coi là có.
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     let cur = crate::download::version_numbers(current);
@@ -378,6 +385,18 @@ mod tests {
         assert_eq!(t.ytdlp_status, ToolStatus::Ready);
         assert!(matches!(&t.ytdlp_update, UpdateCheck::Failed(e) if e.contains("mạng")));
         assert_eq!(t.ytdlp_version.as_deref(), Some("2026.01.01"));
+    }
+
+    #[test]
+    fn ffmpeg_ready_requires_a_successful_version_probe() {
+        // Chỉ có đường dẫn (file hỏng/đổi tên không phải ffmpeg) chưa đủ:
+        // tải sẽ chạy tới bước ghép rồi mới lỗi, tốn băng thông và mất file tạm.
+        let mut s = ToolState::default();
+        assert!(!ffmpeg_ready(&s));
+        s.ffmpeg_path = Some(PathBuf::from("ffmpeg.exe"));
+        assert!(!ffmpeg_ready(&s));
+        s.ffmpeg_version = Some("7.1".into());
+        assert!(ffmpeg_ready(&s));
     }
 
     #[test]
