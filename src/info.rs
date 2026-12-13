@@ -403,16 +403,19 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         }
     }
 
-    let mut by_height: HashMap<u64, VideoCandidate> = HashMap::new();
+    // Gom theo cả độ phân giải lẫn mốc fps: bản 60fps bitrate thấp không
+    // được bị nuốt bởi bản 30fps bitrate cao cùng độ phân giải.
+    let mut by_height: HashMap<(u64, bool), VideoCandidate> = HashMap::new();
     for c in candidates {
-        match by_height.get_mut(&c.height) {
+        let key = (c.height, c.fps.is_some_and(|f| f >= 50.0));
+        match by_height.get_mut(&key) {
             Some(current) => {
                 if c.tbr > current.tbr {
                     *current = c;
                 }
             }
             None => {
-                by_height.insert(c.height, c);
+                by_height.insert(key, c);
             }
         }
     }
@@ -436,7 +439,11 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
             }
         })
         .collect();
-    out.sort_by_key(|a| std::cmp::Reverse(a.height));
+    out.sort_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| b.fps.partial_cmp(&a.fps).unwrap_or(std::cmp::Ordering::Equal))
+    });
     out
 }
 
@@ -496,7 +503,7 @@ mod tests {
             RawFormat {
                 format_id: Some("136".into()),
                 height: Some(1080),
-                fps: Some(30.0),
+                fps: Some(60.0),
                 vcodec: Some("avc1".into()),
                 acodec: Some("none".into()),
                 tbr: Some(2000.0),
@@ -521,6 +528,40 @@ mod tests {
         assert_eq!(f.id, "137");
         assert_eq!(f.label, "1080p60");
         assert_eq!(f.size_bytes, Some(45_000_000));
+    }
+
+    #[test]
+    fn build_formats_keeps_60fps_variant_separate_from_30fps() {
+        // Cùng độ phân giải: bản 60fps bitrate thấp hơn không được bị nuốt
+        // bởi bản 30fps bitrate cao — người dùng phải chọn được cả hai.
+        let raw = vec![
+            RawFormat {
+                format_id: Some("248".into()),
+                height: Some(1080),
+                fps: Some(30.0),
+                vcodec: Some("vp09.00.40.08".into()),
+                acodec: Some("none".into()),
+                tbr: Some(4000.0),
+                filesize: Some(30_000_000),
+                filesize_approx: None,
+            },
+            RawFormat {
+                format_id: Some("299".into()),
+                height: Some(1080),
+                fps: Some(60.0),
+                vcodec: Some("vp09.00.40.08".into()),
+                acodec: Some("none".into()),
+                tbr: Some(2000.0),
+                filesize: Some(20_000_000),
+                filesize_approx: None,
+            },
+        ];
+        let formats = build_formats(raw, None);
+        assert_eq!(formats.len(), 2, "{formats:?}");
+        assert_eq!(formats[0].id, "299");
+        assert_eq!(formats[0].label, "1080p60");
+        assert_eq!(formats[1].id, "248");
+        assert_eq!(formats[1].label, "1080p");
     }
 
     #[test]

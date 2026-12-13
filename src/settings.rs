@@ -526,6 +526,9 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
+            // Byte lạ (file sửa bằng ANSI): coi như hỏng như History — nhánh
+            // Err parse dưới sẽ rename sang .bak thay vì kẹt read-only mãi.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
             Err(e) => return Err(e.into()),
         };
         match serde_json::from_str(&text) {
@@ -687,6 +690,23 @@ mod tests {
         loaded.save_to(&path).unwrap();
         assert!(path.is_file());
         assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_settings_are_kept_as_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-utf8-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, [0xFF, 0xFE, 0x00]).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::default());
+        assert!(dir.join("settings.json.bak").is_file());
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

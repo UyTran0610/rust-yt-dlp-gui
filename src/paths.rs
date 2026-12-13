@@ -286,6 +286,19 @@ pub fn sanitize_filename_limit(name: &str, max_chars: usize) -> String {
     while out.ends_with(' ') || out.ends_with('.') {
         out.pop();
     }
+    // Tên thiết bị DOS bị Windows cấm ở mọi đuôi mở rộng ("CON", "aux.txt"):
+    // chèn "_" ngay sau phần tên trước dấu chấm đầu tiên để giữ được đuôi.
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let first_segment_end = out.find('.').unwrap_or(out.len());
+    if RESERVED
+        .iter()
+        .any(|r| out[..first_segment_end].eq_ignore_ascii_case(r))
+    {
+        out.insert(first_segment_end, '_');
+    }
     out
 }
 
@@ -433,6 +446,16 @@ mod tests {
     fn sanitize_filename_removes_invalid_chars() {
         assert_eq!(sanitize_filename(r"a/b\c:d*e?f"), "a_b_c_d_e_f");
         assert_eq!(sanitize_filename("  "), "");
+    }
+
+    #[test]
+    fn sanitize_filename_neutralizes_reserved_device_names() {
+        assert_eq!(sanitize_filename("CON"), "CON_");
+        assert_eq!(sanitize_filename("nul"), "nul_");
+        assert_eq!(sanitize_filename("COM1"), "COM1_");
+        assert_eq!(sanitize_filename_limit("aux.txt", 150), "aux_.txt");
+        assert_eq!(sanitize_filename("console"), "console");
+        assert_eq!(sanitize_filename_limit("CON [123]", 150), "CON [123]");
     }
 
     #[test]

@@ -122,7 +122,16 @@ pub(crate) async fn verify_and_extract_exe(
         .context("Luồng giải nén bị huỷ")?
 }
 
+/// Trần dung lượng đã giải nén của một exe trong zip công cụ: zip tải về
+/// đã bị chặn theo dung lượng nén, nhưng entry vẫn nở ra không giới hạn.
+const MAX_EXTRACTED_EXE_BYTES: u64 = 512 * 1024 * 1024;
+
 fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
+    extract_exe_capped(zip_path, exe_name, MAX_EXTRACTED_EXE_BYTES)
+}
+
+fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result<PathBuf> {
+    use std::io::Read as _;
     let tmp_target = paths::tools_dir().join(format!("{exe_name}.new"));
     // Zip lỗi giữa chừng (thiếu exe, hỏng) vẫn phải xoá zip đã tải và file
     // `.new` dở dang — mỗi lỗi sớm trước đây để lại zip ~114 MB trong tools\.
@@ -136,9 +145,20 @@ fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
             let name = entry.name().unwrap_or_default().to_string();
             let base = name.rsplit('/').next().unwrap_or_default();
             if base == exe_name {
+                if entry.size() > max_bytes {
+                    bail!(
+                        "File {exe_name} trong zip quá lớn ({} byte, giới hạn {max_bytes} byte)",
+                        entry.size()
+                    );
+                }
                 let mut out = std::fs::File::create(&tmp_target)
                     .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
-                std::io::copy(&mut entry, &mut out)?;
+                // Header zip có thể khai nhỏ hơn thực: đọc qua `take` để
+                // trần vẫn đúng với số byte thật ghi xuống đĩa.
+                let copied = std::io::copy(&mut entry.by_ref().take(max_bytes + 1), &mut out)?;
+                if copied > max_bytes {
+                    bail!("File {exe_name} trong zip quá lớn (giới hạn {max_bytes} byte)");
+                }
                 return Ok(tmp_target.clone());
             }
         }
@@ -569,6 +589,30 @@ mod tests {
         std::fs::write(&zip_path, b"not a zip").unwrap();
         assert!(extract_exe_sync(&zip_path, "ffmpeg.exe").is_err());
         assert!(!zip_path.exists(), "zip hỏng phải bị xoá");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_exe_capped_rejects_oversized_entry_and_removes_zip() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-extract-cap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("ffmpeg-build.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("ffmpeg.exe", opts).unwrap();
+            writer.write_all(b"0123456789").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(extract_exe_capped(&zip_path, "ffmpeg.exe", 4).is_err());
+        assert!(!zip_path.exists(), "zip quá cỡ phải bị xoá");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

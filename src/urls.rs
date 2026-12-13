@@ -122,6 +122,13 @@ pub fn normalize_url(text: &str) -> Option<String> {
     None
 }
 
+/// Phần văn bản vừa thêm khi dán có chứa mục nào `parse_urls` chấp nhận
+/// không (URL, `www.`, magnet, `ytsearch...`) — gõ tay từng ký tự thì mỗi
+/// lần thêm chỉ là một ký tự, không qua được hàm này.
+pub fn added_has_url(added: &str) -> bool {
+    !parse_urls(added).is_empty()
+}
+
 /// Đọc khoảng phạm vi "2-5" (đánh số từ 1) → (start, end) không bao gồm end.
 pub fn parse_range(text: &str, len: usize) -> Option<(usize, usize)> {
     let text = text.trim();
@@ -308,6 +315,16 @@ mod tests {
         assert!(parse_urls("-ofoo://x").is_empty());
         assert!(parse_urls("1https://a.com/x").is_empty());
         assert_eq!(normalize_url("https://a.com/x"), Some("https://a.com/x".into()));
+    }
+
+    #[test]
+    fn added_has_url_recognises_pasted_forms() {
+        assert!(added_has_url("\nhttps://a.com/x"));
+        assert!(added_has_url("www.youtube.com/watch?v=x"));
+        assert!(added_has_url("magnet:?xt=urn:btih:abc"));
+        assert!(added_has_url("ytsearch5:bai hat"));
+        assert!(!added_has_url("h"));
+        assert!(!added_has_url(""));
     }
 
     #[test]

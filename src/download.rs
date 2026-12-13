@@ -1080,46 +1080,26 @@ async fn run_job(
 
     // Chuyển tất cả file kết quả (media, file chia chapter, phụ đề rời) sang
     // thư mục lưu, giữ nguyên cấu trúc thư mục con của mẫu tên file.
+    // Lỗi một file: giữ file đã chuyển được và chuyển tiếp phần còn lại.
     let (media, extra) = produced;
-    let mut moved: Vec<PathBuf> = Vec::new();
-    let mut move_error: Option<String> = None;
-    for file in media.iter().chain(extra.iter()) {
-        if ctx.is_cancelled(&id) {
-            ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-            for done in &moved {
-                let _ = tokio::fs::remove_file(done).await;
-            }
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            return;
-        }
-        match move_to_output(file, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id)).await {
-            Ok(dest) => moved.push(dest),
-            Err(message) => {
-                // Giữ các file đã chuyển được thay vì xoá như nhánh huỷ: media
-                // đứng trước trong danh sách nên chỉ cần một file là job xong.
-                // Lỗi ở file phụ (phụ đề) không được làm mất video đã tải.
-                if ctx.is_cancelled(&id) {
-                    ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-                    for done in &moved {
-                        let _ = tokio::fs::remove_file(done).await;
-                    }
-                    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                    return;
+    let files: Vec<PathBuf> = media.iter().chain(extra.iter()).cloned().collect();
+    let (moved, move_error) =
+        match move_produced_files(&files, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
+            .await
+        {
+            MoveProduced::Cancelled(moved) => {
+                ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+                for done in &moved {
+                    let _ = tokio::fs::remove_file(done).await;
                 }
-                move_error = Some(message);
-                break;
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return;
             }
-        }
-    }
-
-    if ctx.is_cancelled(&id) {
-        ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        for done in &moved {
-            let _ = tokio::fs::remove_file(done).await;
-        }
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        return;
-    }
+            MoveProduced::Done {
+                moved,
+                first_error,
+            } => (moved, first_error),
+        };
 
     let Some(dest) = moved.into_iter().next() else {
         ctx.patch(&id, |j| {
@@ -1138,6 +1118,9 @@ async fn run_job(
         j.percent = 100.0;
         j.filename = Some(dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         j.path = Some(dest);
+        // Lỗi ở file phụ không làm mất video, nhưng phải có cảnh báo thay
+        // vì Done im lặng (giao diện đọc `error` của job Done để hiện dòng này).
+        j.error = move_error;
     });
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
@@ -1206,16 +1189,23 @@ async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> 
         .collect();
 
     if media.is_empty() {
-        if frag_files.is_empty() {
+        // `.part`/`.ytdl` là file dở dang, không phải kết quả: chỉ mảnh
+        // `.f<digits>` mới vào nhánh cứu dưới đây.
+        let format_frags: Vec<PathBuf> = all
+            .iter()
+            .filter(|p| is_format_fragment(p) && !is_subtitle(p))
+            .cloned()
+            .collect();
+        if format_frags.is_empty() {
             return Produced::Empty;
         }
         // Một file duy nhất đuôi `.f<digits>` với mẫu tên tùy chỉnh (tiêu đề
         // kết thúc ".f1") là file kết quả đã ghép khi có ffmpeg — không phải
         // mảnh chưa ghép. Nhiều mảnh, hoặc thiếu ffmpeg, mới là chưa ghép.
-        if frag_files.len() > 1 || !has_ffmpeg {
+        if format_frags.len() > 1 || frag_files.len() > 1 || !has_ffmpeg {
             return Produced::OnlyFragments;
         }
-        let mut media = frag_files;
+        let mut media = format_frags;
         sort_by_preferred(&mut media, mode);
         return Produced::Files { media, extra: Vec::new() };
     }
@@ -1267,6 +1257,49 @@ fn is_subtitle(path: &Path) -> bool {
             SUBTITLE_EXTENSIONS.contains(&e.as_str())
         })
         .unwrap_or(false)
+}
+
+/// Kết quả chuyển hàng loạt file tải xong sang thư mục lưu.
+#[derive(Debug)]
+enum MoveProduced {
+    Done {
+        moved: Vec<PathBuf>,
+        first_error: Option<String>,
+    },
+    Cancelled(Vec<PathBuf>),
+}
+
+/// Chuyển từng file; lỗi ở một file không dừng các file sau, lỗi đầu được
+/// giữ lại để người gọi báo cho người dùng.
+async fn move_produced_files(
+    files: &[PathBuf],
+    tmp_dir: &Path,
+    output_dir: &Path,
+    title: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> MoveProduced {
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let mut first_error: Option<String> = None;
+    for file in files {
+        if is_cancelled() {
+            return MoveProduced::Cancelled(moved);
+        }
+        match move_to_output(file, tmp_dir, output_dir, title, &is_cancelled).await {
+            Ok(dest) => moved.push(dest),
+            Err(message) => {
+                if is_cancelled() {
+                    return MoveProduced::Cancelled(moved);
+                }
+                if first_error.is_none() {
+                    first_error = Some(message);
+                }
+            }
+        }
+    }
+    MoveProduced::Done {
+        moved,
+        first_error,
+    }
 }
 
 /// Giữ nguyên cấu trúc thư mục con của mẫu tên file (ví dụ mẫu
@@ -1456,9 +1489,12 @@ fn is_fragment(path: &Path) -> bool {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if ext == "part" || ext == "ytdl" || ext == "temp" {
-        return true;
-    }
+    ext == "part" || ext == "ytdl" || ext == "temp" || is_format_fragment(path)
+}
+
+/// Chỉ các mảnh `.f<digits>` chưa ghép — phân biệt với `.part` dở dang ở
+/// nhánh cứu file kết quả trong `find_produced_files`.
+fn is_format_fragment(path: &Path) -> bool {
     // Chỉ segment cuối trước đuôi file mới là mã mảnh ("ten.f140.mp4").
     // Đoạn giữa tên như "show.f140.live [id].mp4" là file kết quả hợp lệ.
     path.file_stem()
@@ -1598,9 +1634,25 @@ pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
     if same {
         anyhow::bail!("File đích trùng với file nguồn");
     }
-    std::fs::copy(source, dest)
-        .map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Không lưu được file: {e}"))
+    // Chép vào file tạm cùng thư mục đích rồi rename thay thế: chép hỏng
+    // giữa chừng (đĩa đầy...) không phá file cũ ở đích.
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = paths::unique_path(
+        parent,
+        &format!("{file_name}.part-{}", std::process::id()),
+    );
+    if let Err(e) = std::fs::copy(source, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("Không lưu được file: {e}");
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("Không lưu được file: {e}")
+    })
 }
 
 #[cfg(test)]
@@ -1716,6 +1768,24 @@ mod tests {
             other => panic!("kỳ vọng file kết quả, có {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn produced_part_file_alone_is_not_a_finished_download() {
+        // Chỉ còn file đang tải dở (.part) là chưa xong — không được báo
+        // Done và chuyển file dở dang vào thư mục lưu.
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-part-only-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video.mp4.part"), b"x").unwrap();
+        assert!(
+            matches!(
+                find_produced_files(&dir, FormatMode::Video, true).await,
+                Produced::Empty
+            ),
+            "file .part đơn độc phải là Empty, không phải một lượt tải xong"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2109,6 +2179,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    async fn move_produced_continues_after_a_failed_file() {
+        // File giữa lỗi không được làm mất các file còn lại: các file khác
+        // vẫn phải chuyển sang thư mục lưu, lỗi đầu được giữ để báo.
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-move-produced-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp_dir = base.join("tmp");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("good1.mp4"), b"1").unwrap();
+        std::fs::write(tmp_dir.join("good2.mp4"), b"2").unwrap();
+        let files = vec![
+            tmp_dir.join("good1.mp4"),
+            tmp_dir.join("missing.mp4"),
+            tmp_dir.join("good2.mp4"),
+        ];
+        let outcome = move_produced_files(&files, &tmp_dir, &out_dir, "t", || false).await;
+        match outcome {
+            MoveProduced::Done {
+                moved,
+                first_error,
+            } => {
+                assert_eq!(moved.len(), 2, "{moved:?}");
+                assert!(first_error.is_some());
+                assert!(out_dir.join("good1.mp4").is_file());
+                assert!(out_dir.join("good2.mp4").is_file());
+            }
+            other => panic!("kỳ vọng Done đi kèm lỗi đầu, có {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn copy_to_same_path_is_rejected_and_keeps_contents() {
         // "Lưu thành…" gợi ý sẵn đúng tên file trong đúng thư mục: người dùng
@@ -2121,6 +2223,26 @@ mod tests {
 
         assert!(copy_to(&file, &file.clone()).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"noi-dung-goc");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_to_overwrites_dest_and_leaves_no_temp_file() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-copy-overwrite-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("src.mp4");
+        let dest = base.join("dest.mp4");
+        std::fs::write(&src, b"noi-dung-moi").unwrap();
+        std::fs::write(&dest, b"cu").unwrap();
+        copy_to(&src, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"noi-dung-moi");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers.len(), 2, "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -243,5 +243,9 @@ ffmpeg trong gói cài đặt, hãy đính kèm giấy phép GPL và thông tin 
 
 ## Lưu ý sử dụng
 
+- Thư mục portable là mã được tin cậy: app chạy yt-dlp/ffmpeg trong `tools\` và đường dẫn công cụ riêng
+  trong Cài đặt khi lấy thông tin/tải. Chỉ mở hoặc chép thư mục từ nguồn tin cậy; đường dẫn công cụ riêng
+  được kiểm tra thủ công bằng nút **Kiểm tra đường dẫn** trong Cài đặt.
+
 Công cụ này dành cho mục đích cá nhân. Vui lòng tôn trọng bản quyền và điều khoản dịch vụ của các nền tảng mà
 bạn tải nội dung. Tác giả không chịu trách nhiệm đối với việc sử dụng sai mục đích.

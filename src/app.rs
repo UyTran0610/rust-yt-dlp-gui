@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Rect, RichText, Stroke, Vec2, pos2};
@@ -17,8 +17,8 @@ use crate::tools::{
     sync_manager_tools, tool_parts, try_begin_install, Tool, ToolState, ToolStatus, UpdateCheck,
 };
 use crate::urls::{
-    batch_download_label, decode_import_text, inserted_middle, parse_range, parse_urls,
-    should_offer_playlist, wants_single_video,
+    added_has_url, batch_download_label, decode_import_text, inserted_middle, parse_range,
+    parse_urls, should_offer_playlist, wants_single_video,
 };
 use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
@@ -871,17 +871,26 @@ impl App {
                 g
             };
             self.rt.spawn(async move {
-                let ffmpeg = custom
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-                    .or_else(ffmpeg::find_existing)
-                    .or_else(|| paths::find_in_path(ffmpeg::binary_name()));
-                let (version, version_err) = match ffmpeg.as_ref() {
-                    Some(p) => match ffmpeg::version(p).await {
-                        Ok(v) => (Some(v), None),
-                        Err(e) => (None, Some(e.to_string())),
-                    },
-                    None => (None, None),
+                // Đường dẫn riêng: không tự chạy thử lúc mở app (settings.json
+                // bị chép từ nơi lạ không được thành mã chạy ngay) — chờ người
+                // dùng bấm "Kiểm tra đường dẫn" trong Cài đặt (`probe_custom_tool`).
+                let has_custom = custom.is_some();
+                let ffmpeg = if has_custom {
+                    custom.map(PathBuf::from).filter(|p| p.is_file())
+                } else {
+                    ffmpeg::find_existing()
+                        .or_else(|| paths::find_in_path(ffmpeg::binary_name()))
+                };
+                let (version, version_err) = if has_custom {
+                    (None, None)
+                } else {
+                    match ffmpeg.as_ref() {
+                        Some(p) => match ffmpeg::version(p).await {
+                            Ok(v) => (Some(v), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        },
+                        None => (None, None),
+                    }
                 };
                 let missing = ffmpeg.is_none();
                 if let Ok(mut t) = tools.lock() {
@@ -894,7 +903,9 @@ impl App {
                     if matches!(t.ffmpeg_status, ToolStatus::Working(_, _)) {
                         return;
                     }
-                    t.ffmpeg_status = if ffmpeg.is_some() {
+                    // Đường dẫn riêng chưa kiểm tra: Missing (panel hiện nút
+                    // Kiểm tra) thay vì Ready giả như đã dò phiên bản xong.
+                    t.ffmpeg_status = if ffmpeg.is_some() && !has_custom {
                         match version_err {
                             Some(e) => ToolStatus::Failed(e),
                             None => ToolStatus::Ready,
@@ -929,16 +940,22 @@ impl App {
         };
         self.rt.spawn(async move {
             let has_custom = custom_ytdlp.is_some();
-            match custom_ytdlp
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .or_else(ytdlp::find_existing)
-                .or_else(|| paths::find_in_path(ytdlp::binary_name()))
-            {
+            // Đường dẫn riêng: không tự chạy thử lúc mở app (xem nhánh ffmpeg).
+            let resolved = if has_custom {
+                custom_ytdlp.map(PathBuf::from).filter(|p| p.is_file())
+            } else {
+                ytdlp::find_existing()
+                    .or_else(|| paths::find_in_path(ytdlp::binary_name()))
+            };
+            match resolved {
                 Some(path) => {
-                    let (version, version_err) = match ytdlp::version(&path).await {
-                        Ok(v) => (Some(v), None),
-                        Err(e) => (None, Some(e.to_string())),
+                    let (version, version_err) = if has_custom {
+                        (None, None)
+                    } else {
+                        match ytdlp::version(&path).await {
+                            Ok(v) => (Some(v), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
                     };
                     let is_managed = path == ytdlp::managed_path();
                     // Probe cũ về trễ hơn lần dò mới: bỏ qua toàn bộ đợt này.
@@ -955,15 +972,21 @@ impl App {
                         }
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
-                        t.ytdlp_status = match version_err {
-                            Some(e) => ToolStatus::Failed(e),
-                            None => ToolStatus::Ready,
+                        // Chưa kiểm tra đường dẫn riêng: Missing + nút Kiểm tra
+                        // ở panel thay vì Ready như đã biết phiên bản.
+                        t.ytdlp_status = if has_custom {
+                            ToolStatus::Missing
+                        } else {
+                            match version_err {
+                                Some(e) => ToolStatus::Failed(e),
+                                None => ToolStatus::Ready,
+                            }
                         };
                     }
                     sync_manager_tools(&tools, &manager);
                     // Tự kiểm tra và cài bản mới mỗi lần mở app — chỉ cho bản app quản lý,
                     // không ghi đè đường dẫn tuỳ chỉnh hay bản trên PATH của người dùng.
-                    if is_managed && check_due {
+                    if !has_custom && is_managed && check_due {
                       if let Ok(latest) = ytdlp::latest_version(channel).await {
                         // Kênh/đường dẫn đổi trong lúc chờ: đợt mới đã xử lý,
                         // không cài bản của kênh cũ đè lên tools\yt-dlp.exe.
@@ -1128,6 +1151,87 @@ impl App {
         }
         self.rt.spawn(async move {
             run_ffmpeg_install(&tools, &manager).await;
+        });
+    }
+
+    /// Chạy thử đường dẫn công cụ riêng khi người dùng bấm "Kiểm tra đường
+    /// dẫn" — lúc mở app đường dẫn này không tự chạy (xem `resolve_tools`).
+    fn probe_custom_tool(&self, tool: Tool) {
+        let (raw, gen) = {
+            let Ok(mut t) = self.tools.lock() else {
+                return;
+            };
+            match tool {
+                Tool::Ytdlp => {
+                    t.ytdlp_gen += 1;
+                    (self.settings.ytdlp_path.clone(), t.ytdlp_gen)
+                }
+                Tool::Ffmpeg => {
+                    t.ffmpeg_gen += 1;
+                    (self.settings.ffmpeg_path.clone(), t.ffmpeg_gen)
+                }
+                Tool::Js => return,
+            }
+        };
+        let Some(custom) = Settings::tool_path(&raw) else {
+            return;
+        };
+        let path = PathBuf::from(custom);
+        let tools = Arc::clone(&self.tools);
+        let manager = Arc::clone(&self.manager);
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let result = match tool {
+                Tool::Ytdlp => ytdlp::version(&path).await,
+                Tool::Ffmpeg => ffmpeg::version(&path).await,
+                Tool::Js => return,
+            };
+            {
+                let Ok(mut t) = tools.lock() else {
+                    return;
+                };
+                match tool {
+                    Tool::Ytdlp => {
+                        if t.ytdlp_gen != gen
+                            || matches!(t.ytdlp_status, ToolStatus::Working(_, _))
+                        {
+                            return;
+                        }
+                        t.ytdlp_path = Some(path);
+                        match result {
+                            Ok(v) => {
+                                t.ytdlp_version = Some(v);
+                                t.ytdlp_status = ToolStatus::Ready;
+                            }
+                            Err(e) => {
+                                t.ytdlp_version = None;
+                                t.ytdlp_status = ToolStatus::Failed(e.to_string());
+                            }
+                        }
+                    }
+                    Tool::Ffmpeg => {
+                        if t.ffmpeg_gen != gen
+                            || matches!(t.ffmpeg_status, ToolStatus::Working(_, _))
+                        {
+                            return;
+                        }
+                        t.ffmpeg_path = Some(path);
+                        match result {
+                            Ok(v) => {
+                                t.ffmpeg_version = Some(v);
+                                t.ffmpeg_status = ToolStatus::Ready;
+                            }
+                            Err(e) => {
+                                t.ffmpeg_version = None;
+                                t.ffmpeg_status = ToolStatus::Failed(e.to_string());
+                            }
+                        }
+                    }
+                    Tool::Js => {}
+                }
+            }
+            sync_manager_tools(&tools, &manager);
+            ctx.request_repaint();
         });
     }
 
@@ -1743,7 +1847,10 @@ impl App {
             // 1. Dò từng URL: là video đơn hay playlist/kênh/album.
             //    Không đoán bằng "list=" nên kênh YouTube, album SoundCloud và
             //    trang cá nhân cũng được nhận diện đúng.
-            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, &fetch_cancel).await;
+            // Ngân sách entry dùng chung cả đợt: playlist nào về cũng bị cắt
+            // ngay trong `resolve_targets`, không giữ hàng nghìn entry chờ splice.
+            let entry_budget = Arc::new(AtomicUsize::new(MAX_INFO_PROBES));
+            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, &fetch_cancel, &entry_budget).await;
             if fetch_cancel.load(Ordering::Relaxed) {
                 fetching.store(false, Ordering::Relaxed);
                 return;
@@ -2574,9 +2681,9 @@ impl App {
         if self.url_input != self.last_url_input {
             let added = inserted_middle(&self.last_url_input, &self.url_input);
             self.last_url_input = self.url_input.clone();
-            // Chỉ coi là "dán" khi phần thêm vào đủ dài và có dạng URL — tránh
-            // bắt khi người dùng gõ tay từng ký tự.
-            if added.len() >= 8 && added.contains("://") {
+            // Chỉ coi là "dán" khi phần thêm vào chứa mục `parse_urls` chấp
+            // nhận (kể cả www./magnet/ytsearch) — tránh bắt khi gõ tay từng ký tự.
+            if added_has_url(added) {
                 self.pending_fetch = true;
             }
         }
@@ -2666,7 +2773,14 @@ impl App {
 
         self.ffmpeg_banner(ui, pal);
 
-        if fetch_clicked || self.pending_fetch {
+        // Đang lấy đợt khác: giữ `pending_fetch` để `logic` chạy lại khi
+        // đợt xong, thay vì gọi `fetch_all` (sẽ bị từ chối) rồi mất trigger.
+        if fetch_clicked
+            || pending_fetch_due(
+                self.pending_fetch,
+                self.fetching.load(Ordering::Relaxed),
+            )
+        {
             self.pending_fetch = false;
             self.fetch_all();
         }
@@ -3532,6 +3646,15 @@ impl App {
                                     .truncate(),
                                 );
                             });
+                            // File phụ (vd phụ đề) chuyển lỗi: vẫn Done vì
+                            // video chính đã xong, nhưng phải báo để biết mà tải lại.
+                            if let Some(err) = &job.error {
+                                ui.label(
+                                    RichText::new(err.clone())
+                                        .color(pal.error)
+                                        .size(SIZE_SECONDARY),
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 if ui.add(pill_button("Mở thư mục")).clicked() {
                                     if let Some(p) = &job.path {
@@ -3966,6 +4089,7 @@ impl App {
 
         let mut install = false;
         let mut check = false;
+        let mut probe_custom = false;
         match &status {
             ToolStatus::Unknown => {}
             ToolStatus::Missing if node_only => {}
@@ -4000,6 +4124,12 @@ impl App {
                         .color(pal.muted)
                         .size(SIZE_SECONDARY),
                     );
+                    if ui
+                        .add(secondary_button("Kiểm tra đường dẫn", pal))
+                        .clicked()
+                    {
+                        probe_custom = true;
+                    }
                 } else {
                     let label = if matches!(status, ToolStatus::Failed(_)) {
                         "Thử tải lại".to_string()
@@ -4077,6 +4207,9 @@ impl App {
         }
         if check {
             self.check_update(tool);
+        }
+        if probe_custom {
+            self.probe_custom_tool(tool);
         }
     }
 
@@ -4763,6 +4896,15 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.collect_finished(false);
         self.resume_waiting_downloads();
+        // Lượt dán/import treo lúc đang lấy đợt khác: chạy lại ngay khi đợt
+        // xong (khung hình do repaint 250ms lúc đang lấy thông tin nuôi).
+        if pending_fetch_due(
+            self.pending_fetch,
+            self.fetching.load(Ordering::Relaxed),
+        ) {
+            self.pending_fetch = false;
+            self.fetch_all();
+        }
         // Đang cài ffmpeg mà có lượt chờ: chạy tiếp để tự tải khi xong, kể cả
         // khi cửa sổ đang thu nhỏ.
         if !self.waiting_ffmpeg.is_empty()
@@ -6071,6 +6213,32 @@ where
     out
 }
 
+/// Lượt lấy thông tin treo (dán/import lúc đợt khác đang chạy) chỉ được
+/// khởi chạy lại khi đợt hiện tại đã xong — không mất trigger, không chồng đợt.
+fn pending_fetch_due(pending: bool, fetching: bool) -> bool {
+    pending && !fetching
+}
+
+/// Lấy tối đa `want` mục từ ngân sách còn lại, không bao giờ xuống âm.
+fn take_entry_budget(budget: &AtomicUsize, want: usize) -> usize {
+    let mut remaining = budget.load(Ordering::SeqCst);
+    loop {
+        let take = want.min(remaining);
+        if take == 0 {
+            return 0;
+        }
+        match budget.compare_exchange(
+            remaining,
+            remaining - take,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return take,
+            Err(actual) => remaining = actual,
+        }
+    }
+}
+
 /// Tách danh sách mục tiêu lấy thông tin thành phần được dò (đầu danh sách,
 /// tối đa `cap`) và phần bị bỏ qua vì vượt giới hạn.
 fn split_probe_targets(targets: Vec<String>, cap: usize) -> (Vec<String>, Vec<String>) {
@@ -6090,15 +6258,26 @@ async fn resolve_targets(
     opts: info::FetchOptions,
     mode: PlaylistMode,
     cancel: &AtomicBool,
+    entry_budget: &Arc<AtomicUsize>,
 ) -> Vec<(String, Result<info::Probe, String>)> {
     let ytdlp = ytdlp.to_path_buf();
     run_with_concurrency(urls.iter().cloned(), FETCH_CONCURRENCY, cancel, |url| {
         let ytdlp = ytdlp.clone();
+        let entry_budget = Arc::clone(entry_budget);
         let mut opts = opts.clone();
         opts.single = wants_single_video(&url, mode);
         async move {
             let result = info::probe(&ytdlp, &url, &opts)
                 .await
+                .map(|mut probe| {
+                    // Cắt entry ngay khi về theo ngân sách chung của đợt:
+                    // hàng nghìn playlist không giữ entry trong bộ nhớ chờ splice.
+                    if let info::Probe::Playlist(list) = &mut probe {
+                        let keep = take_entry_budget(&entry_budget, list.entries.len());
+                        list.entries.truncate(keep);
+                    }
+                    probe
+                })
                 .map_err(|e| e.to_string());
             (url, result)
         }
@@ -7173,6 +7352,21 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "huỷ phải cắt task treo ngay, không chờ nó xong"
         );
+    }
+
+    #[test]
+    fn pending_fetch_due_only_when_not_fetching() {
+        assert!(pending_fetch_due(true, false));
+        assert!(!pending_fetch_due(true, true));
+        assert!(!pending_fetch_due(false, false));
+    }
+
+    #[test]
+    fn entry_budget_take_never_goes_negative() {
+        let budget = AtomicUsize::new(3);
+        assert_eq!(take_entry_budget(&budget, 2), 2);
+        assert_eq!(take_entry_budget(&budget, 5), 1);
+        assert_eq!(take_entry_budget(&budget, 1), 0);
     }
 
     #[test]

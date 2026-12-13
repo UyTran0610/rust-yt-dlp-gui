@@ -75,11 +75,16 @@ Section "Gỡ cài đặt" SecUninstall
   ; Dữ liệu portable nằm cạnh file .exe: tools (yt-dlp/ffmpeg), tmp, settings.json.
   RMDir /r "$INSTDIR\tools"
   RMDir /r "$INSTDIR\tmp"
+  ; Settings/history/archive là dữ liệu của người dùng: hỏi trước khi xoá,
+  ; chọn Yes thì giữ lại trong thư mục cài (cài lại sẽ dùng tiếp).
+  MessageBox MB_YESNO|MB_ICONQUESTION "Giữ lại cài đặt, lịch sử tải và danh sách đã tải không? (tools và file tạm vẫn bị xoá)" IDYES keepData
   Delete "$INSTDIR\settings.json"
   Delete "$INSTDIR\settings.json.bak"
   Delete "$INSTDIR\history.json"
   Delete "$INSTDIR\history.json.bak"
   Delete "$INSTDIR\download-archive.txt"
+
+keepData:
   RMDir "$INSTDIR"
   Delete "$DESKTOP\Rust yt-dlp GUI.lnk"
   RMDir /r "$SMPROGRAMS\Rust yt-dlp GUI"
