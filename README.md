@@ -1,164 +1,271 @@
-# Rust yt-dlp GUI
+<h1 align="center">
+  <img src="assets/icon.ico" width="24" height="24" alt="Icon Rust yt-dlp GUI">
+  Rust yt-dlp GUI
+</h1>
 
-Ứng dụng desktop native viết bằng Rust và [egui](https://github.com/emilk/egui), dùng để tải video và âm thanh
-từ hơn 1000 nguồn (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Vimeo, Twitch và nhiều trang khác)
-thông qua [yt-dlp](https://github.com/yt-dlp/yt-dlp). Dự án được chuyển thể từ
-[ReClip](https://github.com/averygan/reclip) (Python/Flask) sang Rust.
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-1.95%2B-orange" alt="Rust">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+</p>
 
-Ứng dụng không cần Docker hay Python và chạy ở chế độ portable: giải nén là dùng được, không cần cài đặt
-hay quyền quản trị.
+<p align="center">
+Ứng dụng trên máy tính giúp bạn tải video và âm thanh từ hơn 1000 trang web: YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Vimeo, Twitch và nhiều trang khác (mọi trang mà yt-dlp hỗ trợ).
+</p>
 
-![Rust](https://img.shields.io/badge/rust-1.95%2B-orange)
-![License](https://img.shields.io/badge/license-MIT-green)
+<p align="center">
+  <strong>Không cần cài đặt.</strong> Giải nén là dùng được, không cần quyền quản trị.<br>
+  <strong>Dễ dùng.</strong> Dán link, chọn chất lượng, bấm tải.
+</p>
 
 ![Phần Cài đặt](assets/screenshot-settings.png)
 
 ![Thẻ video sau khi lấy thông tin](assets/screenshot-ui.png)
 
-## Tính năng
+## Mục lục
 
-**Tải xuống**
-
-- Tải video từ mọi trang mà yt-dlp hỗ trợ.
-- Xuất **MP4** (ghép video và âm thanh) hoặc âm thanh ở nhiều định dạng: **MP3**, M4A, Opus, FLAC, WAV, hoặc giữ nguyên bản gốc (không mã hoá lại). Chất lượng MP3 chọn được: tốt nhất, 320, 192 hoặc 128 kbps.
-- Chọn chất lượng theo độ phân giải (2160p, 1440p, 1080p, 720p...). Mỗi mức hiển thị kèm dung lượng ước tính, và hậu tố fps khi video từ 50 fps trở lên (ví dụ `1080p60`).
-- Chế độ codec: **chất lượng cao nhất** (có thể AV1/VP9) hoặc **tương thích** (H.264 + AAC) để mở được trên iPhone, Smart TV, Premiere…
-- Dán nhiều URL cùng lúc, tự loại bỏ URL trùng. Nhập danh sách URL từ file `.txt` bằng nút **Nhập file .txt**.
-- Tìm kiếm trực tiếp bằng cú pháp của yt-dlp, ví dụ `ytsearch5:tên bài hát` (mỗi từ khoá một dòng).
-- Tự mở rộng **playlist, kênh YouTube, album, trang cá nhân** — app hỏi trực tiếp yt-dlp nên không chỉ nhận diện được URL có `list=`. Có thể chọn từng video, chọn tất cả hoặc tải theo phạm vi (ví dụ `2-5`).
-- Chế độ xử lý URL: **tự động** (URL có mã video → đúng video đó; kênh/playlist → bung toàn bộ), **luôn bung** hoặc **chỉ video này**.
-- Tải đồng thời tối đa 3 video, các video còn lại xếp hàng chờ và vẫn hủy được.
-- Hiển thị tiến trình, tốc độ và thời gian còn lại theo thời gian thực. Có thể hủy, thử lại hoặc tải lại từng video.
-- Sau khi tải xong, mở thư mục chứa file hoặc lưu bản sao sang vị trí khác.
-
-**Tùy chọn nâng cao (trong Cài đặt)**
-
-- Cookie từ Firefox, Chrome, Edge, Chromium, Brave, Opera hoặc Vivaldi; hoặc trỏ tới file `cookies.txt` (hữu ích khi Chrome/Edge mới khoá cookie).
-- Mẫu tên file theo cú pháp yt-dlp, ví dụ `%(uploader)s - %(title)s.%(ext)s`. Mặc định là `%(title).100B [%(id)s].%(ext)s`: tiêu đề cắt còn 100 byte và kèm id của video để tên file không quá dài và không trùng nhau. Mẫu có thư mục con (ví dụ `%(uploader)s/%(title)s.%(ext)s`) cũng được giữ nguyên cấu trúc khi lưu.
-- Phụ đề: nhúng vào file, tải file `.srt` rời, lấy cả phụ đề tự động của YouTube, chọn ngôn ngữ (mặc định `vi,en.*`) và chuyển đổi định dạng (ví dụ `srt`).
-- Nhúng metadata (tên bài, ca sĩ, album…) và giữ danh sách chapter trong file.
-- **SponsorBlock**: cắt bỏ hoặc đánh dấu chapter các đoạn quảng cáo tài trợ, intro/outro (cần ffmpeg).
-- Cắt tải một đoạn theo thời gian (ví dụ `*01:20-03:45`) hoặc tách video dài thành nhiều file theo chapter.
-- Tải nhanh nhiều luồng (`-N`) cho video chia mảnh.
-- Bộ nhớ video đã tải (`--download-archive`) để bỏ qua video cũ khi tải lại cùng playlist/kênh.
-- Livestream: tải từ đầu buổi phát (`--live-from-start`) hoặc chờ tới khi livestream mở màn (`--wait-for-video`, tự thử lại mỗi 10-60 giây).
-- Nghỉ giữa các video (`--sleep-interval`) và bộ lọc video (`--match-filters`) khi tải playlist lớn.
-- Proxy (ví dụ `socks5://127.0.0.1:1080`) và giới hạn tốc độ tải (ví dụ `2M`).
-- Giao diện sáng, tối hoặc theo hệ thống.
-
-**Công cụ đi kèm**
-
-- Tự tải và cập nhật yt-dlp, có mục kiểm tra cập nhật trong Cài đặt. Chọn được kênh **ổn định** hoặc **nightly** (vá lỗi trong ngày khi YouTube đổi thuật toán).
-- Tự tải ffmpeg lần đầu mở app trên Windows (khoảng 114 MB, tắt bằng đường dẫn ffmpeg riêng trong Cài đặt); nút **Tải ffmpeg** trong Cài đặt để tải lại khi cần. Dùng cho ghép video, chuyển đổi âm thanh, nhúng phụ đề và thumbnail.
-- Quản lý **JavaScript runtime** (Deno, Node.js, QuickJS, Bun) — bắt buộc với yt-dlp từ 2025.11.12 để giải mã chữ ký YouTube. Ứng dụng tự dò runtime có sẵn và có nút **Tải Deno** để cài vào thư mục `tools\`.
-- Chỉ định đường dẫn yt-dlp / ffmpeg tuỳ chỉnh trong Cài đặt.
-
-**Thao tác ô nhập URL**
-
-- Dán, chép, cắt, chọn tất cả và xóa hết bằng menu chuột phải hoặc nút **Dán link** / **Xoá hết** / **Nhập file .txt**.
-- Phím tắt: `Ctrl+V`, `Ctrl+C`, `Ctrl+X`, `Ctrl+A`.
-- Dán link sẽ tự lấy thông tin. Có thể bấm `Ctrl+Enter` để lấy thông tin thủ công.
+- [Yêu cầu](#yêu-cầu)
+- [Cài đặt](#cài-đặt)
+- [Cách sử dụng](#cách-sử-dụng)
+- [Tính năng](#tính-năng)
+- [Tùy chọn nâng cao](#tùy-chọn-nâng-cao)
+- [Các công cụ đi kèm và cách cập nhật](#các-công-cụ-đi-kèm-và-cách-cập-nhật)
+- [Dữ liệu được lưu ở đâu](#dữ-liệu-được-lưu-ở-đâu)
+- [Lưu ý sử dụng](#lưu-ý-sử-dụng)
+- [Giấy phép](#giấy-phép)
+- [Dành cho nhà phát triển](#dành-cho-nhà-phát-triển)
 
 ## Yêu cầu
 
-- Windows 10/11, 64-bit.
-- Không cần cài sẵn yt-dlp, ffmpeg, Deno hay Python: yt-dlp và ffmpeg tự tải lần đầu mở app; Deno tải bằng nút trong Cài đặt.
-- Kết nối Internet để tải công cụ và truy cập GitHub Releases.
+- Máy tính chạy Windows 10 hoặc 11, 64-bit.
+- Có kết nối Internet.
+- Không cần cài sẵn yt-dlp, ffmpeg, Deno hay Python. yt-dlp và ffmpeg tự tải ở lần mở đầu, Deno tải bằng một nút
+  trong Cài đặt (xem phần [Các công cụ đi kèm](#các-công-cụ-đi-kèm-và-cách-cập-nhật)).
 
-Mã nguồn có nhánh xử lý cho macOS và Linux (tên file binary, mở trình quản lý file), nhưng bản dựng chính thức
-và nút **Tải ffmpeg** hiện chỉ hỗ trợ Windows. Trên hệ điều hành khác, hãy cài ffmpeg thủ công.
+Bản chính thức hiện chỉ dành cho Windows. Mã nguồn có hỗ trợ một phần cho macOS và Linux, nhưng trên các hệ điều
+hành này bạn phải tự cài ffmpeg.
 
 ## Cài đặt
 
-Tải `RustYtDlpGui-0.1.0-win64.zip` trong phần `Releases`, giải nén vào bất kỳ thư mục nào rồi chạy
-`rust-yt-dlp-gui.exe`.
+1. Vào phần `Releases` và tải file `RustYtDlpGui-0.1.0-win64.zip`.
+2. Giải nén vào một thư mục bất kỳ.
+3. Chạy `rust-yt-dlp-gui.exe`.
 
-Gói zip gồm:
+Ở lần mở đầu tiên, ứng dụng sẽ tự tải yt-dlp và ffmpeg nếu máy chưa có. Riêng ffmpeg nặng khoảng 114 MB.
 
-| File | Mô tả |
+Trong gói zip có:
+
+| File | Công dụng |
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | Ứng dụng chính |
-| `ytdlp-check.exe` | Công cụ dòng lệnh kiểm tra yt-dlp, ffmpeg và đọc metadata |
-| `README.md`, `LICENSE` | Tài liệu và giấy phép |
+| `ytdlp-check.exe` | Công cụ kiểm tra chạy bằng dòng lệnh (người dùng thông thường không cần dùng) |
+| `README.md`, `LICENSE` | Hướng dẫn và giấy phép |
 
-Khi khởi động, ứng dụng tìm yt-dlp theo thứ tự sau: đường dẫn bạn chỉ định trong Cài đặt, thư mục `tools\` trong
-thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải bản mới nhất từ GitHub Releases vào
-`tools\`. ffmpeg được tìm theo cùng thứ tự và tự tải lần đầu mở app nếu chưa có (trừ khi bạn đặt đường dẫn ffmpeg riêng trong Cài đặt); nút **Tải ffmpeg** dùng để tải lại.
+## Cách sử dụng
 
-## Sử dụng
+1. **Dán link** vào ô nhập. Nếu có nhiều link, mỗi link một dòng.
+2. **Chọn loại file:** **Video MP4** hoặc **Âm thanh MP3**.
+3. **Lấy thông tin.** Khi bạn dán link, ứng dụng tự làm bước này. Bạn cũng có thể bấm nút **Lấy thông tin**.
+4. **Chọn chất lượng** nếu muốn, rồi bấm nút tải trên từng video hoặc **Tải tất cả**.
+5. **Mở file.** Khi tải xong, bấm **Mở thư mục** để xem file, hoặc **Lưu thành...** để lưu bản sao sang nơi khác.
 
-1. Dán một hoặc nhiều URL vào ô nhập (mỗi dòng một mục). Ô nhập cũng nhận từ khoá tìm kiếm kiểu
-   `ytsearch5:...` và có nút **Nhập file .txt** để nạp danh sách URL từ file.
-2. Chọn **Video MP4** hoặc **Âm thanh MP3**.
-3. Bấm **Lấy thông tin** (hoặc dán link để ứng dụng tự lấy).
-4. Chọn chất lượng nếu cần, rồi bấm nút tải trên từng thẻ hoặc **Tải tất cả**.
-5. Khi hoàn tất, bấm **Mở thư mục** để xem file hoặc **Lưu thành...** để lưu sang nơi khác.
+Video được lưu vào thư mục Downloads (nếu không có thì lưu ra Desktop). Bạn có thể đổi thư mục lưu trong
+**Cài đặt**.
 
-Có thể xóa từng video khỏi danh sách bằng nút X ở góc phải thẻ, hoặc dùng **Xoá danh sách** để dọn các video
+Muốn bỏ một video khỏi danh sách, bấm nút X ở góc phải của video đó. Nút **Xoá danh sách** dọn tất cả video
 không còn đang tải.
 
-## Cập nhật yt-dlp
+### Thao tác với ô nhập link
 
-Vào **Cài đặt > Công cụ & cập nhật** và bấm **Kiểm tra cập nhật**; nếu có bản mới, bấm **Cập nhật lên …**. Ứng dụng
-cũng tự kiểm tra khi khởi động, tải bản release mới nhất từ
-`github.com/yt-dlp/yt-dlp` vào thư mục `tools\`, hiển thị tiến trình và thay thế bản cũ.
+- Dùng các nút **Dán link**, **Xoá hết**, **Nhập file .txt**, hoặc bấm chuột phải để dán, chép, cắt, chọn tất cả
+  và xóa hết.
+- Phím tắt: `Ctrl+V` (dán), `Ctrl+C` (chép), `Ctrl+X` (cắt), `Ctrl+A` (chọn tất cả).
+- `Ctrl+Enter` để lấy thông tin thủ công.
 
-Bạn có thể chọn kênh cập nhật trong Cài đặt:
+### Tìm video ngay trong ứng dụng
 
-- **Ổn định** — bản release chính thức, ra khoảng một tháng một lần.
-- **Nightly** — bản dựng hằng đêm từ nhánh `master`, vá lỗi trong ngày. Nên dùng khi YouTube vừa đổi thuật toán
-  và bản ổn định bị lỗi.
+Không có link? Gõ theo dạng `ytsearch5:tên bài hát` để lấy 5 kết quả tìm kiếm từ YouTube. Mỗi từ khóa viết trên
+một dòng.
 
-Nếu muốn dùng bản yt-dlp có sẵn trên máy (ví dụ bản cài bằng `pip`), điền đường dẫn vào ô **yt-dlp.exe** trong Cài đặt.
+## Tính năng
 
-> yt-dlp cần được cập nhật thường xuyên để theo kịp thay đổi của từng nền tảng. Nhiều lỗi "không tải được"
-> chỉ được khắc phục bằng cách cập nhật extractor.
+### Video và âm thanh
 
-## JavaScript runtime cho YouTube
+- **Video MP4** đã ghép sẵn hình và tiếng.
+- **Âm thanh** ở các định dạng MP3, M4A, Opus, FLAC, WAV, hoặc giữ nguyên bản gốc (không chuyển đổi).
+- **Chất lượng MP3:** tốt nhất, 320, 192 hoặc 128 kbps.
+- **Độ phân giải video:** 2160p, 1440p, 1080p, 720p... Mỗi mức có kèm dung lượng ước tính. Video từ 50 khung hình
+  trên giây trở lên được ghi thêm số khung hình, ví dụ `1080p60`.
+- **Hai chế độ định dạng nén (codec):**
+  - *Chất lượng cao nhất:* hình ảnh tốt nhất, nhưng có thể dùng AV1 hoặc VP9 mà một số thiết bị không mở được.
+  - *Tương thích:* dùng H.264 và AAC, mở được trên iPhone, Smart TV, Premiere…
 
-Từ yt-dlp **2025.11.12**, YouTube cần một JavaScript runtime bên ngoài để giải mã chữ ký video. Thiếu runtime thì
-một số video sẽ thiếu định dạng chất lượng cao hoặc báo lỗi trích xuất.
+### Tải nhiều video cùng lúc
 
-Ứng dụng tự dò các runtime theo thứ tự ưu tiên của yt-dlp: **Deno → Node.js → QuickJS → Bun** (tìm trong
-thư mục `tools\`, cạnh file `.exe`, rồi `PATH`) và tự truyền `--js-runtimes` cho yt-dlp. Nếu máy chưa có runtime
-nào, bấm **Tải Deno** trong phần Cài đặt — ứng dụng tải bản Deno mới nhất từ GitHub Releases và giải nén
-`deno.exe` vào `tools\` (cùng thư mục với `yt-dlp.exe`).
+- Dán nhiều link một lần, link trùng tự được loại bỏ.
+- Nạp danh sách link từ file `.txt` bằng nút **Nhập file .txt**.
+- Hỗ trợ **playlist, kênh YouTube, album, trang cá nhân**: ứng dụng tự liệt kê các video bên trong. Bạn có thể
+  chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5).
+- Có ba cách xử lý link:
+  - *Tự động:* link của một video thì chỉ lấy video đó, link kênh hoặc playlist thì lấy toàn bộ.
+  - *Luôn bung:* luôn lấy toàn bộ danh sách.
+  - *Chỉ video này:* chỉ lấy một video.
+- Tải cùng lúc tối đa 3 video. Các video còn lại xếp hàng chờ và vẫn hủy được.
 
-Cờ `--js-runtimes` chỉ được truyền khi yt-dlp từ 2025.11.12 trở lên, nên bản cũ hơn vẫn chạy bình thường.
+### Theo dõi quá trình tải
 
-## Cập nhật ffmpeg
+- Xem tiến trình, tốc độ và thời gian còn lại.
+- Hủy, thử lại hoặc tải lại từng video.
+- Xem lại các file đã tải trong bảng **Đã tải**.
 
-Lần đầu mở app, ứng dụng tự tải ffmpeg nếu chưa có (trừ khi đã đặt đường dẫn riêng). Trong **Cài đặt**, mục **ffmpeg** có nút **Tải ffmpeg** để tải lại. Khi đã cài, bấm **Kiểm tra cập nhật** để xem bản mới;
-nếu có, nút **Cập nhật lên …** hiện ra.
-Ứng dụng tải bản Windows "essentials" (khoảng 114 MB) từ gyan.dev, rồi giải nén `ffmpeg.exe` vào `tools\`.
+## Tùy chọn nâng cao
 
-ffmpeg cần cho các tác vụ sau: ghép luồng video và âm thanh thành MP4, chuyển đổi âm thanh, nhúng phụ đề,
-nhúng thumbnail, nhúng metadata và cắt đoạn SponsorBlock. Nếu thiếu ffmpeg, các tác vụ này sẽ báo lỗi kèm
-hướng dẫn cài đặt.
+Các tùy chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổi gì nếu chỉ tải video thông thường.
 
-## Chế độ portable
+### Đăng nhập và kết nối
 
-Ứng dụng không ghi gì vào hệ thống. Mọi dữ liệu nằm cạnh file `.exe`:
+| Tùy chọn | Khi nào dùng |
+| --- | --- |
+| Cookie từ trình duyệt | Khi trang web yêu cầu đăng nhập. Hỗ trợ Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
+| File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khóa cookie). |
+| Proxy | Khi cần đi qua máy chủ trung gian, ví dụ `socks5://127.0.0.1:1080`. |
+| Giới hạn tốc độ | Khi không muốn việc tải chiếm hết đường truyền, ví dụ `2M`. |
+| Tải nhanh nhiều luồng | Tăng tốc với những video được chia thành nhiều mảnh. |
 
-```
-RustYtDlpGui-0.1.0-win64\
-├─ rust-yt-dlp-gui.exe
-├─ ytdlp-check.exe
-├─ tools\            yt-dlp.exe, ffmpeg.exe và deno.exe do ứng dụng tải về
-├─ tmp\              file đang tải dở, tự xóa sau khi chuyển sang thư mục lưu
-├─ download-archive.txt   danh sách video đã tải (nếu bật "Nhớ video đã tải")
-├─ settings.json     tùy chọn của bạn
-└─ history.json      danh sách file đã tải (panel "Đã tải")
-```
+### Phụ đề và thông tin file
 
-Có thể sao chép nguyên thư mục này sang máy khác để dùng ngay. Nếu thư mục chứa file `.exe` không ghi được
-(ví dụ đặt trong `Program Files`), ứng dụng chuyển sang dùng `%APPDATA%\rust-yt-dlp-gui`. Đường dẫn đang dùng
-được hiển thị trong **Cài đặt > Thông tin kỹ thuật**. Nếu có sẵn cấu hình cũ trong `%APPDATA%`, ứng dụng tự
-chép sang thư mục portable ở lần chạy đầu.
+- **Phụ đề:** nhúng vào video hoặc tải thành file `.srt` riêng; lấy được cả phụ đề tự động của YouTube. Ngôn ngữ
+  mặc định là tiếng Việt và tiếng Anh (`vi,en.*`). Có thể chuyển đổi định dạng phụ đề (ví dụ sang `srt`).
+- **Thông tin bài hát, video:** ghi tên bài, ca sĩ, album… vào file và giữ danh sách chương (chapter).
 
-Thư mục lưu video mặc định là Downloads (nếu không có thì dùng Desktop) và có thể đổi trong Cài đặt.
+### Cắt và chia video
 
-## Build từ mã nguồn
+- **SponsorBlock:** cắt bỏ hoặc đánh dấu các đoạn quảng cáo tài trợ, đoạn mở đầu, đoạn kết (cần ffmpeg).
+- **Tải một đoạn:** nhập khoảng thời gian, ví dụ `*01:20-03:45` để tải từ 1 phút 20 giây đến 3 phút 45 giây.
+- **Tách theo chương:** chia video dài thành nhiều file, mỗi chương một file.
+
+### Playlist lớn và livestream
+
+- **Nhớ video đã tải:** bỏ qua video cũ khi bạn tải lại cùng một playlist hoặc kênh.
+- **Nghỉ giữa các video** và **bộ lọc video:** hữu ích khi tải playlist lớn.
+- **Livestream:** tải lại từ đầu buổi phát, hoặc chờ đến khi buổi phát bắt đầu (ứng dụng tự thử lại sau mỗi
+  10 đến 60 giây).
+
+### Đặt tên file
+
+Tên file mặc định gồm tiêu đề (được cắt ngắn) và mã số của video, để tên không quá dài và không bị trùng.
+
+Bạn có thể tự đặt mẫu tên theo cú pháp của yt-dlp:
+
+| Mẫu | Kết quả |
+| --- | --- |
+| `%(title).100B [%(id)s].%(ext)s` | Mặc định: tiêu đề (tối đa 100 byte) kèm mã video |
+| `%(uploader)s - %(title)s.%(ext)s` | Tên người đăng, rồi đến tiêu đề |
+| `%(uploader)s/%(title)s.%(ext)s` | Mỗi người đăng một thư mục riêng |
+
+Mẫu có thư mục con được giữ nguyên cấu trúc thư mục khi lưu.
+
+### Giao diện
+
+Chọn giao diện sáng, tối hoặc theo cài đặt của hệ thống.
+
+## Các công cụ đi kèm và cách cập nhật
+
+Ứng dụng dùng một số công cụ miễn phí để làm việc:
+
+| Công cụ | Để làm gì | Cách có |
+| --- | --- | --- |
+| yt-dlp | Tải video từ các trang web | Tự tải nếu máy chưa có |
+| ffmpeg | Ghép hình và tiếng, đổi định dạng âm thanh, nhúng phụ đề và ảnh bìa | Tự tải ở lần mở đầu trên Windows |
+| Deno (hoặc Node.js, QuickJS, Bun) | Cần thiết để tải từ YouTube | Bấm **Tải Deno** trong Cài đặt nếu máy chưa có |
+
+> **Gặp lỗi không tải được?** Hãy cập nhật yt-dlp trước tiên. Các trang web thay đổi thường xuyên và nhiều lỗi
+> chỉ được khắc phục khi cập nhật.
+
+### Cập nhật yt-dlp
+
+1. Vào **Cài đặt > Công cụ & cập nhật**.
+2. Bấm **Kiểm tra cập nhật**.
+3. Nếu có bản mới, bấm **Cập nhật lên …**.
+
+Ứng dụng cũng tự kiểm tra khi khởi động, tải bản phát hành mới nhất từ GitHub, hiển thị tiến trình và thay thế
+bản cũ.
+
+Có hai kênh cập nhật để chọn trong Cài đặt:
+
+- **Ổn định:** bản chính thức, khoảng một tháng ra một lần. Phù hợp với đa số người dùng.
+- **Nightly:** bản mới dựng hằng đêm, sửa lỗi nhanh hơn. Nên dùng khi YouTube vừa thay đổi và bản ổn định bị lỗi.
+
+### Cài đặt cho YouTube (JavaScript runtime)
+
+YouTube yêu cầu một chương trình phụ trợ, gọi là JavaScript runtime, thì yt-dlp mới đọc được video. Nếu thiếu,
+một số video sẽ mất các mức chất lượng cao hoặc báo lỗi.
+
+Nếu máy bạn chưa có, chỉ cần vào **Cài đặt** và bấm **Tải Deno**. Ứng dụng sẽ tự làm phần còn lại.
+
+### Cập nhật ffmpeg
+
+Trong **Cài đặt**, mục **ffmpeg**:
+
+- Bấm **Tải ffmpeg** để tải hoặc tải lại.
+- Khi đã cài, bấm **Kiểm tra cập nhật**. Nếu có bản mới, nút **Cập nhật lên …** sẽ hiện ra.
+
+Nếu thiếu ffmpeg, các tác vụ cần đến nó (ghép video, đổi định dạng âm thanh, nhúng phụ đề, ảnh bìa, thông tin
+file, cắt đoạn SponsorBlock) sẽ báo lỗi kèm hướng dẫn cài đặt.
+
+### Dùng công cụ có sẵn trên máy
+
+Nếu muốn dùng yt-dlp hoặc ffmpeg đã cài sẵn, điền đường dẫn vào ô tương ứng trong **Cài đặt** (ví dụ ô
+**yt-dlp.exe**, dùng được cả bản cài bằng `pip`). Khi đã đặt đường dẫn ffmpeg riêng, ứng dụng không tự tải ffmpeg nữa. Nút
+**Kiểm tra đường dẫn** giúp bạn xác nhận đường dẫn có đúng không.
+
+## Dữ liệu được lưu ở đâu
+
+Ứng dụng chạy theo kiểu **portable**: không ghi gì vào hệ thống, mọi dữ liệu nằm cạnh file `.exe`. Bạn có thể
+chép nguyên thư mục sang máy khác và dùng ngay.
+
+| Tên | Nội dung |
+| --- | --- |
+| `tools\` | yt-dlp, ffmpeg và Deno do ứng dụng tải về |
+| `tmp\` | File đang tải dở, tự xóa sau khi chuyển sang thư mục lưu |
+| `download-archive.txt` | Danh sách video đã tải (khi bật "Nhớ video đã tải") |
+| `settings.json` | Các tùy chọn của bạn |
+| `history.json` | Danh sách file đã tải, hiển thị trong bảng **Đã tải** |
+
+Nếu thư mục chứa ứng dụng không cho phép ghi (ví dụ đặt trong `Program Files`), dữ liệu sẽ được lưu ở
+`%APPDATA%\rust-yt-dlp-gui`. Bạn xem đường dẫn đang dùng tại **Cài đặt > Thông tin kỹ thuật**. Nếu trước đó đã có
+cấu hình trong `%APPDATA%`, ứng dụng tự chép sang thư mục portable ở lần chạy đầu.
+
+## Lưu ý sử dụng
+
+- **An toàn:** ứng dụng sẽ chạy các chương trình nằm trong thư mục `tools\` và ở các đường dẫn riêng bạn đặt
+  trong Cài đặt. Vì vậy, chỉ mở hoặc chép thư mục ứng dụng từ nguồn bạn tin cậy.
+- **Bản quyền:** công cụ này dành cho mục đích cá nhân. Vui lòng tôn trọng bản quyền và điều khoản dịch vụ của các
+  nền tảng mà bạn tải nội dung. Tác giả không chịu trách nhiệm đối với việc sử dụng sai mục đích.
+
+## Giấy phép
+
+Mã nguồn được phát hành theo giấy phép [MIT](LICENSE).
+
+| Thành phần | Giấy phép | Ghi chú |
+| --- | --- | --- |
+| Inter (phông chữ) | SIL Open Font License 1.1 | Nhúng trong ứng dụng |
+| DejaVu Sans (phông chữ) | Giấy phép DejaVu (dòng Bitstream Vera) | Nhúng trong ứng dụng |
+| yt-dlp | Unlicense | Tải về khi chạy |
+| ffmpeg (bản gyan.dev) | GPLv3 | Tải về khi chạy, được gọi như một chương trình riêng, không nhúng vào ứng dụng |
+
+---
+
+## Dành cho nhà phát triển
+
+Phần này dành cho người muốn tìm hiểu, sửa đổi hoặc tự đóng gói ứng dụng.
+
+### Tổng quan
+
+Đây là ứng dụng desktop native viết bằng Rust và [egui](https://github.com/emilk/egui), sử dụng
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) để tải nội dung. Dự án được chuyển thể từ
+[ReClip](https://github.com/averygan/reclip) (Python/Flask) sang Rust.
+
+### Build từ mã nguồn
 
 Yêu cầu Rust 1.95 trở lên (theo yêu cầu của egui/eframe 0.37).
 
@@ -191,7 +298,32 @@ ytdlp-check.exe <url> --download --template "%(uploader)s/%(title)s.%(ext)s"
 ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 ```
 
-## Cấu trúc mã nguồn
+### Cách ứng dụng tìm và tải công cụ
+
+- **yt-dlp và ffmpeg** được tìm theo thứ tự: đường dẫn chỉ định trong Cài đặt, thư mục `tools\` trong thư mục dữ
+  liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải về
+  `tools\`.
+- **yt-dlp** được tải và cập nhật từ GitHub Releases (`github.com/yt-dlp/yt-dlp`) vào `tools\`, theo kênh stable
+  hoặc nightly (bản dựng từ nhánh `master`).
+- **Playlist và kênh** được nhận diện bằng cách hỏi trực tiếp yt-dlp, nên không chỉ giới hạn ở URL có `list=`.
+- **ffmpeg** là bản Windows "essentials" từ gyan.dev. Ứng dụng giải nén `ffmpeg.exe` vào `tools\`.
+- **JavaScript runtime** là bắt buộc với YouTube từ yt-dlp **2025.11.12** để giải mã chữ ký video. Ứng dụng dò
+  theo thứ tự ưu tiên của yt-dlp: Deno, Node.js, QuickJS, Bun (trong `tools\`, cạnh file `.exe`, rồi `PATH`) và
+  tự truyền `--js-runtimes`. Cờ này chỉ được truyền khi yt-dlp từ 2025.11.12 trở lên, nên bản cũ hơn vẫn chạy
+  bình thường. Nút **Tải Deno** tải bản mới nhất từ GitHub Releases và giải nén `deno.exe` vào `tools\`.
+
+### Tham số yt-dlp tương ứng
+
+| Tùy chọn trong ứng dụng | Tham số yt-dlp |
+| --- | --- |
+| Tải nhanh nhiều luồng | `-N` |
+| Nhớ video đã tải | `--download-archive` |
+| Tải livestream từ đầu | `--live-from-start` |
+| Chờ livestream bắt đầu | `--wait-for-video` |
+| Nghỉ giữa các video | `--sleep-interval` |
+| Bộ lọc video | `--match-filters` |
+
+### Cấu trúc mã nguồn
 
 ```
 src/
@@ -220,32 +352,16 @@ assets/
 installer/      script NSIS cho bản cài Windows (tùy chọn)
 ```
 
-## Bản Android
+Mã nguồn có nhánh xử lý cho macOS và Linux (tên file binary, mở trình quản lý file), nhưng bản dựng chính thức và
+nút **Tải ffmpeg** hiện chỉ hỗ trợ Windows.
 
-Chưa phát hành. Kiến trúc hiện tại đã tách phần lõi (`info`, `download`, `ytdlp`) khỏi lớp giao diện, nên khi
-làm bản Android có thể dùng lại phần lõi và chỉ thay lớp UI. Cần lưu ý yt-dlp là chương trình Python, nên trên
-Android phải có binary yt-dlp tương thích (Termux/proot hoặc bản đóng gói riêng). Phần này sẽ được xử lý ở
-giai đoạn sau.
+### Bản Android
 
-## Giấy phép và thành phần bên thứ ba
+Chưa phát hành. Kiến trúc hiện tại đã tách phần lõi (`info`, `download`, `ytdlp`) khỏi lớp giao diện, nên khi làm
+bản Android có thể dùng lại phần lõi và chỉ thay lớp UI. Cần lưu ý yt-dlp là chương trình Python, nên trên Android
+phải có binary yt-dlp tương thích (Termux/proot hoặc bản đóng gói riêng). Phần này sẽ được xử lý ở giai đoạn sau.
 
-Mã nguồn của dự án được phát hành theo giấy phép [MIT](LICENSE).
+### Lưu ý khi phân phối
 
-| Thành phần | Giấy phép | Ghi chú |
-| --- | --- | --- |
-| Inter | SIL Open Font License 1.1 | Nhúng trong ứng dụng |
-| DejaVu Sans | Giấy phép DejaVu (dòng Bitstream Vera) | Nhúng trong ứng dụng |
-| yt-dlp | Unlicense | Tải về khi chạy |
-| ffmpeg (bản gyan.dev) | GPLv3 | Tải về khi chạy, được gọi như một chương trình riêng, không nhúng vào ứng dụng |
-
-Các thư viện Rust được dùng đều theo giấy phép mở (MIT, Apache-2.0 và tương đương). Nếu phân phối kèm
-ffmpeg trong gói cài đặt, hãy đính kèm giấy phép GPL và thông tin nguồn của ffmpeg.
-
-## Lưu ý sử dụng
-
-- Thư mục portable là mã được tin cậy: app chạy yt-dlp/ffmpeg trong `tools\` và đường dẫn công cụ riêng
-  trong Cài đặt khi lấy thông tin/tải. Chỉ mở hoặc chép thư mục từ nguồn tin cậy; đường dẫn công cụ riêng
-  được kiểm tra thủ công bằng nút **Kiểm tra đường dẫn** trong Cài đặt.
-
-Công cụ này dành cho mục đích cá nhân. Vui lòng tôn trọng bản quyền và điều khoản dịch vụ của các nền tảng mà
-bạn tải nội dung. Tác giả không chịu trách nhiệm đối với việc sử dụng sai mục đích.
+Các thư viện Rust được dùng đều theo giấy phép mở (MIT, Apache-2.0 và tương đương). Nếu phân phối kèm ffmpeg trong
+gói cài đặt, hãy đính kèm giấy phép GPL và thông tin nguồn của ffmpeg.
