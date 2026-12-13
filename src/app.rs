@@ -2416,23 +2416,12 @@ impl App {
                     ui.painter()
                         .vline(sep.center().x, sep.y_range(), Stroke::new(1.0, pal.border));
 
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                    ui.painter().rect_filled(logo_rect, 9.0, pal.accent);
-                    ui.painter().text(
-                        logo_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "↓",
-                        egui::FontId::new(18.0, bold_family()),
-                        Color32::WHITE,
-                    );
-
                     // Khối hai dòng: đo trước kích thước để egui canh giữa được cả khối.
-                    let title = RichText::new("Tải video")
+                    let title = RichText::new("Tải video & audio")
                         .size(18.0)
                         .bold_font()
                         .color(pal.fg);
-                    let subtitle = RichText::new("yt-dlp · hỗ trợ 1000+ nguồn")
+                    let subtitle = RichText::new("Hỗ trợ 1000+ nguồn")
                         .size(SIZE_SECONDARY)
                         .color(pal.muted);
                     let measure = |text: &RichText| {
