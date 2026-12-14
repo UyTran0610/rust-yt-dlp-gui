@@ -5,7 +5,7 @@ Unicode true
 
 !define APP_NAME "Rust yt-dlp GUI"
 !define APP_EXE "rust-yt-dlp-gui.exe"
-!define APP_VERSION "0.1.0"
+!define APP_VERSION "0.7.4"
 !define PUBLISHER "Rust yt-dlp GUI"
 !define APP_DIR "$LOCALAPPDATA\Programs\RustYtDlpGui"
 !define APP_REGKEY "Software\RustYtDlpGui"

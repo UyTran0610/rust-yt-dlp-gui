@@ -42,6 +42,6 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
 & $makensis (Join-Path $root 'installer\installer.nsi')
 if ($LASTEXITCODE -ne 0) { throw 'NSIS build thất bại' }
 
-$setup = Join-Path $root 'dist\RustYtDlpGui-0.1.0-setup.exe'
+$setup = Join-Path $root 'dist\RustYtDlpGui-0.7.4-setup.exe'
 Write-Host ''
 Write-Host "==> Xong: $setup ($([Math]::Round((Get-Item $setup).Length / 1MB, 1)) MB)" -ForegroundColor Green
