@@ -3,12 +3,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Bật khi hệ điều hành vừa đặt lại màu thanh tiêu đề.
-static THEME_RESET: AtomicBool = AtomicBool::new(false);
+/// Theme app đang hiển thị; thanh tiêu đề phải luôn khớp với nó.
+static TITLE_BAR_DARK: AtomicBool = AtomicBool::new(false);
 
-/// Thanh tiêu đề vừa bị đặt lại theo màu hệ thống? Đọc xong thì xoá cờ.
-pub fn take_theme_reset() -> bool {
-    THEME_RESET.swap(false, Ordering::Relaxed)
+/// Gọi mỗi khung hình cũng được: chỉ đụng tới cửa sổ khi giá trị đổi.
+pub fn set_title_bar_dark(dark: bool) {
+    if TITLE_BAR_DARK.swap(dark, Ordering::Relaxed) != dark {
+        #[cfg(windows)]
+        win32::refresh_title_bar();
+    }
 }
 
 /// Chữ nhật theo toạ độ màn hình (pixel vật lý).
@@ -45,7 +48,7 @@ pub fn setup(cc: &eframe::CreationContext<'_>) {
     };
     let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     win32::center_on_work_area(hwnd);
-    win32::watch_theme_reset(hwnd, cc.egui_ctx.clone());
+    win32::keep_title_bar_theme(hwnd);
 }
 
 #[cfg(not(windows))]
@@ -53,20 +56,24 @@ pub fn setup(_cc: &eframe::CreationContext<'_>) {}
 
 #[cfg(windows)]
 mod win32 {
-    use super::{center_in, Area, THEME_RESET};
-    use std::sync::atomic::Ordering;
-    use std::sync::OnceLock;
+    use super::{center_in, Area, TITLE_BAR_DARK};
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WM_NCDESTROY, WM_SETTINGCHANGE,
+        DefWindowProcW, GetForegroundWindow, GetWindowRect, SetWindowPos, SWP_NOACTIVATE,
+        SWP_NOZORDER, WM_NCACTIVATE, WM_NCDESTROY, WM_SETTINGCHANGE,
     };
 
-    static EGUI: OnceLock<egui::Context> = OnceLock::new();
+    /// Cửa sổ chính, null cho tới khi `keep_title_bar_theme` chạy.
+    static MAIN_WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     const SUBCLASS_ID: usize = 1;
+    /// Số của `DWMWA_USE_IMMERSIVE_DARK_MODE` trên Windows 10 cũ hơn bản 2004.
+    const OLD_DARK_MODE_ATTRIBUTE: u32 = 19;
 
     /// Căn theo vùng làm việc (trừ taskbar) và tính cả thanh tiêu đề. Tuỳ chọn
     /// `centered` của eframe chỉ tính theo cả màn hình và phần ruột cửa sổ, nên
@@ -116,15 +123,53 @@ mod win32 {
     }
 
     /// winit không nhớ theme đặt qua `SetTheme`: mỗi lần Windows phát
-    /// `WM_SETTINGCHANGE` nó trả thanh tiêu đề về màu hệ thống (app nền tối
-    /// trên Windows nền sáng thì thanh tiêu đề thành sáng). Nghe cùng thông báo
-    /// đó để app đặt lại màu.
-    pub(super) fn watch_theme_reset(hwnd: HWND, ctx: egui::Context) {
-        let _ = EGUI.set(ctx);
+    /// `WM_SETTINGCHANGE` nó trả thanh tiêu đề về màu hệ thống. Áp lại ngay
+    /// trong hàm cửa sổ để không phụ thuộc egui có vẽ khung hình kịp hay không.
+    pub(super) fn keep_title_bar_theme(hwnd: HWND) {
         // SAFETY: gọi trên đúng luồng sở hữu cửa sổ; `on_message` là hàm tĩnh
         // và tự gỡ khi cửa sổ bị huỷ.
         unsafe {
             SetWindowSubclass(hwnd, Some(on_message), SUBCLASS_ID, 0);
+        }
+        MAIN_WINDOW.store(hwnd, Ordering::Relaxed);
+        refresh_title_bar();
+    }
+
+    pub(super) fn refresh_title_bar() {
+        let hwnd = MAIN_WINDOW.load(Ordering::Relaxed);
+        if !hwnd.is_null() {
+            apply_title_bar_theme(hwnd);
+            repaint_title_bar(hwnd);
+        }
+    }
+
+    fn apply_title_bar_theme(hwnd: HWND) {
+        let dark = i32::from(TITLE_BAR_DARK.load(Ordering::Relaxed));
+        let set = |attribute: u32| {
+            // SAFETY: `dark` là BOOL còn sống suốt lời gọi, đúng kích thước khai báo.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    std::ptr::from_ref(&dark).cast(),
+                    std::mem::size_of_val(&dark) as u32,
+                )
+            }
+        };
+        if set(DWMWA_USE_IMMERSIVE_DARK_MODE as u32) < 0 {
+            set(OLD_DARK_MODE_ATTRIBUTE);
+        }
+    }
+
+    /// Đổi thuộc tính chưa làm Windows 10 vẽ lại thanh tiêu đề: đảo trạng thái
+    /// active rồi trả về. Gọi thẳng `DefWindowProcW` để winit không tưởng là
+    /// cửa sổ vừa mất focus.
+    fn repaint_title_bar(hwnd: HWND) {
+        // SAFETY: `hwnd` là cửa sổ đang xử lý thông báo trên luồng này.
+        unsafe {
+            let active = WPARAM::from(GetForegroundWindow() == hwnd);
+            DefWindowProcW(hwnd, WM_NCACTIVATE, 1 - active, 0);
+            DefWindowProcW(hwnd, WM_NCACTIVATE, active, 0);
         }
     }
 
@@ -136,20 +181,26 @@ mod win32 {
         id: usize,
         _data: usize,
     ) -> LRESULT {
+        // Đặt trước khi chuyển tiếp: Windows vẽ thanh tiêu đề ngay trong lúc
+        // xử lý `WM_NCACTIVATE`.
+        if msg == WM_NCACTIVATE {
+            apply_title_bar_theme(hwnd);
+        }
         // SAFETY: chuyển tiếp nguyên vẹn thông báo Windows vừa đưa vào.
-        // winit phải xử lý trước, app mới đặt lại màu sau.
         let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
         match msg {
+            // Sau winit, vì chính nó vừa đặt lại màu hệ thống.
             WM_SETTINGCHANGE => {
-                THEME_RESET.store(true, Ordering::Relaxed);
-                if let Some(ctx) = EGUI.get() {
-                    ctx.request_repaint();
+                apply_title_bar_theme(hwnd);
+                repaint_title_bar(hwnd);
+            }
+            WM_NCDESTROY => {
+                MAIN_WINDOW.store(std::ptr::null_mut(), Ordering::Relaxed);
+                // SAFETY: gỡ đúng subclass đã gắn ở `keep_title_bar_theme`.
+                unsafe {
+                    RemoveWindowSubclass(hwnd, Some(on_message), id);
                 }
             }
-            // SAFETY: gỡ đúng subclass đã gắn ở `watch_theme_reset`.
-            WM_NCDESTROY => unsafe {
-                RemoveWindowSubclass(hwnd, Some(on_message), id);
-            },
             _ => {}
         }
         result

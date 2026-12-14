@@ -564,19 +564,11 @@ pub struct App {
     /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
     /// HashMap để kiểm tra mỗi thẻ là O(1), không quét tuyến tính mỗi frame.
     waiting_ffmpeg: HashMap<String, FormatMode>,
-    /// Cửa sổ có focus ở khung hình trước không (xem `sync_title_bar`).
-    title_bar_focused: bool,
     /// Ảnh chụp thẻ+job của khung hiện tại: `logic` chụp một lần, `ui` dùng lại
     /// thay vì khoá và quét cards/jobs lần nữa trong cùng khung.
     frame_snapshot: Option<FrameSnapshot>,
     /// Hộp thoại file nền: kết quả chờ `logic`/`path_field` tiêu thụ.
     dialogs: Arc<Mutex<DialogSlots>>,
-}
-
-/// Có cần gửi (lại) theme cho thanh tiêu đề không: chỉ khi cửa sổ thật sự
-/// vừa được focus (`Some(true)`) và chưa gửi ở trạng thái này.
-fn title_bar_theme_due(focused: Option<bool>, synced_for_focus: bool) -> bool {
-    focused == Some(true) && !synced_for_focus
 }
 
 impl App {
@@ -765,7 +757,6 @@ impl App {
             history_filter_cache: None,
             finished_pending_since: None,
             waiting_ffmpeg: HashMap::new(),
-            title_bar_focused: false,
             frame_snapshot: None,
             dialogs: Arc::default(),
         };
@@ -799,6 +790,8 @@ impl App {
             ThemeMode::Dark => egui::ThemePreference::Dark,
             ThemeMode::System => egui::ThemePreference::System,
         });
+        // Đặt ngay, trước khi egui gửi `SetTheme` ở cuối khung hình này.
+        window::set_title_bar_dark(ctx.theme() == egui::Theme::Dark);
         ctx.style_mut_of(egui::Theme::Light, |s| {
             apply_style(s, &Palette::light());
         });
@@ -807,36 +800,6 @@ impl App {
         });
         let reduce = self.settings.reduce_motion;
         ctx.all_styles_mut(|s| apply_motion(s, reduce));
-    }
-
-    /// Gửi lại chế độ sáng/tối cho thanh tiêu đề của cửa sổ.
-    ///
-    /// egui chỉ gửi một lần, ở khung hình đầu tiên khi cửa sổ còn ẩn: trên
-    /// Windows thanh tiêu đề có thể vẫn sáng dù app đang ở nền tối. Gửi lại
-    /// khi cửa sổ đã hiện, mỗi lần cửa sổ được focus lại, và ngay khi Windows
-    /// đổi cài đặt hệ thống (xem `window::take_theme_reset`), kể cả lúc cửa sổ
-    /// đang được focus.
-    ///
-    /// Đường focus chỉ gửi khi focus đã được biết (`Some`): lúc khởi động chưa có sự kiện
-    /// Focused nên egui báo `None`; mặc định coi như đã focus sẽ gửi lệnh lúc
-    /// cửa sổ còn chưa active và mất lượt khi focus thật đến.
-    fn sync_title_bar(&mut self, ctx: &egui::Context) {
-        if ctx.cumulative_frame_nr() < 2 {
-            ctx.request_repaint();
-            return;
-        }
-        let focused = ctx.input(|i| i.viewport().focused);
-        let reset = window::take_theme_reset();
-        if reset || title_bar_theme_due(focused, self.title_bar_focused) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme {
-                ThemeMode::Light => egui::SystemTheme::Light,
-                ThemeMode::Dark => egui::SystemTheme::Dark,
-                ThemeMode::System => egui::SystemTheme::SystemDefault,
-            }));
-        }
-        if let Some(focused) = focused {
-            self.title_bar_focused = focused;
-        }
     }
 
     fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
@@ -5329,7 +5292,7 @@ impl eframe::App for App {
         }
         // "Theo hệ thống": giao diện thực tế có thể đổi bất cứ lúc nào.
         self.effective_theme = ui.ctx().theme();
-        self.sync_title_bar(ui.ctx());
+        window::set_title_bar_dark(self.effective_theme == egui::Theme::Dark);
 
         // Esc đóng panel Cài đặt.
         // Đang gõ trong một ô nhập thì Esc chỉ bỏ focus (egui tự xử lý), lần Esc sau mới đóng.
@@ -7136,16 +7099,6 @@ fn stable_hash(text: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn title_bar_theme_due_waits_for_known_focus() {
-        // Lúc khởi động egui chưa biết focus (`None`): chưa gửi lệnh và chưa
-        // được đánh dấu đã đồng bộ, nếu không sẽ mất lượt gửi khi focus thật đến.
-        assert!(!title_bar_theme_due(None, false));
-        assert!(!title_bar_theme_due(Some(false), false));
-        assert!(title_bar_theme_due(Some(true), false));
-        assert!(!title_bar_theme_due(Some(true), true));
-    }
 
     
     
