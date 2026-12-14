@@ -1219,16 +1219,44 @@ async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
 /// nên không chép lại hàng GB, kể cả khi ổ đầy). Trả đường dẫn file đầu
 /// tiên đã giữ được; cleanup phiên sau bỏ qua thư mục này.
 async fn stash_recovered(files: &[PathBuf]) -> Option<PathBuf> {
+    stash_recovered_in(files, &paths::recovered_dir()).await
+}
+
+async fn stash_recovered_in(files: &[PathBuf], dir: &Path) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
     }
-    let dir = paths::recovered_dir();
-    tokio::fs::create_dir_all(&dir).await.ok()?;
+    tokio::fs::create_dir_all(dir).await.ok()?;
     let mut first = None;
     for file in files {
         let Some(name) = file.file_name() else { continue };
-        let dest = paths::unique_path(&dir, &name.to_string_lossy());
-        if tokio::fs::rename(file, &dest).await.is_ok() {
+        let dest = paths::unique_path(dir, &name.to_string_lossy());
+        // Thử rename vài lần (file vừa tải có thể bị trình quét khoá thoáng
+        // qua), rồi lùi về copy + xoá gốc — cũng cứu trường hợp khác ổ.
+        let mut moved = false;
+        for attempt in 0..3 {
+            if tokio::fs::rename(file, &dest).await.is_ok() {
+                moved = true;
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        if !moved {
+            match tokio::fs::copy(file, &dest).await {
+                Ok(_) => {
+                    let _ = tokio::fs::remove_file(file).await;
+                    moved = true;
+                }
+                // Copy cụt bị bỏ lại chỉ rác thêm thư mục recovered không
+                // bao giờ được dọn — xoá ngay phần vừa chép hỏng.
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                }
+            }
+        }
+        if moved {
             first.get_or_insert(dest);
         }
     }
@@ -2025,24 +2053,27 @@ mod tests {
     async fn stash_recovered_moves_file_out_of_session_tmp() {
         // File chuyển vào thư mục lưu thất bại phải nằm ở recovered —
         // nơi clear_dead_sessions bỏ qua — thay vì chết ở tmp\<pid>.
-        let src_dir = std::env::temp_dir().join(format!(
-            "rust-yt-dlp-gui-stash-src-{}",
+        // Nguồn và đích cùng một cây temp riêng của test: không dùng thư
+        // mục recovered thật (chung với test song song) và không đổi ổ.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-stash-{}",
             std::process::id()
         ));
-        let _ = tokio::fs::remove_dir_all(&src_dir).await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let src_dir = root.join("session/job");
+        let dest_dir = root.join("recovered");
         tokio::fs::create_dir_all(&src_dir).await.unwrap();
         let src = src_dir.join("video [x].mp4");
         tokio::fs::write(&src, b"data").await.unwrap();
 
-        let kept = stash_recovered(std::slice::from_ref(&src))
+        let kept = stash_recovered_in(std::slice::from_ref(&src), &dest_dir)
             .await
             .expect("phải giữ được file");
 
-        assert!(kept.starts_with(paths::recovered_dir()), "{kept:?}");
+        assert!(kept.starts_with(&dest_dir), "{kept:?}");
         assert_eq!(tokio::fs::read(&kept).await.unwrap(), b"data");
         assert!(!src.exists(), "file gốc phải đã chuyển đi");
-        let _ = tokio::fs::remove_file(&kept).await;
-        let _ = tokio::fs::remove_dir_all(&src_dir).await;
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
     #[test]
