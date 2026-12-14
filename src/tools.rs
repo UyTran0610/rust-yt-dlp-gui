@@ -164,6 +164,10 @@ pub struct ToolState {
     /// Thế hệ dò yt-dlp/ffmpeg: probe cũ về trễ không được đè đường dẫn mới
     /// (exe treo tới timeout 15 giây, người dùng đã sửa đường dẫn trong lúc chờ).
     pub ytdlp_gen: u64,
+    /// Kênh của bản yt-dlp quản lý đang cài (để UI lưu vào settings).
+    pub ytdlp_channel: Option<UpdateChannel>,
+    /// Mốc lần tự kiểm tra yt-dlp thành công gần nhất (để UI lưu vào settings).
+    pub ytdlp_last_check_at: u64,
     pub ffmpeg_path: Option<PathBuf>,
     pub ffmpeg_version: Option<String>,
     pub ffmpeg_status: ToolStatus,
@@ -186,6 +190,8 @@ impl Default for ToolState {
             ytdlp_status: ToolStatus::Unknown,
             ytdlp_update: UpdateCheck::Idle,
             ytdlp_gen: 0,
+            ytdlp_channel: None,
+            ytdlp_last_check_at: 0,
             ffmpeg_path: None,
             ffmpeg_version: None,
             ffmpeg_status: ToolStatus::Unknown,
@@ -245,11 +251,16 @@ pub async fn install_with_progress(
     result
 }
 
-pub fn finish_ytdlp_install(tools: &Arc<Mutex<ToolState>>, result: anyhow::Result<String>) {
+pub fn finish_ytdlp_install(
+    tools: &Arc<Mutex<ToolState>>,
+    result: anyhow::Result<String>,
+    channel: UpdateChannel,
+) {
     if let Ok(mut t) = tools.lock() {
         match result {
             Ok(version) => {
                 t.ytdlp_path = Some(ytdlp::managed_path());
+                t.ytdlp_channel = Some(channel);
                 t.ytdlp_version = Some(version);
                 t.ytdlp_status = ToolStatus::Ready;
                 t.ytdlp_update = UpdateCheck::UpToDate;
@@ -326,6 +337,37 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     crate::download::version_numbers(latest) > cur
 }
 
+/// Suy kênh của bản yt-dlp từ tag: nightly mang phần 4 (giờ dựng), stable 3 phần.
+pub fn infer_ytdlp_channel(version: &str) -> Option<UpdateChannel> {
+    match crate::download::version_numbers(version).len() {
+        0 => None,
+        n if n >= 4 => Some(UpdateChannel::Nightly),
+        _ => Some(UpdateChannel::Stable),
+    }
+}
+
+/// Bản yt-dlp quản lý có cần cài lại theo kênh đã chọn không.
+///
+/// Chỉ so số phiên bản thì nightly `2026.12.13.232732` (4 phần) luôn "mới
+/// hơn" stable `2026.12.12`, nên đổi Nightly → Stable không bao giờ cài.
+/// Khác kênh đã lưu (hoặc suy từ tag khi chưa lưu) → phải cài, kể cả khi
+/// số phiên bản của bản mới không lớn hơn.
+pub fn ytdlp_needs_install(
+    latest: &str,
+    current: &str,
+    installed_channel: Option<UpdateChannel>,
+    selected: UpdateChannel,
+) -> bool {
+    if crate::download::version_numbers(current).is_empty() {
+        return true;
+    }
+    let installed = installed_channel.or_else(|| infer_ytdlp_channel(current));
+    if installed.is_some_and(|c| c != selected) {
+        return true;
+    }
+    is_newer_version(latest, current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +381,73 @@ mod tests {
         assert!(!is_newer_version("7.1.1", "7.1.1 (essentials)"));
         assert!(is_newer_version("8.0", "7.1.1 (essentials)"));
         assert!(is_newer_version("7.1.1", ""));
+    }
+
+    #[test]
+    fn nightly_to_stable_switch_needs_install_despite_lower_number() {
+        // Tag stable 2026.12.12 < nightly 2026.12.13.232732 về số, nhưng
+        // khác kênh → vẫn phải cài, nếu không kẹt bản nightly mãi.
+        assert!(ytdlp_needs_install(
+            "2026.12.12",
+            "2026.12.13.232732",
+            Some(UpdateChannel::Nightly),
+            UpdateChannel::Stable,
+        ));
+        // Chưa lưu kênh: suy từ tag 4 phần.
+        assert!(ytdlp_needs_install(
+            "2026.12.12",
+            "2026.12.13.232732",
+            None,
+            UpdateChannel::Stable,
+        ));
+        // Cùng kênh: chỉ cài khi số thật sự lớn hơn.
+        assert!(!ytdlp_needs_install(
+            "2026.12.12",
+            "2026.12.13.232732",
+            Some(UpdateChannel::Nightly),
+            UpdateChannel::Nightly,
+        ));
+        assert!(ytdlp_needs_install(
+            "2026.12.14.101010",
+            "2026.12.13.232732",
+            Some(UpdateChannel::Nightly),
+            UpdateChannel::Nightly,
+        ));
+        assert!(!ytdlp_needs_install(
+            "2026.12.12",
+            "2026.12.12",
+            Some(UpdateChannel::Stable),
+            UpdateChannel::Stable,
+        ));
+        // Đổi Stable → Nightly cũng phải cài bản nightly.
+        assert!(ytdlp_needs_install(
+            "2026.12.12.235959",
+            "2026.12.12",
+            Some(UpdateChannel::Stable),
+            UpdateChannel::Nightly,
+        ));
+        assert_eq!(
+            infer_ytdlp_channel("2026.12.13.232732"),
+            Some(UpdateChannel::Nightly)
+        );
+        assert_eq!(
+            infer_ytdlp_channel("2026.12.12"),
+            Some(UpdateChannel::Stable)
+        );
+        assert_eq!(infer_ytdlp_channel(""), None);
+    }
+
+    #[test]
+    fn successful_install_records_channel_and_version() {
+        let tools = Arc::new(Mutex::new(ToolState::default()));
+        finish_ytdlp_install(
+            &tools,
+            Ok("2026.12.12".into()),
+            UpdateChannel::Stable,
+        );
+        let t = tools.lock().unwrap();
+        assert_eq!(t.ytdlp_channel, Some(UpdateChannel::Stable));
+        assert_eq!(t.ytdlp_version.as_deref(), Some("2026.12.12"));
     }
 
     #[test]
@@ -387,7 +496,11 @@ mod tests {
             t.ytdlp_version = Some("2026.01.01".into());
             t.ytdlp_status = ToolStatus::Ready;
         }
-        finish_ytdlp_install(&tools, Err(anyhow::anyhow!("mạng rớt")));
+        finish_ytdlp_install(
+            &tools,
+            Err(anyhow::anyhow!("mạng rớt")),
+            UpdateChannel::Stable,
+        );
         let t = tools.lock().unwrap();
         assert_eq!(t.ytdlp_status, ToolStatus::Ready);
         assert!(matches!(&t.ytdlp_update, UpdateCheck::Failed(e) if e.contains("mạng")));

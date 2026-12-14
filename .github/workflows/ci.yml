@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # Repo chưa rustfmt-clean (xem AGENTS.md: tránh format toàn repo):
+      # bước này chỉ báo lệch, chưa chặn merge. Bỏ continue-on-error sau
+      # đợt format toàn repo đầu tiên.
+      - name: Kiểm tra định dạng
+        continue-on-error: true
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+      - name: Kiểm tra tự động
+        run: cargo test

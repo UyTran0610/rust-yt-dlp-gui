@@ -78,13 +78,23 @@ pub async fn latest_version() -> Result<String> {
 ///
 /// "9.1-essentials_build-www.gyan.dev" → "9.1 (essentials)"
 /// "n4.4.1" → "4.4.1"
+/// "N-129635-g3d9c1e0" (bản dựng BtbN) → "129635"
 pub fn short_version(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
         return String::new();
     }
-    // Bản cũ dùng tiền tố "n" (ví dụ "n4.4").
-    let raw = raw.strip_prefix('n').unwrap_or(raw);
+    // Tiền tố "n"/"N" (bản cũ "n4.4", BtbN "N-129635-…"): chỉ bỏ khi ngay
+    // sau là số hoặc dấu "-", không đụng chữ thường bắt đầu bằng n.
+    let raw = match raw.strip_prefix(['n', 'N']) {
+        Some(rest)
+            if rest.starts_with(|c: char| c.is_ascii_digit())
+                || rest.starts_with('-') =>
+        {
+            rest
+        }
+        _ => raw,
+    };
 
     let (number, rest) = match raw.split_once('-') {
         Some((n, r)) => (n, r),
@@ -92,6 +102,11 @@ pub fn short_version(raw: &str) -> String {
     };
     let number = number.trim();
     if number.is_empty() {
+        // "N-129635-…" sau khi bỏ N: phần số nằm đầu `rest`.
+        let first = rest.split('-').next().unwrap_or_default().trim();
+        if first.starts_with(|c: char| c.is_ascii_digit()) {
+            return first.to_string();
+        }
         return raw.to_string();
     }
 
@@ -246,7 +261,8 @@ async fn download_and_install(
         "ffmpeg-build.zip",
         binary_name(),
         max_bytes,
-        std::time::Duration::from_secs(900),
+        // Không hạn tổng: chỉ còn hạn đứng sóng 60s/chunk (xem download_file).
+        std::time::Duration::ZERO,
         progress,
     )
     .await
@@ -291,5 +307,19 @@ mod tests {
         assert_eq!(short_version("4.4.1"), "4.4.1");
         assert_eq!(short_version("n4.4"), "4.4");
         assert_eq!(short_version(""), "");
+    }
+
+    #[test]
+    fn short_version_handles_uppercase_n_btb_builds() {
+        // Bản BtbN in "ffmpeg version N-129635-g…": trước đây rút còn "N"
+        // → không có số nào → app báo có bản mới vĩnh viễn.
+        assert_eq!(short_version("N-129635-g3d9c1e0a2"), "129635");
+        assert_eq!(short_version("N129635"), "129635");
+        assert_eq!(short_version("N8.1"), "8.1");
+        assert_eq!(short_version("n-129635-gabc"), "129635");
+        assert!(
+            !crate::tools::is_newer_version("9.1", &short_version("N-129635-g3d9c1e0a2")),
+            "bản dựng N-129635 không được báo mới hơn 9.1"
+        );
     }
 }

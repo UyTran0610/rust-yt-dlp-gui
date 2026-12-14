@@ -207,7 +207,8 @@ pub async fn install_deno(
         "deno-build.zip",
         &wanted,
         max_bytes,
-        std::time::Duration::from_secs(600),
+        // Không hạn tổng: chỉ còn hạn đứng sóng 60s/chunk (xem download_file).
+        std::time::Duration::ZERO,
         progress,
     )
     .await
@@ -270,5 +271,24 @@ mod tests {
         let asset = deno_asset_name();
         assert!(asset.starts_with("deno-"), "{asset}");
         assert!(asset.ends_with(".zip"), "{asset}");
+        // Ghim đúng tên asset Deno phát hành theo từng nền tảng/arch.
+        let expected = if cfg!(target_os = "windows") {
+            if cfg!(target_arch = "aarch64") {
+                "deno-aarch64-pc-windows-msvc.zip"
+            } else {
+                "deno-x86_64-pc-windows-msvc.zip"
+            }
+        } else if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "deno-aarch64-apple-darwin.zip"
+            } else {
+                "deno-x86_64-apple-darwin.zip"
+            }
+        } else if cfg!(target_arch = "aarch64") {
+            "deno-aarch64-unknown-linux-gnu.zip"
+        } else {
+            "deno-x86_64-unknown-linux-gnu.zip"
+        };
+        assert_eq!(asset, expected);
     }
 }

@@ -18,13 +18,20 @@ use crate::settings::{
 /// "Đang chờ" và vẫn huỷ được.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
-/// Ngân sách tiến trình `yt-dlp` dùng chung cho cả tải lẫn dò metadata:
-/// fetch 4 luồng + tải 3 luồng không chạy chồng nhau thành 7 tiến trình Python.
-const MAX_TOTAL_SUBPROCESSES: usize = 5;
-
-pub(crate) fn process_slots() -> &'static Arc<tokio::sync::Semaphore> {
+/// Ô tiến trình dành riêng cho tải: bằng trần tải đồng thời, nên lượt tải
+/// không bao giờ phải chờ probe metadata nhả ô (và ngược lại).
+pub(crate) fn download_slots() -> &'static Arc<tokio::sync::Semaphore> {
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_SUBPROCESSES)))
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)))
+}
+
+/// Trần probe song song: đợt dò 4 thẻ chỉ chạy 2 tiến trình một lúc thay vì
+/// chiếm hết ngân sách rồi bắt lượt tải vừa bấm phải xếp hàng sau.
+const MAX_PROBE_SUBPROCESSES: usize = 2;
+
+pub(crate) fn probe_slots() -> &'static Arc<tokio::sync::Semaphore> {
+    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PROBE_SUBPROCESSES)))
 }
 
 /// Chờ một ô tiến trình, nhưng bỏ cuộc ngay khi job bị huỷ — nếu không
@@ -387,10 +394,12 @@ fn empty_result_message(options: &Settings) -> String {
 }
 
 /// Các nhóm số trong chuỗi phiên bản: "2025.11.12" → [2025, 11, 12].
+/// Chữ dính liền số ("N129635", "v1.2") vẫn lấy được phần số; nhóm quá lớn
+/// cho `u64` được giữ ở mức tối đa thay vì bị loại khỏi danh sách.
 pub(crate) fn version_numbers(text: &str) -> Vec<u64> {
     text.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
+        .map(|s| s.parse().unwrap_or(u64::MAX))
         .collect()
 }
 
@@ -818,11 +827,11 @@ async fn run_job(
     format_id: Option<String>,
     options: Settings,
 ) {
-    // Giữ permit suốt phiên tải: probe metadata dùng chung ngân sách này.
+    // Giữ permit suốt phiên tải (ô riêng của tải, xem `download_slots`).
     // Đã huỷ lúc đang chờ ô thì dừng ngay, không giữ chỗ trong hàng đợi.
     let cancelled = ctx.clone();
     let job_id = id.clone();
-    let Some(_permit) = acquire_slot(process_slots().clone(), move || {
+    let Some(_permit) = acquire_slot(download_slots().clone(), move || {
         cancelled.is_cancelled(&job_id)
     })
     .await
@@ -1097,20 +1106,26 @@ async fn run_job(
     };
 
     let output_dir = config.output_dir;
-    if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
-        ctx.patch(&id, |j| {
-            j.status = JobStatus::Error;
-            j.error = Some(format!("Không tạo được thư mục lưu: {e}"));
-        });
-        // Giữ thư mục tạm: file đã tải xong không được xoá vì lỗi thư mục lưu.
-        return;
-    }
-
     // Chuyển media trước, phụ đề sau: Done chỉ khi có ít nhất một file media
     // tới được thư mục lưu — phụ đề chuyển được một mình không thành kết quả,
     // và media còn trong thư mục tạm không bị dọn mất khi chuyển lỗi.
     // Lỗi một file: giữ file đã chuyển được và chuyển tiếp phần còn lại.
     let (media, extra) = produced;
+    if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
+        // File đã tải xong không được xoá vì lỗi thư mục lưu: đưa vào
+        // tmp\recovered (cleanup bỏ qua) và chỉ rõ đường dẫn trong lỗi.
+        let kept = stash_recovered(&media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>())
+            .await
+            .unwrap_or_else(|| tmp_dir.clone());
+        ctx.patch(&id, |j| {
+            j.status = JobStatus::Error;
+            j.error = Some(format!(
+                "Không tạo được thư mục lưu: {e}. File đã tải được giữ tại {}",
+                kept.display()
+            ));
+        });
+        return;
+    }
     let (moved_media, media_error) =
         match move_produced_files(&media, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
             .await
@@ -1130,14 +1145,18 @@ async fn run_job(
         };
 
     let Some(dest) = moved_media.first().cloned() else {
+        // Chuyển file vào recovered để phiên sau không xoá mất, và ghi đường
+        // dẫn vào lỗi — trước đây chỉ giữ ở tmp\<pid> rồi bị dọn lúc mở lại.
+        let remaining = existing_files(&media).await;
+        let kept = stash_recovered(&remaining)
+            .await
+            .unwrap_or_else(|| tmp_dir.clone());
+        let base =
+            media_error.unwrap_or_else(|| "Tải xong nhưng không tìm thấy file kết quả".into());
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
-            j.error = Some(
-                media_error
-                    .unwrap_or_else(|| "Tải xong nhưng không tìm thấy file kết quả".into()),
-            );
+            j.error = Some(format!("{base}. File đã tải được giữ tại {}", kept.display()));
         });
-        // Giữ thư mục tạm để khôi phục file thay vì xoá lượt tải đã xong.
         return;
     };
 
@@ -1156,6 +1175,22 @@ async fn run_job(
             MoveProduced::Done { first_error, .. } => first_error,
         };
 
+    // File chuyển lỗi một phần (chapter/phụ đề) còn sót trong thư mục tạm:
+    // đưa vào recovered trước khi dọn thư mục tạm ở dưới.
+    let combined_error = match media_error.or(extra_error) {
+        Some(error) => {
+            let remaining = existing_files(
+                &media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(),
+            )
+            .await;
+            match stash_recovered(&remaining).await {
+                Some(kept) => Some(format!("{error}. File lỗi được giữ tại {}", kept.display())),
+                None => Some(error),
+            }
+        }
+        None => None,
+    };
+
     ctx.patch(&id, |j| {
         j.status = JobStatus::Done;
         j.percent = 100.0;
@@ -1164,10 +1199,40 @@ async fn run_job(
         // Lỗi ở file phụ (hoặc một chapter) không làm mất video, nhưng phải
         // có cảnh báo thay vì Done im lặng (giao diện đọc `error` của job
         // Done để hiện dòng này).
-        j.error = media_error.or(extra_error);
+        j.error = combined_error;
     });
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+}
+
+async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for file in files {
+        if tokio::fs::try_exists(file).await.unwrap_or(false) {
+            out.push(file.clone());
+        }
+    }
+    out
+}
+
+/// Đổi tên các file chưa chuyển được vào `tmp\recovered\` (rename cùng ổ
+/// nên không chép lại hàng GB, kể cả khi ổ đầy). Trả đường dẫn file đầu
+/// tiên đã giữ được; cleanup phiên sau bỏ qua thư mục này.
+async fn stash_recovered(files: &[PathBuf]) -> Option<PathBuf> {
+    if files.is_empty() {
+        return None;
+    }
+    let dir = paths::recovered_dir();
+    tokio::fs::create_dir_all(&dir).await.ok()?;
+    let mut first = None;
+    for file in files {
+        let Some(name) = file.file_name() else { continue };
+        let dest = paths::unique_path(&dir, &name.to_string_lossy());
+        if tokio::fs::rename(file, &dest).await.is_ok() {
+            first.get_or_insert(dest);
+        }
+    }
+    first
 }
 
 /// Kết quả tìm file sau khi tải xong.
@@ -1281,13 +1346,15 @@ fn belongs_to(media: &Path, subtitle: &Path) -> bool {
     s == m || s.starts_with(&format!("{m}."))
 }
 
-/// Sắp xếp file media theo định dạng ưu tiên (file đầu tiên là chính).
+/// Sắp xếp file media theo định dạng ưu tiên (file đầu tiên là chính),
+/// rồi theo tên file: tách chương tạo nhiều file cùng đuôi, thứ tự quét
+/// thư mục là ngẫu nhiên nên phải xếp tên để kết quả ổn định.
 fn sort_by_preferred(files: &mut [PathBuf], mode: FormatMode) {
     let preferred: &[&str] = match mode {
         FormatMode::Audio => &["mp3", "m4a", "opus", "flac", "wav", "weba", "ogg"],
         FormatMode::Video => &["mp4", "mkv", "webm", "mov", "avi"],
     };
-    files.sort_by_key(|p| {
+    let rank = |p: &Path| {
         let ext = p
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -1296,6 +1363,11 @@ fn sort_by_preferred(files: &mut [PathBuf], mode: FormatMode) {
             .iter()
             .position(|want| *want == ext)
             .unwrap_or(preferred.len())
+    };
+    files.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.file_name().cmp(&b.file_name()))
     });
 }
 
@@ -1765,6 +1837,19 @@ mod tests {
     }
 
     #[test]
+    fn version_numbers_keep_digits_after_letter_prefixes() {
+        assert_eq!(version_numbers("2025.11.12"), [2025, 11, 12]);
+        assert_eq!(version_numbers("N-129635-g3d9c1e0"), [129635, 3, 9, 1, 0]);
+        assert_eq!(version_numbers("N129635"), [129635]);
+        assert_eq!(version_numbers("v2.9.8"), [2, 9, 8]);
+        assert_eq!(version_numbers("7.1.1 (essentials)"), [7, 1, 1]);
+        assert!(version_numbers("N").is_empty());
+        assert!(version_numbers("").is_empty());
+        // Nhóm số tràn u64 vẫn được giữ (ở mức tối đa) thay vì biến mất.
+        assert_eq!(version_numbers("99999999999999999999999999"), [u64::MAX]);
+    }
+
+    #[test]
     fn fragment_files_are_recognized() {
         // YouTube: "ten.f140.mp4"
         assert!(is_fragment(Path::new("ten.f140.mp4")));
@@ -1916,6 +2001,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_chapters_sort_by_name_within_same_extension() {
+        // Thứ tự quét thư mục là ngẫu nhiên: các chương cùng đuôi .mp4 phải
+        // ra theo tên, nếu không thẻ hiện chương bất kỳ làm file kết quả.
+        let mut files = vec![
+            PathBuf::from("video - 002 - Ket.mp4"),
+            PathBuf::from("video - 001 - Mo dau.mp4"),
+            PathBuf::from("video - 003 - Cuoi.mp4"),
+            PathBuf::from("video - 001 - Mo dau.mkv"),
+        ];
+        sort_by_preferred(&mut files, FormatMode::Video);
+        assert_eq!(files[0].file_name().unwrap(), "video - 001 - Mo dau.mp4");
+        assert_eq!(files[1].file_name().unwrap(), "video - 002 - Ket.mp4");
+        assert_eq!(files[2].file_name().unwrap(), "video - 003 - Cuoi.mp4");
+        // Ưu tiên đuôi vẫn thắng tên: .mkv sau mọi .mp4.
+        assert_eq!(files[3].extension().unwrap(), "mkv");
+    }
+
+    #[tokio::test]
+    async fn stash_recovered_moves_file_out_of_session_tmp() {
+        // File chuyển vào thư mục lưu thất bại phải nằm ở recovered —
+        // nơi clear_dead_sessions bỏ qua — thay vì chết ở tmp\<pid>.
+        let src_dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-stash-src-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&src_dir).await;
+        tokio::fs::create_dir_all(&src_dir).await.unwrap();
+        let src = src_dir.join("video [x].mp4");
+        tokio::fs::write(&src, b"data").await.unwrap();
+
+        let kept = stash_recovered(std::slice::from_ref(&src))
+            .await
+            .expect("phải giữ được file");
+
+        assert!(kept.starts_with(paths::recovered_dir()), "{kept:?}");
+        assert_eq!(tokio::fs::read(&kept).await.unwrap(), b"data");
+        assert!(!src.exists(), "file gốc phải đã chuyển đi");
+        let _ = tokio::fs::remove_file(&kept).await;
+        let _ = tokio::fs::remove_dir_all(&src_dir).await;
     }
 
     #[test]

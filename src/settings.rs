@@ -478,6 +478,11 @@ pub struct Settings {
     pub js_runtime: JsRuntimeChoice,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    /// Kênh của bản yt-dlp do app quản lý đang cài trên đĩa. Thiếu (None) với
+    /// bản cũ: suy từ dạng tag (nightly có 4 phần). Đổi kênh mà không có
+    /// trường này thì so số phiên bản sẽ tưởng bản cũ vẫn mới.
+    #[serde(default)]
+    pub installed_ytdlp_channel: Option<UpdateChannel>,
     /// Mốc (giây epoch) lần tự kiểm tra yt-dlp gần nhất — throttle việc hỏi GitHub mỗi lần mở app.
     #[serde(default)]
     pub last_update_check_at: u64,
@@ -515,13 +520,78 @@ impl SponsorBlockMode {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        Self::load_from(&paths::settings_file())
+        Ok(Self::load_from_report(&paths::settings_file())?.0)
     }
 
-    /// Giống `History::load_from`: chưa có file thì mặc định, lỗi đọc/hỏng thì
+    /// Như [`Settings::load`], kèm thông báo khi phải đặt lại dữ liệu:
+    /// file hỏng hẳn đã được giữ thành `.bak`, hoặc vài trường không hợp lệ
+    /// (ví dụ giá trị enum của bản khác) đã lùi về mặc định.
+    pub(crate) fn load_with_notice() -> Result<(Self, Option<String>)> {
+        Self::load_from_report(&paths::settings_file())
+    }
+
+    /// Giống `History::load_from`: chưa có file thì mặc định, lỗi đọc thì
     /// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
+    /// Khác `load_json_or_default`: JSON hỏng từng trường không xoá sạch
+    /// mọi cài đặt — chỉ trường hỏng lùi về mặc định, trường lành giữ nguyên.
+    #[cfg(test)]
     fn load_from(path: &Path) -> Result<Self> {
-        paths::load_json_or_default(path)
+        Ok(Self::load_from_report(path)?.0)
+    }
+
+    fn load_from_report(path: &Path) -> Result<(Self, Option<String>)> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                // JSON hỏng hẳn: giữ bản sao `.bak` như trước để khôi phục tay.
+                std::fs::rename(path, path.with_extension("json.bak"))?;
+                return Ok((Self::default(), Some(format!(
+                    "File cài đặt bị hỏng, đã giữ lại ở {}. Đã đặt lại cài đặt mặc định",
+                    path.with_extension("json.bak").display()
+                ))));
+            }
+        };
+        let Some(object) = value.as_object() else {
+            std::fs::rename(path, path.with_extension("json.bak"))?;
+            return Ok((Self::default(), Some(format!(
+                "File cài đặt bị hỏng, đã giữ lại ở {}. Đã đặt lại cài đặt mặc định",
+                path.with_extension("json.bak").display()
+            ))));
+        };
+        // Thử từng trường trên bản mặc định: trường nào không parse được
+        // (enum lạ, sai kiểu) thì bỏ qua, các trường còn lại vẫn giữ.
+        let mut accepted = serde_json::to_value(Self::default())?
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let mut dropped: Vec<String> = Vec::new();
+        for (key, field_value) in object {
+            let mut trial = accepted.clone();
+            trial.insert(key.clone(), field_value.clone());
+            if serde_json::from_value::<Self>(serde_json::Value::Object(trial.clone())).is_ok() {
+                accepted = trial;
+            } else {
+                dropped.push(key.clone());
+            }
+        }
+        let settings: Self = serde_json::from_value(serde_json::Value::Object(accepted))?;
+        let notice = if dropped.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Một số cài đặt không hợp lệ đã đặt lại mặc định: {}",
+                dropped.join(", ")
+            ))
+        };
+        Ok((settings, notice))
     }
 
     pub fn save(&self) -> Result<()> {
@@ -706,6 +776,52 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         assert!(Settings::load_from(&path).is_err());
         assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_field_does_not_wipe_other_settings() {
+        // Giá trị enum của bản khác / sai kiểu: chỉ trường đó lùi mặc định,
+        // không đổi tên file thành .bak rồi xoá sạch mọi cài đặt.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-field-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"output_dir":"C:/MyDownloads","theme":"dark","cookie_source":"netscape6","embed_subtitles":"yes","unknown_future_key":42}"#,
+        )
+        .unwrap();
+        let (loaded, notice) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(loaded.output_dir.as_deref(), Some("C:/MyDownloads"));
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.cookie_source, CookieSource::None);
+        assert!(!loaded.embed_subtitles);
+        assert!(path.is_file(), "file còn lành phải giữ nguyên");
+        assert!(!dir.join("settings.json.bak").exists());
+        let notice = notice.expect("phải báo trường bị đặt lại");
+        assert!(notice.contains("cookie_source"), "{notice}");
+        assert!(notice.contains("embed_subtitles"), "{notice}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_object_settings_are_kept_as_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-nonobject-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "[1,2,3]").unwrap();
+        let (loaded, notice) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::default());
+        assert!(dir.join("settings.json.bak").is_file());
+        assert!(notice.as_ref().is_some_and(|n| n.contains(".bak")), "{notice:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

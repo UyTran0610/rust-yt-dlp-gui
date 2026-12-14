@@ -180,12 +180,18 @@ fn playlist_items_arg(opts: &FetchOptions) -> Option<String> {
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
 pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
-    // Dùng chung ngân sách tiến trình với các phiên tải (xem download.rs).
-    let _permit = crate::download::process_slots()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow::anyhow!("Không dành được ô chạy tiến trình"))?;
+    // Ô riêng cho probe (xem download.rs): không tranh ô với lượt tải.
+    // Hạn chờ nằm ngay ở bước xếp hàng, không phải chỉ lúc chạy — nếu không
+    // thẻ treo "Đang lấy thông tin…" nhiều giờ khi hàng đợi không nhúc nhích.
+    let _permit = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        crate::download::probe_slots().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("Quá 120 giây chờ tới lượt lấy thông tin. Hãy thử lại sau")
+    })?
+    .map_err(|_| anyhow::anyhow!("Không dành được ô chạy tiến trình"))?;
     let mut cmd = Command::new(ytdlp);
     apply_base(&mut cmd);
     // `--flat-playlist` chỉ liệt kê video của playlist mà không trích xuất chi tiết.

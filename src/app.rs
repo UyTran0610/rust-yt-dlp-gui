@@ -13,8 +13,9 @@ use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
 use crate::history::{self, DownloadedItem, History};
 use crate::tools::{
     can_install_ffmpeg, custom_tool_path_missing, ffmpeg_ready, finish_ytdlp_install,
-    has_custom_tool_path, install_with_progress, is_newer_version, run_ffmpeg_install,
-    sync_manager_tools, tool_parts, try_begin_install, Tool, ToolState, ToolStatus, UpdateCheck,
+    has_custom_tool_path, infer_ytdlp_channel, install_with_progress, is_newer_version,
+    run_ffmpeg_install, sync_manager_tools, tool_parts, try_begin_install, ytdlp_needs_install,
+    Tool, ToolState, ToolStatus, UpdateCheck,
 };
 use crate::urls::{
     added_has_url, batch_download_label, decode_import_text, inserted_middle, parse_range,
@@ -344,6 +345,20 @@ impl Notice {
     }
 }
 
+/// Kết quả hộp thoại file chạy ở luồng nền (`spawn_blocking`), UI tiêu thụ
+/// ở khung hình sau trên luồng chính — dialog blocking không được nằm
+/// trong `ui` nếu không treo mọi tiến trình tải cùng cửa sổ.
+#[derive(Default)]
+struct DialogSlots {
+    output_dir: Option<PathBuf>,
+    output_busy: bool,
+    /// (định danh ô nhập, đường dẫn) — tránh ô này ăn kết quả của ô khác.
+    path_pick: Option<(String, PathBuf)>,
+    path_busy: bool,
+    import: Option<Result<Vec<String>, String>>,
+    import_busy: bool,
+}
+
 #[derive(Clone, PartialEq)]
 enum CardState {
     Loading,
@@ -453,7 +468,9 @@ enum HistoryAction {
 struct CardActions {
     select: Option<(u64, String)>,
     toggle_chosen: Option<u64>,
-    start: Option<(String, String, Option<String>)>,
+    /// (uid thẻ, URL, tiêu đề, format) — gắn job theo uid như mọi thao tác
+    /// khác, không theo URL có thể trùng giữa các thẻ.
+    start: Option<(u64, String, String, Option<String>)>,
     cancel: Option<String>,
     reveal: Option<PathBuf>,
     save_as: Option<(PathBuf, String)>,
@@ -552,6 +569,8 @@ pub struct App {
     /// Ảnh chụp thẻ+job của khung hiện tại: `logic` chụp một lần, `ui` dùng lại
     /// thay vì khoá và quét cards/jobs lần nữa trong cùng khung.
     frame_snapshot: Option<FrameSnapshot>,
+    /// Hộp thoại file nền: kết quả chờ `logic`/`path_field` tiêu thụ.
+    dialogs: Arc<Mutex<DialogSlots>>,
 }
 
 /// Có cần gửi (lại) theme cho thanh tiêu đề không: chỉ khi cửa sổ thật sự
@@ -585,6 +604,9 @@ impl App {
         // Không clear_tmp_dir() ở đây: chạy sau clear_dead_sessions chậm sẽ xoá
         // trúng thư mục tmp của lượt tải vừa bắt đầu ngay sau khi mở app.
         rt.spawn_blocking(paths::clear_dead_sessions);
+        // File dự phòng yt-dlp.exe.<pid>.old sót của lần cập nhật trước:
+        // tiến trình giữ nó đã chết nên giờ xoá được.
+        rt.spawn_blocking(ytdlp::cleanup_stale_backups);
 
         // Font mặc định của egui không có dấu tiếng Việt → nhúng DejaVu Sans.
         let mut fonts = egui::FontDefinitions::default();
@@ -648,8 +670,14 @@ impl App {
         cc.egui_ctx.set_fonts(fonts);
 
         let notice = Notice::default();
-        let (settings, settings_readonly) = match Settings::load() {
-            Ok(s) => (s, false),
+        let (settings, settings_readonly) = match Settings::load_with_notice() {
+            Ok((s, Some(message))) => {
+                // File hỏng đã giữ .bak / vài trường lùi mặc định: phải báo
+                // thay vì âm thầm mở với cài đặt trắng.
+                notice.set(message, true);
+                (s, false)
+            }
+            Ok((s, None)) => (s, false),
             Err(e) => {
                 notice.set(
                     format!("Không đọc được cài đặt, sẽ không ghi đè: {e}"),
@@ -739,6 +767,7 @@ impl App {
             waiting_ffmpeg: HashMap::new(),
             title_bar_focused: false,
             frame_snapshot: None,
+            dialogs: Arc::default(),
         };
         if let Ok(mut t) = app.tools.lock() {
             t.ffmpeg_path = seeded_ffmpeg;
@@ -860,12 +889,10 @@ impl App {
     /// xong mới biết đã có ffmpeg hay chưa.
     fn resolve_tools(&mut self) {
         // Tự-check yt-dlp tối đa mỗi ngày một lần, tránh hỏi GitHub mỗi lần mở app.
+        // Mốc chỉ được ghi sau khi hỏi GitHub thành công (xem nhánh yt-dlp):
+        // ghi trước như trước đây khiến một lần mất mạng làm im lặng cả ngày.
         let now = history::now_secs();
         let check_due = now.saturating_sub(self.settings.last_update_check_at) >= 86_400;
-        if check_due {
-            self.settings.last_update_check_at = now;
-            self.save_settings();
-        }
         // --- ffmpeg: tuỳ chọn trong settings.json → bản app quản lý → PATH → tải mới ---
         {
             let auto_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
@@ -945,6 +972,7 @@ impl App {
         let manager = Arc::clone(&self.manager);
         let custom_ytdlp = Settings::tool_path(&self.settings.ytdlp_path);
         let channel = self.settings.update_channel;
+        let installed_channel = self.settings.installed_ytdlp_channel;
         let gen = {
             let mut g = 0;
             if let Ok(mut t) = self.tools.lock() {
@@ -978,6 +1006,12 @@ impl App {
                         return;
                     }
                     let version_err_saved = version_err.clone();
+                    // Kênh bản quản lý đang cài: suy từ tag vừa đọc (nightly
+                    // 4 phần) là chuẩn nhất, thiếu mới dùng giá trị đã lưu.
+                    let effective_channel = version
+                        .as_deref()
+                        .and_then(infer_ytdlp_channel)
+                        .or(installed_channel);
                     if let Ok(mut t) = tools.lock() {
                         // Đang cài dở (đổi kênh cập nhật giữa chừng): không đè
                         // Working thành Ready, nếu không đợt cài thứ hai sẽ
@@ -989,6 +1023,9 @@ impl App {
                         }
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
+                        if is_managed && !has_custom {
+                            t.ytdlp_channel = effective_channel;
+                        }
                         // Chưa kiểm tra đường dẫn riêng: Missing + nút Kiểm tra
                         // ở panel thay vì Ready như đã biết phiên bản.
                         t.ytdlp_status = if has_custom {
@@ -1010,10 +1047,23 @@ impl App {
                         if tools.lock().map(|t| t.ytdlp_gen != gen).unwrap_or(false) {
                             return;
                         }
-                        if is_newer_version(&latest, version.as_deref().unwrap_or("")) {
+                        // Hỏi GitHub thành công mới ghi mốc kiểm tra (UI lưu
+                        // vào settings ở `logic`): lỗi mạng không được chặn
+                        // đợt kiểm tra ngày mai.
+                        if let Ok(mut t) = tools.lock() {
+                            t.ytdlp_last_check_at = now;
+                        }
+                        if ytdlp_needs_install(
+                            &latest,
+                            version.as_deref().unwrap_or(""),
+                            effective_channel,
+                            channel,
+                        ) {
                           if try_begin_install(&tools, Tool::Ytdlp) {
                             match install_with_progress(&tools, Tool::Ytdlp, channel).await {
-                                Ok(version) => finish_ytdlp_install(&tools, Ok(version)),
+                                Ok(version) => {
+                                    finish_ytdlp_install(&tools, Ok(version), channel)
+                                }
                                 // Giữ bản cũ (vẫn chạy được), chỉ báo lỗi cập nhật.
                                 Err(e) => {
                                     if let Ok(mut t) = tools.lock() {
@@ -1046,7 +1096,7 @@ impl App {
                         }
                     } else if try_begin_install(&tools, Tool::Ytdlp) {
                         let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
-                        finish_ytdlp_install(&tools, result);
+                        finish_ytdlp_install(&tools, result, channel);
                     }
                 }
             }
@@ -1134,7 +1184,7 @@ impl App {
         }
         self.rt.spawn(async move {
             let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
-            finish_ytdlp_install(&tools, result);
+            finish_ytdlp_install(&tools, result, channel);
             sync_manager_tools(&tools, &manager);
         });
     }
@@ -1236,6 +1286,7 @@ impl App {
     fn check_update(&self, tool: Tool) {
         let tools = Arc::clone(&self.tools);
         let channel = self.settings.update_channel;
+        let installed_channel = self.settings.installed_ytdlp_channel;
         if let Ok(mut t) = tools.lock() {
             *tool_parts(&mut t, tool).update = UpdateCheck::Checking;
         }
@@ -1245,7 +1296,22 @@ impl App {
                 let current = tool_parts(&mut t, tool).version.clone();
                 let result = match latest {
                     Ok(latest) => {
-                        if is_newer_version(&latest, current.as_deref().unwrap_or("")) {
+                        // yt-dlp: khác kênh đã cài cũng tính là có bản mới,
+                        // kể cả khi số stable nhỏ hơn số nightly.
+                        let needs = if tool == Tool::Ytdlp {
+                            ytdlp_needs_install(
+                                &latest,
+                                current.as_deref().unwrap_or(""),
+                                installed_channel.or(t.ytdlp_channel),
+                                channel,
+                            )
+                        } else {
+                            is_newer_version(&latest, current.as_deref().unwrap_or(""))
+                        };
+                        if tool == Tool::Ytdlp {
+                            t.ytdlp_last_check_at = history::now_secs();
+                        }
+                        if needs {
                             UpdateCheck::Available(latest)
                         } else {
                             UpdateCheck::UpToDate
@@ -1495,6 +1561,33 @@ impl App {
         }
     }
 
+    /// Đưa kênh yt-dlp đã cài và mốc kiểm tra thành công từ ToolState
+    /// (task nền ghi) vào settings trên luồng UI — nơi duy nhất giữ Settings.
+    fn sync_tool_state_to_settings(&mut self) {
+        let snapshot = self
+            .tools
+            .lock()
+            .ok()
+            .map(|t| (t.ytdlp_channel, t.ytdlp_last_check_at));
+        let Some((channel, checked_at)) = snapshot else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(channel) = channel {
+            if self.settings.installed_ytdlp_channel != Some(channel) {
+                self.settings.installed_ytdlp_channel = Some(channel);
+                changed = true;
+            }
+        }
+        if checked_at > 0 && checked_at != self.settings.last_update_check_at {
+            self.settings.last_update_check_at = checked_at;
+            changed = true;
+        }
+        if changed {
+            self.save_settings();
+        }
+    }
+
     fn update_history(&mut self, change: impl FnOnce(&mut History)) {
         match self.history.update(&self.history_path, change) {
             Ok(()) => {
@@ -1529,18 +1622,30 @@ impl App {
         }
     }
 
-    /// Chọn nơi lưu bản sao của một file đã tải.
+    /// Chọn nơi lưu bản sao của một file đã tải. Hộp thoại lẫn việc copy
+    /// đều ở luồng nền: dialog blocking trong `ui` sẽ đóng băng cửa sổ.
     fn save_copy(&self, src: PathBuf, name: &str) {
-        let Some(dest) = rfd::FileDialog::new()
-            .set_file_name(name)
-            .set_directory(src.parent().unwrap_or(&self.output_dir))
-            .save_file()
-        else {
-            return;
-        };
-        // Copy ở luồng nền: file vài GB không làm treo cửa sổ.
+        let dir = src
+            .parent()
+            .unwrap_or(&self.output_dir)
+            .to_path_buf();
+        let name = name.to_string();
         let notice = self.notice.clone();
+        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
+            let dest = tokio::task::spawn_blocking(move || {
+                rfd::FileDialog::new()
+                    .set_file_name(&name)
+                    .set_directory(&dir)
+                    .save_file()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(dest) = dest else {
+                ctx.request_repaint();
+                return;
+            };
             let src2 = src.clone();
             let dest2 = dest.clone();
             let copied =
@@ -1550,6 +1655,7 @@ impl App {
                 Ok(Err(e)) => notice.set(e.to_string(), true),
                 Err(_) => notice.set("Không lưu được file", true),
             }
+            ctx.request_repaint();
         });
     }
 
@@ -1562,29 +1668,67 @@ impl App {
         self.fetch_urls(urls);
     }
 
-    /// Nhập danh sách URL từ file `.txt` (mỗi dòng một URL).
-    fn import_urls_from_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Danh sách URL", &["txt"])
-            .pick_file()
-        else {
-            return;
-        };
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_IMPORT_FILE_BYTES {
-            self.notice.set("File danh sách quá lớn (tối đa 2 MB)", true);
-            return;
+    /// Nhập danh sách URL từ file `.txt` (mỗi dòng một URL). Dialog và
+    /// việc đọc file (tối đa 2 MB) chạy nền; kết quả chờ `apply_dialog_results`.
+    fn import_urls_from_file(&self) {
+        {
+            let Ok(mut dialogs) = self.dialogs.lock() else {
+                return;
+            };
+            if dialogs.import_busy {
+                return;
+            }
+            dialogs.import_busy = true;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            self.notice.set("Không đọc được file danh sách URL", true);
-            return;
-        };
-        let text = decode_import_text(&bytes);
-        let incoming = parse_urls(&text);
+        let dialogs = Arc::clone(&self.dialogs);
+        let rt = Arc::clone(&self.rt);
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let path = rt
+                .spawn_blocking(|| {
+                    rfd::FileDialog::new()
+                        .add_filter("Danh sách URL", &["txt"])
+                        .pick_file()
+                })
+                .await
+                .ok()
+                .flatten();
+            let result = match path {
+                Some(path) => Some(
+                    rt.spawn_blocking(move || {
+                        if std::fs::metadata(&path)
+                            .map(|m| m.len())
+                            .unwrap_or(0)
+                            > MAX_IMPORT_FILE_BYTES
+                        {
+                            return Err("File danh sách quá lớn (tối đa 2 MB)".to_string());
+                        }
+                        let bytes = std::fs::read(&path).map_err(|_| {
+                            "Không đọc được file danh sách URL".to_string()
+                        })?;
+                        Ok(parse_urls(&decode_import_text(&bytes)))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Không đọc được file danh sách URL".to_string())),
+                ),
+                None => None,
+            };
+            if let Ok(mut slot) = dialogs.lock() {
+                slot.import_busy = false;
+                if let Some(result) = result {
+                    slot.import = Some(result);
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Gộp URL nhập từ file vào ô nhập (gọi trên luồng UI).
+    fn merge_imported_urls(&mut self, incoming: Vec<String>) {
         if incoming.is_empty() {
             self.notice.set("File không chứa URL nào hợp lệ", true);
             return;
         }
-
         let mut merged = parse_urls(&self.url_input);
         let mut seen: HashSet<String> = merged.iter().cloned().collect();
         let mut added = 0usize;
@@ -1597,6 +1741,25 @@ impl App {
         self.url_input = merged.join("\n");
         self.pending_fetch = true;
         self.notice.set(format!("Đã nhập {added} URL từ file"), false);
+    }
+
+    /// Tiêu thụ kết quả hộp thoại nền đã về: thư mục lưu mới và URL nhập.
+    fn apply_dialog_results(&mut self) {
+        let (output_dir, import) = match self.dialogs.lock() {
+            Ok(mut dialogs) => (dialogs.output_dir.take(), dialogs.import.take()),
+            Err(_) => return,
+        };
+        if let Some(dir) = output_dir {
+            self.output_dir = dir;
+            self.settings.set_output_dir(self.output_dir.clone());
+            self.save_settings();
+            self.manager.set_output_dir(self.output_dir.clone());
+        }
+        match import {
+            Some(Ok(urls)) => self.merge_imported_urls(urls),
+            Some(Err(message)) => self.notice.set(message, true),
+            None => {}
+        }
     }
 
     /// Dọn sau khi thẻ đã bị gỡ khỏi danh sách: thumbnail, chiều cao đã đo,
@@ -1677,6 +1840,22 @@ impl App {
         self.purge_cards(removed);
     }
 
+    /// Xoá mọi thẻ có URL này (kể cả thẻ chưa `saved`) rồi quên job của
+    /// chúng — dùng cho retry/redownload, nơi `fetch_urls` sẽ từ chối URL
+    /// nếu còn thẻ cũ sót lại.
+    fn remove_cards_with_url(&mut self, url: &str) {
+        self.collect_finished(true);
+        let removed: Vec<Arc<Card>> = {
+            let Ok(mut cards) = self.cards.lock() else {
+                return;
+            };
+            let (removed, kept) = cards.drain(..).partition(|c| c.url == url);
+            *cards = kept;
+            removed
+        };
+        self.purge_cards(removed);
+    }
+
     /// Xoá một thẻ theo `uid`; nếu đang tải thì huỷ phiên tải trước.
     /// Ghi lịch sử job vừa xong trước: quên job là mất cơ hội ghi bản ghi.
     fn remove_card(&mut self, uid: u64) {
@@ -1751,6 +1930,9 @@ impl App {
             self.notice.set("Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp", false);
             return;
         }
+        // Ghi history các lượt vừa xong trước khi fetch_urls có thể purge
+        // thẻ để nhường chỗ: quên job là mất bản ghi "Đã tải".
+        self.collect_finished(true);
 
         let ytdlp = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone());
         let Some(ytdlp) = ytdlp else {
@@ -2157,8 +2339,16 @@ impl App {
             .unwrap_or(false)
     }
 
-    fn start_download(&mut self, url: &str, title: &str, format_id: Option<String>) {
-        self.start_download_as(url, title, format_id, self.mode);
+    /// Bắt đầu tải cho đúng thẻ `uid` (task nền có thể đã splice danh sách
+    /// giữa lúc vẽ — URL có thể trùng, uid thì không).
+    fn start_download_for_card(
+        &mut self,
+        uid: u64,
+        url: &str,
+        title: &str,
+        format_id: Option<String>,
+    ) {
+        self.start_download_as(Some(uid), url, title, format_id, self.mode);
     }
 
     /// Có ffmpeg rồi thì tải tiếp những gì đang chờ.
@@ -2173,21 +2363,33 @@ impl App {
             let card = self.cards.lock().ok().and_then(|cs| {
                 cs.iter()
                     .find(|c| c.url == url && c.state == CardState::Ready)
-                    .map(|c| (c.title.clone(), c.selected.clone()))
+                    .map(|c| (c.uid, c.title.clone(), c.selected.clone()))
             });
-            if let Some((title, format_id)) = card {
-                self.start_download_as(&url, &title, format_id, mode);
+            if let Some((uid, title, format_id)) = card {
+                self.start_download_as(Some(uid), &url, &title, format_id, mode);
             }
         }
     }
 
     fn start_download_as(
         &mut self,
+        card_uid: Option<u64>,
         url: &str,
         title: &str,
         format_id: Option<String>,
         mode: FormatMode,
     ) {
+        // Thẻ đích đã biến mất (task nền splice): không tạo job mồ côi.
+        if let Some(uid) = card_uid {
+            let exists = self
+                .cards
+                .lock()
+                .map(|cs| cs.iter().any(|c| c.uid == uid))
+                .unwrap_or(false);
+            if !exists {
+                return;
+            }
+        }
         if self.ytdlp_custom_unprobed() {
             self.notice.set(
                 "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
@@ -2208,7 +2410,10 @@ impl App {
         let old_job = if let Ok(mut cards) = self.cards.lock() {
             cards
                 .iter_mut()
-                .find(|c| c.url == url)
+                .find(|c| match card_uid {
+                    Some(uid) => c.uid == uid,
+                    None => c.url == url,
+                })
                 .map(|card| {
                     let card = Arc::make_mut(card);
                     let old = card.job.replace(job_id.clone());
@@ -2233,7 +2438,7 @@ impl App {
 
     /// Tải tất cả các thẻ đã sẵn sàng và được tick.
     fn download_all(&mut self) {
-        let ready: Vec<(String, String, Option<String>)> = {
+        let ready: Vec<(u64, String, String, Option<String>)> = {
             let Ok(cards) = self.cards.lock() else {
                 return;
             };
@@ -2248,11 +2453,11 @@ impl App {
                             c.job.as_ref().and_then(|id| statuses.get(id).copied()),
                         )
                 })
-                .map(|c| (c.url.clone(), c.title.clone(), c.selected.clone()))
+                .map(|c| (c.uid, c.url.clone(), c.title.clone(), c.selected.clone()))
                 .collect()
         };
-        for (url, title, format_id) in ready {
-            self.start_download(&url, &title, format_id);
+        for (uid, url, title, format_id) in ready {
+            self.start_download_for_card(uid, &url, &title, format_id);
         }
     }
 
@@ -3152,19 +3357,7 @@ impl App {
                     // Chỉ bỏ thẻ lỗi khi đợt lấy mới chắc chắn chạy được:
                     // fetch_urls từ chối lúc đang lấy thì thẻ phải còn nguyên.
                     if self.can_fetch() {
-                        let removed: Vec<Arc<Card>> = self.cards.lock().map(|mut cs| {
-                            let mut removed = Vec::new();
-                            cs.retain(|c| {
-                                if c.url == url {
-                                    removed.push(c.clone());
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            removed
-                        }).unwrap_or_default();
-                        self.purge_cards(removed);
+                        self.remove_cards_with_url(&url);
                         self.fetch_urls(vec![url]);
                     } else {
                         self.notice.set(
@@ -3181,8 +3374,8 @@ impl App {
                         }
                     }
                 }
-                if let Some((url, title, format_id)) = actions.start {
-                    self.start_download(&url, &title, format_id);
+                if let Some((uid, url, title, format_id)) = actions.start {
+                    self.start_download_for_card(uid, &url, &title, format_id);
                 }
                 if let Some(url) = actions.reset {
                     let old = self.cards.lock().ok().and_then(|mut cs| {
@@ -3640,6 +3833,7 @@ impl App {
             .min_size(Vec2::new(150.0, 32.0));
             if ui.add(button).clicked() {
                 actions.start = Some((
+                    card.uid,
                     card.url.clone(),
                     card.title.clone(),
                     card.selected.clone(),
@@ -3733,6 +3927,7 @@ impl App {
                     );
                     if ui.add(pill_button("Thử lại")).clicked() {
                         actions.start = Some((
+                            card.uid,
                             card.url.clone(),
                             card.title.clone(),
                             card.selected.clone(),
@@ -3746,6 +3941,7 @@ impl App {
                         );
                         if ui.add(pill_button("Tải lại")).clicked() {
                             actions.start = Some((
+                                card.uid,
                                 card.url.clone(),
                                 card.title.clone(),
                                 card.selected.clone(),
@@ -3898,8 +4094,10 @@ impl App {
             Some(HistoryAction::SaveAs(path, name)) => self.save_copy(path, &name),
             Some(HistoryAction::Redownload(url)) => {
                 // Chỉ thay thẻ cũ khi đợt lấy mới chắc chắn chạy được.
+                // Xoá mọi thẻ cùng URL, không chỉ thẻ đã saved: thẻ đã
+                // "Tải bản khác" (saved=false) sót lại làm fetch_urls từ chối.
                 if self.can_fetch() {
-                    self.remove_saved_cards(Some(&url));
+                    self.remove_cards_with_url(&url);
                     self.fetch_urls(vec![url]);
                 } else {
                     self.notice.set(
@@ -4344,14 +4542,36 @@ impl App {
             path_line(ui, &self.output_dir, pal);
             ui.horizontal(|ui| {
                 if ui.button("Chọn thư mục…").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new()
-                        .set_directory(&self.output_dir)
-                        .pick_folder()
-                    {
-                        self.output_dir = dir;
-                        self.settings.set_output_dir(self.output_dir.clone());
-                        self.save_settings();
-                        self.manager.set_output_dir(self.output_dir.clone());
+                    // Dialog ở luồng nền; `apply_dialog_results` áp dụng
+                    // thư mục mới trên luồng UI khi có kết quả.
+                    let start = match self.dialogs.lock() {
+                        Ok(mut dialogs) if !dialogs.output_busy => {
+                            dialogs.output_busy = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if start {
+                        let dialogs = Arc::clone(&self.dialogs);
+                        let rt = Arc::clone(&self.rt);
+                        let ctx = self.egui_ctx.clone();
+                        let dir = self.output_dir.clone();
+                        self.rt.spawn(async move {
+                            let picked = rt
+                                .spawn_blocking(move || {
+                                    rfd::FileDialog::new().set_directory(&dir).pick_folder()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Ok(mut slot) = dialogs.lock() {
+                                slot.output_busy = false;
+                                if picked.is_some() {
+                                    slot.output_dir = picked;
+                                }
+                            }
+                            ctx.request_repaint();
+                        });
                     }
                 }
                 if ui.button("Mở thư mục").clicked() {
@@ -4657,10 +4877,14 @@ impl App {
             let edit = path_field(
                 ui,
                 &mut self.settings.cookies_file,
+                "cookies_file",
                 r"C:\Users\ten\cookies.txt",
                 "cookies.txt",
                 &["txt"],
                 pal,
+                &self.dialogs,
+                &self.rt,
+                &self.egui_ctx,
             );
             d.changed |= edit.committed;
             setting_hint(
@@ -4807,6 +5031,8 @@ impl App {
                 self.settings.last_update_check_at = 0;
                 if let Ok(mut t) = self.tools.lock() {
                     t.ytdlp_update = UpdateCheck::Idle;
+                    // Không để mốc của đợt kiểm tra kênh cũ sống lại qua sync.
+                    t.ytdlp_last_check_at = 0;
                 }
                 d.changed = true;
                 d.tools_changed = true;
@@ -4821,10 +5047,14 @@ impl App {
             let edit = path_field(
                 ui,
                 &mut self.settings.ytdlp_path,
+                "ytdlp_path",
                 "yt-dlp.exe",
                 "yt-dlp",
                 EXE_EXT,
                 pal,
+                &self.dialogs,
+                &self.rt,
+                &self.egui_ctx,
             );
             self.track_tool_path(edit, d);
             setting_hint(ui, "Để trống = tự tìm.", pal);
@@ -4848,10 +5078,14 @@ impl App {
             let edit = path_field(
                 ui,
                 &mut self.settings.ffmpeg_path,
+                "ffmpeg_path",
                 "ffmpeg.exe",
                 "ffmpeg",
                 EXE_EXT,
                 pal,
+                &self.dialogs,
+                &self.rt,
+                &self.egui_ctx,
             );
             self.track_tool_path(edit, d);
             setting_hint(ui, "Để trống = tự tìm.", pal);
@@ -4936,6 +5170,8 @@ impl eframe::App for App {
     /// Chạy trước `ui`, kể cả khi cửa sổ đang ẩn — file tải xong lúc thu nhỏ
     /// vẫn được ghi vào danh sách.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_tool_state_to_settings();
+        self.apply_dialog_results();
         self.collect_finished(false);
         self.resume_waiting_downloads();
         // Lượt dán/import treo lúc đang lấy đợt khác: chạy lại ngay khi đợt
@@ -5056,6 +5292,8 @@ impl eframe::App for App {
         for id in &active_ids {
             self.manager.cancel(id);
         }
+        // Kênh đã cài/mốc kiểm tra từ task nền phải vào settings trước khi lưu.
+        self.sync_tool_state_to_settings();
         self.save_settings();
     }
 
@@ -6055,30 +6293,77 @@ fn opt_text_field(
 
 /// Ô nhập đường dẫn kèm nút "Chọn file…".
 ///
-/// `exts` rỗng nghĩa là không lọc theo đuôi file.
+/// `exts` rỗng nghĩa là không lọc theo đuôi file. Dialog chạy ở luồng nền;
+/// kết quả mang `pick_id` của ô này và được tiêu thụ ở lần vẽ sau.
+#[allow(clippy::too_many_arguments)] // nhóm tham số dialog nền đi cùng nhau
 fn path_field(
     ui: &mut egui::Ui,
     value: &mut Option<String>,
+    pick_id: &str,
     hint: &str,
     filter_name: &str,
     exts: &[&str],
     pal: &Palette,
+    dialogs: &Arc<Mutex<DialogSlots>>,
+    rt: &Arc<tokio::runtime::Runtime>,
+    egui_ctx: &egui::Context,
 ) -> PathEdit {
     let mut text = value.clone().unwrap_or_default();
-    let resp = text_field(ui, &mut text, hint, pal);
     let mut edit = PathEdit {
-        changed: resp.changed(),
-        committed: resp.lost_focus(),
+        changed: false,
+        committed: false,
     };
-    if ui.add(pill_button("Chọn file…")).clicked() {
-        let mut dialog = rfd::FileDialog::new();
-        if !exts.is_empty() {
-            dialog = dialog.add_filter(filter_name, exts);
+    if let Ok(mut slot) = dialogs.lock() {
+        if let Some((id, path)) = slot.path_pick.take() {
+            if id == pick_id {
+                text = path.to_string_lossy().to_string();
+                edit.changed = true;
+                edit.committed = true;
+            } else {
+                slot.path_pick = Some((id, path));
+            }
         }
-        if let Some(path) = dialog.pick_file() {
-            text = path.to_string_lossy().to_string();
-            edit.changed = true;
-            edit.committed = true;
+    }
+    let resp = text_field(ui, &mut text, hint, pal);
+    edit.changed |= resp.changed();
+    edit.committed |= resp.lost_focus();
+    if ui.add(pill_button("Chọn file…")).clicked() {
+        let start = match dialogs.lock() {
+            Ok(mut slot) if !slot.path_busy => {
+                slot.path_busy = true;
+                true
+            }
+            _ => false,
+        };
+        if start {
+            let dialogs = Arc::clone(dialogs);
+            let rt = Arc::clone(rt);
+            let ctx = egui_ctx.clone();
+            let pick_id = pick_id.to_string();
+            let filter_name = filter_name.to_string();
+            let exts: Vec<String> = exts.iter().map(|e| e.to_string()).collect();
+            let spawn_rt = Arc::clone(&rt);
+            spawn_rt.spawn(async move {
+                let picked = rt
+                    .spawn_blocking(move || {
+                        let mut dialog = rfd::FileDialog::new();
+                        if !exts.is_empty() {
+                            let refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+                            dialog = dialog.add_filter(&filter_name, &refs);
+                        }
+                        dialog.pick_file()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                if let Ok(mut slot) = dialogs.lock() {
+                    slot.path_busy = false;
+                    if let Some(path) = picked {
+                        slot.path_pick = Some((pick_id, path));
+                    }
+                }
+                ctx.request_repaint();
+            });
         }
     }
     if edit.changed {

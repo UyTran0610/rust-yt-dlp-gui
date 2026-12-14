@@ -46,6 +46,12 @@ pub fn session_tmp_dir() -> PathBuf {
     tmp_dir().join(std::process::id().to_string())
 }
 
+/// Nơi giữ các file đã tải xong nhưng chuyển vào thư mục lưu thất bại.
+/// `clear_dead_sessions` bỏ qua thư mục này để file không bị xoá ở lần mở sau.
+pub fn recovered_dir() -> PathBuf {
+    tmp_dir().join("recovered")
+}
+
 /// Giữ khoá thư mục tạm của phiên này suốt vòng đời app.
 ///
 /// Khi app bị tắt đột ngột, khoá vẫn còn trên đĩa nhưng không ai giữ nữa —
@@ -114,11 +120,20 @@ impl SessionLock {
 }
 
 pub fn clear_dead_sessions() {
-    let Ok(entries) = std::fs::read_dir(tmp_dir()) else {
+    clear_dead_sessions_in(&tmp_dir());
+}
+
+fn clear_dead_sessions_in(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        // Thư mục recovered giữ file tải xong chờ người dùng tìm lại:
+        // không được dọn như phiên đã chết.
+        if path.file_name().is_some_and(|n| n == "recovered") {
+            continue;
+        }
         if !path.is_dir() || SessionLock::is_alive(&path) {
             continue;
         }
@@ -445,6 +460,25 @@ mod tests {
             "thu muc cua phien khac phai con nguyen"
         );
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn clear_dead_sessions_keeps_recovered_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-dead-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("recovered")).unwrap();
+        std::fs::write(root.join("recovered/keep.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("dead-session/job")).unwrap();
+        std::fs::write(root.join("dead-session/job/x.part"), b"x").unwrap();
+
+        clear_dead_sessions_in(&root);
+
+        assert!(root.join("recovered/keep.mp4").is_file());
+        assert!(!root.join("dead-session").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
