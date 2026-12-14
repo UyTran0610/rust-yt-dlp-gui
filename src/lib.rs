@@ -13,4 +13,5 @@ pub mod selftest;
 pub mod settings;
 pub mod tools;
 pub mod urls;
+pub mod window;
 pub mod ytdlp;

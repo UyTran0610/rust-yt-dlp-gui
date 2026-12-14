@@ -24,7 +24,7 @@ use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
     SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
 };
-use crate::{clipboard, ffmpeg, info, jsruntime, paths, ytdlp};
+use crate::{clipboard, ffmpeg, info, jsruntime, paths, window, ytdlp};
 
 const SIZE_SECONDARY: f32 = 12.5;
 /// Kích thước ảnh thumbnail trên thẻ video.
@@ -742,6 +742,7 @@ impl App {
             .set_zoom_factor(app.settings.ui_scale.zoom_factor());
         app.apply_download_options();
         app.resolve_tools();
+        window::setup(cc);
         app
     }
 
@@ -776,10 +777,11 @@ impl App {
     ///
     /// egui chỉ gửi một lần, ở khung hình đầu tiên khi cửa sổ còn ẩn: trên
     /// Windows thanh tiêu đề có thể vẫn sáng dù app đang ở nền tối. Gửi lại
-    /// khi cửa sổ đã hiện, và mỗi lần cửa sổ được focus lại (Windows có thể trả
-    /// thanh tiêu đề về màu hệ thống khi cài đặt hệ thống thay đổi).
+    /// khi cửa sổ đã hiện, mỗi lần cửa sổ được focus lại, và ngay khi Windows
+    /// đổi cài đặt hệ thống (xem `window::take_theme_reset`), kể cả lúc cửa sổ
+    /// đang được focus.
     ///
-    /// Chỉ gửi khi focus đã được biết (`Some`): lúc khởi động chưa có sự kiện
+    /// Đường focus chỉ gửi khi focus đã được biết (`Some`): lúc khởi động chưa có sự kiện
     /// Focused nên egui báo `None`; mặc định coi như đã focus sẽ gửi lệnh lúc
     /// cửa sổ còn chưa active và mất lượt khi focus thật đến.
     fn sync_title_bar(&mut self, ctx: &egui::Context) {
@@ -787,17 +789,18 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let Some(focused) = ctx.input(|i| i.viewport().focused) else {
-            return;
-        };
-        if title_bar_theme_due(Some(focused), self.title_bar_focused) {
+        let focused = ctx.input(|i| i.viewport().focused);
+        let reset = window::take_theme_reset();
+        if reset || title_bar_theme_due(focused, self.title_bar_focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme {
                 ThemeMode::Light => egui::SystemTheme::Light,
                 ThemeMode::Dark => egui::SystemTheme::Dark,
                 ThemeMode::System => egui::SystemTheme::SystemDefault,
             }));
         }
-        self.title_bar_focused = focused;
+        if let Some(focused) = focused {
+            self.title_bar_focused = focused;
+        }
     }
 
     fn set_reduce_motion(&mut self, reduce: bool, ctx: egui::Context) {
@@ -1685,15 +1688,22 @@ impl App {
     /// Ghi lịch sử job vừa xong trước: quên job là mất cơ hội ghi bản ghi.
     fn remove_card(&mut self, uid: u64) {
         self.collect_finished(true);
-        let removed = {
+        let (removed, fetch_orphaned) = {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
             let Some(pos) = cards.iter().position(|c| c.uid == uid) else {
                 return;
             };
-            cards.remove(pos)
+            let removed = cards.remove(pos);
+            let orphaned = removed_last_loading_card(&removed, &cards);
+            (removed, orphaned)
         };
+        // Không còn thẻ nào chờ thông tin: dừng đợt lấy, nếu không nút "Đang
+        // lấy…" và dòng "Đang lấy thông tin…" còn treo tới khi yt-dlp chạy xong.
+        if fetch_orphaned {
+            self.fetch_cancel.store(true, Ordering::Relaxed);
+        }
         self.card_heights.remove(&removed.uid);
         self.drop_thumbnail(&removed.thumbnail);
         if let Some(id) = removed.job.clone() {
@@ -6202,6 +6212,13 @@ where
     out
 }
 
+/// Thẻ vừa xoá có phải thẻ "đang lấy thông tin" cuối cùng không. Chỉ xét khi
+/// chính nó đang chờ: xoá thẻ đã sẵn sàng không được huỷ đợt làm mới codec
+/// (đợt đó cũng dùng cờ `fetching` nhưng không có thẻ `Loading`).
+fn removed_last_loading_card(removed: &Card, rest: &[Arc<Card>]) -> bool {
+    removed.state == CardState::Loading && !rest.iter().any(|c| c.state == CardState::Loading)
+}
+
 /// Lượt lấy thông tin treo (dán/import lúc đợt khác đang chạy) chỉ được
 /// khởi chạy lại khi đợt hiện tại đã xong — không mất trigger, không chồng đợt.
 fn pending_fetch_due(pending: bool, fetching: bool) -> bool {
@@ -7341,6 +7358,20 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "huỷ phải cắt task treo ngay, không chờ nó xong"
         );
+    }
+
+    #[test]
+    fn fetch_is_cancelled_only_with_the_last_loading_card() {
+        let loading = Card::new("https://a.com/1".into());
+        let mut ready = Card::new("https://a.com/2".into());
+        ready.state = CardState::Ready;
+        let other = Arc::new(Card::new("https://a.com/3".into()));
+
+        assert!(removed_last_loading_card(&loading, &[]));
+        assert!(removed_last_loading_card(&loading, &[Arc::new(ready.clone())]));
+        assert!(!removed_last_loading_card(&loading, &[other]));
+        // Đang làm mới codec: xoá thẻ sẵn sàng không được huỷ đợt đó.
+        assert!(!removed_last_loading_card(&ready, &[]));
     }
 
     #[test]

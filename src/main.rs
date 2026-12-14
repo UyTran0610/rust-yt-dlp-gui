@@ -47,6 +47,8 @@ fn main() -> eframe::Result {
             .with_icon(app_icon())
             .with_inner_size([980.0, 720.0])
             .with_min_inner_size([700.0, 520.0]),
+        // Vị trí cuối cùng do `window::setup` chỉnh theo vùng làm việc.
+        centered: true,
         ..Default::default()
     };
 
