@@ -189,29 +189,29 @@ pub async fn install_deno(
 
     let (url, size, digest) = deno_asset().await?;
 
-    let zip_path = paths::tools_dir().join("deno-build.zip");
     // Trần cao hơn dung lượng GitHub báo một chút, như đường yt-dlp.
     let max_bytes = if size > 0 {
         size + size / 10
     } else {
         200 * 1024 * 1024
     };
-    crate::ytdlp::download_file(
-        &url,
-        &zip_path,
-        max_bytes,
-        std::time::Duration::from_secs(600),
-        progress,
-    )
-    .await
-    .context("Tải bản dựng Deno thất bại")?;
 
     let target = managed_deno_path();
     let wanted = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "deno".into());
-    let tmp_target = crate::ytdlp::verify_and_extract_exe(&zip_path, &digest, &wanted).await?;
+    let tmp_target = crate::ytdlp::download_verify_extract(
+        &url,
+        &digest,
+        "deno-build.zip",
+        &wanted,
+        max_bytes,
+        std::time::Duration::from_secs(600),
+        progress,
+    )
+    .await
+    .context("Tải bản dựng Deno thất bại")?;
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
     let ver = match version(&tmp_target).await {

@@ -502,6 +502,9 @@ pub struct App {
     tool_path_dirty: bool,
     /// Đã tự mở nhóm "Công cụ & cập nhật" khi thiếu công cụ (chỉ mở một lần).
     tools_auto_opened: bool,
+    /// Cần dò lại công cụ: đặt khi một đợt dò chạm đúng lúc đang cài một
+    /// công cụ và phải dừng — `logic` chạy lại khi mọi công cụ hết Working.
+    pending_tool_resolve: Arc<AtomicBool>,
     /// Giữ khoá thư mục tạm của phiên này — bản app khác sẽ không xoá file
     /// đang tải của mình.
     _session_lock: Option<paths::SessionLock>,
@@ -677,6 +680,9 @@ impl App {
 
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
+            // Client này chỉ tải thumbnail: tự đi từng bước chuyển hướng để
+            // kiểm tra đích (chặn URL ngoài trỏ vào mạng riêng/local).
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -700,6 +706,7 @@ impl App {
             thumbs: Arc::new(Mutex::new(ThumbCacheInner::default())),
             manager,
             show_settings: false,
+            pending_tool_resolve: Arc::new(AtomicBool::new(false)),
             fetching: Arc::new(AtomicBool::new(false)),
             fetch_cancel: Arc::new(AtomicBool::new(false)),
             notice,
@@ -863,6 +870,7 @@ impl App {
         {
             let auto_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
             let tools = Arc::clone(&self.tools);
+            let pending_resolve = Arc::clone(&self.pending_tool_resolve);
             let manager = Arc::clone(&self.manager);
             let custom = Settings::tool_path(&self.settings.ffmpeg_path);
             let gen = {
@@ -902,8 +910,11 @@ impl App {
                         return;
                     }
                     // Đang cài dở (dò lại do đổi cài đặt): không đè trạng thái,
-                    // nếu không sẽ có hai đợt cài cùng ghi một file.
+                    // nếu không sẽ có hai đợt cài cùng ghi một file. Đánh dấu
+                    // để `logic` dò lại khi cài xong, kẻo lựa chọn mới bị
+                    // trạng thái của đợt cài cũ ghi đè mất.
                     if matches!(t.ffmpeg_status, ToolStatus::Working(_, _)) {
+                        pending_resolve.store(true, Ordering::Relaxed);
                         return;
                     }
                     // Đường dẫn riêng chưa kiểm tra: Missing (panel hiện nút
@@ -930,6 +941,7 @@ impl App {
 
         // --- yt-dlp: đường dẫn trong cài đặt → bản app quản lý → PATH → tải mới ---
         let tools = Arc::clone(&self.tools);
+        let pending_resolve = Arc::clone(&self.pending_tool_resolve);
         let manager = Arc::clone(&self.manager);
         let custom_ytdlp = Settings::tool_path(&self.settings.ytdlp_path);
         let channel = self.settings.update_channel;
@@ -969,8 +981,10 @@ impl App {
                     if let Ok(mut t) = tools.lock() {
                         // Đang cài dở (đổi kênh cập nhật giữa chừng): không đè
                         // Working thành Ready, nếu không đợt cài thứ hai sẽ
-                        // ghi cùng file `.new` và hỏng file.
+                        // ghi cùng file `.new` và hỏng file. Đánh dấu để dò
+                        // lại khi cài xong (xem nhánh ffmpeg).
                         if matches!(t.ytdlp_status, ToolStatus::Working(_, _)) {
+                            pending_resolve.store(true, Ordering::Relaxed);
                             return;
                         }
                         t.ytdlp_path = Some(path);
@@ -1050,6 +1064,7 @@ impl App {
         // Dò PATH có thể chạm ổ mạng đã chết và treo luồng UI vài giây — chạy
         // ở blocking pool, xong mới cập nhật trạng thái và đọc phiên bản.
         let choice = self.settings.js_runtime;
+        let pending_resolve = Arc::clone(&self.pending_tool_resolve);
         let tools = Arc::clone(&self.tools);
         let rt = Arc::clone(&self.rt);
         let ctx = self.egui_ctx.clone();
@@ -1060,8 +1075,10 @@ impl App {
                 .unwrap_or(None);
             {
                 let Ok(mut t) = tools.lock() else { return };
-                // Đang cài Deno: không đè Working thành Unknown.
+                // Đang cài Deno: không đè Working thành Unknown. Đánh dấu
+                // để dò lại khi cài xong (xem `resolve_tools`).
                 if matches!(t.js_status, ToolStatus::Working(_, _)) {
+                    pending_resolve.store(true, Ordering::Relaxed);
                     return;
                 }
                 t.js_path = found.as_ref().map(|r| r.path.clone());
@@ -1193,44 +1210,20 @@ impl App {
                 let Ok(mut t) = tools.lock() else {
                     return;
                 };
-                match tool {
-                    Tool::Ytdlp => {
-                        if t.ytdlp_gen != gen
-                            || matches!(t.ytdlp_status, ToolStatus::Working(_, _))
-                        {
-                            return;
-                        }
-                        t.ytdlp_path = Some(path);
-                        match result {
-                            Ok(v) => {
-                                t.ytdlp_version = Some(v);
-                                t.ytdlp_status = ToolStatus::Ready;
-                            }
-                            Err(e) => {
-                                t.ytdlp_version = None;
-                                t.ytdlp_status = ToolStatus::Failed(e.to_string());
-                            }
-                        }
+                let parts = tool_parts(&mut t, tool);
+                if *parts.gen != gen || matches!(&*parts.status, ToolStatus::Working(_, _)) {
+                    return;
+                }
+                *parts.path = Some(path);
+                match result {
+                    Ok(v) => {
+                        *parts.version = Some(v);
+                        *parts.status = ToolStatus::Ready;
                     }
-                    Tool::Ffmpeg => {
-                        if t.ffmpeg_gen != gen
-                            || matches!(t.ffmpeg_status, ToolStatus::Working(_, _))
-                        {
-                            return;
-                        }
-                        t.ffmpeg_path = Some(path);
-                        match result {
-                            Ok(v) => {
-                                t.ffmpeg_version = Some(v);
-                                t.ffmpeg_status = ToolStatus::Ready;
-                            }
-                            Err(e) => {
-                                t.ffmpeg_version = None;
-                                t.ffmpeg_status = ToolStatus::Failed(e.to_string());
-                            }
-                        }
+                    Err(e) => {
+                        *parts.version = None;
+                        *parts.status = ToolStatus::Failed(e.to_string());
                     }
-                    Tool::Js => {}
                 }
             }
             sync_manager_tools(&tools, &manager);
@@ -1721,10 +1714,27 @@ impl App {
         self.prune_waiting();
     }
 
+    /// yt-dlp đang trỏ đường dẫn riêng nhưng chưa chạy thử lần nào trong
+    /// phiên này — không dùng cho tới khi người dùng bấm “Kiểm tra đường dẫn”.
+    fn ytdlp_custom_unprobed(&self) -> bool {
+        let has_custom =
+            has_custom_tool_path(Tool::Ytdlp, &self.settings.ytdlp_path, &None);
+        if !has_custom {
+            return false;
+        }
+        let version = self
+            .tools
+            .lock()
+            .ok()
+            .and_then(|t| t.ytdlp_version.clone());
+        custom_tool_unprobed(true, version.as_deref())
+    }
+
     /// Đợt lấy thông tin mới có bắt đầu được ngay không — kiểm tra trước khi
     /// xoá thẻ cũ để retry/redownload không làm mất thẻ khi `fetch_urls` từ chối.
     fn can_fetch(&self) -> bool {
         !self.fetching.load(Ordering::Relaxed)
+            && !self.ytdlp_custom_unprobed()
             && self
                 .tools
                 .lock()
@@ -1760,6 +1770,14 @@ impl App {
             return;
         };
 
+        if self.ytdlp_custom_unprobed() {
+            self.notice.set(
+                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                true,
+            );
+            return;
+        }
+
         // Xoá thông báo cũ (trước đây lỗi cũ đọng lại mãi sau khi lấy thành công).
         self.notice.clear();
 
@@ -1778,24 +1796,27 @@ impl App {
             self.notice.set("Những URL này đã có trong danh sách", false);
             return;
         }
-        let skipped_urls = pending.len().saturating_sub(MAX_PENDING_URLS);
+        let mut skipped_urls = pending.len().saturating_sub(MAX_PENDING_URLS);
         pending.truncate(MAX_PENDING_URLS);
 
         // Tạo thẻ ngay để người dùng thấy trạng thái "Đang lấy thông tin…".
         let playlist_mode = self.settings.playlist_mode;
-        let mut dropped_saved: Vec<Arc<Card>> = Vec::new();
+        let dropped_saved: Vec<Arc<Card>>;
         {
             let Ok(mut cards) = self.cards.lock() else {
                 return;
             };
             // Vượt trần tổng thẻ: dọn thẻ đã tải xong cũ nhất (lịch sử đã giữ
-            // bản ghi) để danh sách không phình theo từng đợt lấy thông tin.
-            while cards.len() + pending.len() > MAX_TOTAL_CARDS {
-                let Some(pos) = cards.iter().position(|c| c.saved) else {
-                    break;
-                };
-                dropped_saved.push(cards.remove(pos));
-            }
+            // bản ghi), rồi thẻ không còn phiên tải đang chạy. Thẻ đang tải
+            // được giữ; phần đợt mới vượt trần thì cắt và tính vào bỏ qua.
+            let ids: Vec<String> = cards.iter().filter_map(|c| c.job.clone()).collect();
+            let statuses = self.manager.statuses(&ids);
+            dropped_saved =
+                drop_to_card_cap(&mut cards, pending.len(), MAX_TOTAL_CARDS, &statuses);
+            let excess = (cards.len() + pending.len()).saturating_sub(MAX_TOTAL_CARDS);
+            let cut = excess.min(pending.len());
+            pending.truncate(pending.len() - cut);
+            skipped_urls += cut;
             for url in &pending {
                 let mut card = Card::new(url.clone());
                 card.offer_playlist = should_offer_playlist(url, playlist_mode);
@@ -1803,6 +1824,14 @@ impl App {
             }
         }
         self.purge_cards(dropped_saved);
+        if pending.is_empty() {
+            // Mọi thẻ hiện có đều đang chạy và đã chạm trần: không tạo thêm.
+            self.notice.set(
+                "Danh sách đã đầy và các thẻ đang tải vẫn chưa xong. Đợi tải xong rồi lấy tiếp",
+                false,
+            );
+            return;
+        }
         self.spawn_fetch(ytdlp, pending, playlist_mode, skipped_urls);
     }
 
@@ -1816,6 +1845,13 @@ impl App {
             self.notice.set("yt-dlp chưa sẵn sàng. Thử lại sau giây lát", true);
             return;
         };
+        if self.ytdlp_custom_unprobed() {
+            self.notice.set(
+                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                true,
+            );
+            return;
+        }
         // Thay thẻ ngay tại chỗ để danh sách playlist hiện đúng vị trí cũ.
         let old = {
             let Ok(mut cards) = self.cards.lock() else {
@@ -2152,6 +2188,13 @@ impl App {
         format_id: Option<String>,
         mode: FormatMode,
     ) {
+        if self.ytdlp_custom_unprobed() {
+            self.notice.set(
+                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                true,
+            );
+            return;
+        }
         // Thiếu ffmpeg: để tải xong mới lỗi thì file tạm bị xoá, tốn băng
         // thông. Xếp hàng chờ, banner phía trên mời cài ngay.
         if self.needs_ffmpeg(mode) && !self.ffmpeg_available() {
@@ -4914,6 +4957,28 @@ impl eframe::App for App {
         {
             ctx.request_repaint_after(REPAINT_INTERVAL);
         }
+        // Đợt dò công cụ chạm lúc đang cài phải dừng: dò lại khi mọi công cụ
+        // hết Working để lựa chọn mới (đường dẫn/kênh) không bị đợt cài cũ
+        // ghi đè. Đang cài thì hẹn khung hình sau (tiến trình tải vẫn repaint).
+        if self.pending_tool_resolve.load(Ordering::Relaxed) {
+            let any_working = match self.tools.lock() {
+                Ok(t) => Some(
+                    matches!(t.ytdlp_status, ToolStatus::Working(_, _))
+                        || matches!(t.ffmpeg_status, ToolStatus::Working(_, _))
+                        || matches!(t.js_status, ToolStatus::Working(_, _)),
+                ),
+                Err(_) => None,
+            };
+            match any_working {
+                Some(false) => {
+                    self.pending_tool_resolve.store(false, Ordering::Relaxed);
+                    self.resolve_tools();
+                }
+                Some(true) => ctx.request_repaint_after(REPAINT_INTERVAL),
+                // Khoá hỏng (panic ở nơi khác): bỏ cờ thay vì lặp mỗi khung.
+                None => self.pending_tool_resolve.store(false, Ordering::Relaxed),
+            }
+        }
         // Yêu cầu refresh codec còn chờ từ lúc đang lấy thông tin: đợt cũ
         // xong mới khởi chạy, ngay trên luồng UI nên không đua với đợt mới.
         if !self.fetching.load(Ordering::Relaxed) {
@@ -6335,6 +6400,82 @@ fn thumb_retry_due(
 /// Kết quả `is_file` còn hạn trong cache: `Some` khi còn trong TTL, `None`
 /// khi chưa có/hết hạn — nơi gọi kiểm tra lại ở nền thay vì chạm đĩa ngay
 /// trên luồng UI.
+/// Địa chỉ IP thuộc mạng riêng/local — thumbnail từ nguồn ngoài không được
+/// trỏ vào đây (LAN của người dùng) dù là IP literal hay tên tự phân giải.
+fn ip_is_private(ip: &std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Host của URL thumbnail có được phép tải không: chặn IP riêng/local dạng
+/// literal và các tên local (`localhost`, `*.local`). Tên miền công khai
+/// còn phải qua kiểm tra DNS ở `thumbnail_url_allowed`.
+fn thumbnail_host_allowed(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if bare.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return !ip_is_private(&ip);
+    }
+    !(bare == "localhost" || bare.ends_with(".localhost") || bare.ends_with(".local"))
+}
+
+/// URL thumbnail có được tải không: chỉ http/https, host không thuộc mạng
+/// riêng/local, và mọi địa chỉ DNS của host đều là địa chỉ công khai.
+async fn thumbnail_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !thumbnail_host_allowed(host) {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let result = match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => {
+            let mut any = false;
+            for addr in addrs {
+                any = true;
+                if ip_is_private(&addr.ip()) {
+                    return false;
+                }
+            }
+            any
+        }
+        Err(_) => false,
+    };
+    result
+}
+
 fn cached_file_exists(
     cache: &HashMap<PathBuf, (bool, std::time::Instant)>,
     path: &Path,
@@ -6405,8 +6546,42 @@ async fn cache_thumbnail(
     if thumbs.lock().map(|t| t.contains_key(&url)).unwrap_or(false) {
         return true;
     }
-    let Ok(mut resp) = client.get(&url).send().await else {
-        return false;
+    // URL thumbnail do trang ngoài cấp và được tải tự động khi vẽ thẻ:
+    // không để nó trỏ vào mạng riêng/local của người dùng, kể cả qua
+    // chuyển hướng — tự đi từng bước chuyển hướng và kiểm tra mỗi đích.
+    let mut current_url = url.clone();
+    let mut hops = 0usize;
+    let mut resp = loop {
+        if !thumbnail_url_allowed(&current_url).await {
+            return false;
+        }
+        let r = match client.get(&current_url).send().await {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        if !r.status().is_redirection() {
+            break r;
+        }
+        // Quá 5 bước chuyển hướng thì bỏ qua như một URL hỏng.
+        hops += 1;
+        if hops > 5 {
+            return false;
+        }
+        let Some(location) = r
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+        else {
+            return false;
+        };
+        let Ok(base) = reqwest::Url::parse(&current_url) else {
+            return false;
+        };
+        let Ok(next) = base.join(&location) else {
+            return false;
+        };
+        current_url = next.to_string();
     };
     if !resp.status().is_success() {
         return false;
@@ -6447,6 +6622,44 @@ async fn cache_thumbnail(
         ctx.request_repaint();
     }
     true
+}
+
+/// Đường dẫn công cụ riêng đã có file nhưng chưa được chạy thử (chưa có
+/// phiên bản) — không dùng cho tới khi người dùng bấm “Kiểm tra đường dẫn”.
+fn custom_tool_unprobed(has_custom: bool, version: Option<&str>) -> bool {
+    has_custom && version.is_none()
+}
+
+/// Bỏ bớt thẻ cũ để tổng số thẻ (hiện có + đợt mới) không vượt trần: ưu tiên
+/// thẻ đã tải xong (đã vào lịch sử), rồi thẻ không còn phiên tải đang chạy.
+/// Trả về các thẻ đã bỏ; thẻ đang chạy được giữ nguyên.
+fn drop_to_card_cap(
+    cards: &mut Vec<Arc<Card>>,
+    pending_len: usize,
+    cap: usize,
+    statuses: &HashMap<String, JobStatus>,
+) -> Vec<Arc<Card>> {
+    fn is_active(card: &Card, statuses: &HashMap<String, JobStatus>) -> bool {
+        match &card.job {
+            Some(id) => matches!(
+                statuses.get(id),
+                Some(JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging)
+            ),
+            None => false,
+        }
+    }
+    let mut dropped = Vec::new();
+    while cards.len() + pending_len > cap {
+        let pos = cards
+            .iter()
+            .position(|c| c.saved)
+            .or_else(|| cards.iter().position(|c| !is_active(c, statuses)));
+        match pos {
+            Some(pos) => dropped.push(cards.remove(pos)),
+            None => break,
+        }
+    }
+    dropped
 }
 
 /// Thẻ có được làm mới định dạng sau khi đổi codec không: chưa tải, đã lưu,
@@ -7443,5 +7656,82 @@ mod tests {
             None
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn cap_test_card(url: &str, saved: bool, job: Option<&str>) -> Arc<Card> {
+        let mut card = Card::new(url.to_string());
+        card.saved = saved;
+        card.job = job.map(str::to_string);
+        Arc::new(card)
+    }
+
+    #[test]
+    fn drop_to_card_cap_drops_saved_then_idle_but_keeps_active() {
+        let mut statuses: HashMap<String, JobStatus> = HashMap::new();
+        statuses.insert("run".to_string(), JobStatus::Downloading);
+        statuses.insert("done".to_string(), JobStatus::Done);
+        let mut cards = vec![
+            cap_test_card("active", false, Some("run")),
+            cap_test_card("saved", true, Some("done")),
+            cap_test_card("ready", false, None),
+        ];
+        // Tổng 4 > trần 2: bỏ thẻ saved trước, rồi thẻ sẵn sàng không-job.
+        let dropped = drop_to_card_cap(&mut cards, 1, 2, &statuses);
+        let dropped_urls: Vec<&str> = dropped.iter().map(|c| c.url.as_str()).collect();
+        assert_eq!(dropped_urls, ["saved", "ready"]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].url, "active");
+    }
+
+    #[test]
+    fn drop_to_card_cap_keeps_all_active_cards() {
+        let mut statuses: HashMap<String, JobStatus> = HashMap::new();
+        statuses.insert("a".to_string(), JobStatus::Downloading);
+        statuses.insert("b".to_string(), JobStatus::Queued);
+        let mut cards = vec![
+            cap_test_card("a", false, Some("a")),
+            cap_test_card("b", false, Some("b")),
+        ];
+        let dropped = drop_to_card_cap(&mut cards, 1, 2, &statuses);
+        assert!(dropped.is_empty());
+        assert_eq!(cards.len(), 2);
+    }
+
+    #[test]
+    fn thumbnail_host_rejects_private_and_local_hosts() {
+        for host in [
+            "127.0.0.1",
+            "192.168.1.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "localhost",
+            "foo.localhost",
+            "printer.local",
+            "",
+        ] {
+            assert!(!thumbnail_host_allowed(host), "{host}");
+        }
+        assert!(thumbnail_host_allowed("8.8.8.8"));
+        assert!(thumbnail_host_allowed("172.32.0.1"));
+        assert!(thumbnail_host_allowed("i.ytimg.com"));
+    }
+
+    #[tokio::test]
+    async fn thumbnail_url_rejects_local_targets() {
+        assert!(!thumbnail_url_allowed("http://127.0.0.1/x.jpg").await);
+        assert!(!thumbnail_url_allowed("http://192.168.1.10/x.jpg").await);
+        assert!(!thumbnail_url_allowed("http://localhost/x.jpg").await);
+        assert!(!thumbnail_url_allowed("file:///etc/passwd").await);
+        assert!(thumbnail_url_allowed("https://8.8.8.8/x.jpg").await);
+    }
+
+    #[test]
+    fn custom_ytdlp_is_unprobed_until_version_known() {
+        assert!(custom_tool_unprobed(true, None));
+        assert!(!custom_tool_unprobed(true, Some("2026.01.01")));
+        assert!(!custom_tool_unprobed(false, None));
     }
 }

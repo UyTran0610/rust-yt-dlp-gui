@@ -82,6 +82,7 @@ pub struct ToolParts<'a> {
     pub version: &'a mut Option<String>,
     pub status: &'a mut ToolStatus,
     pub update: &'a mut UpdateCheck,
+    pub gen: &'a mut u64,
 }
 
 pub fn tool_parts<'a>(state: &'a mut ToolState, tool: Tool) -> ToolParts<'a> {
@@ -91,14 +92,18 @@ pub fn tool_parts<'a>(state: &'a mut ToolState, tool: Tool) -> ToolParts<'a> {
             version: &mut state.ytdlp_version,
             status: &mut state.ytdlp_status,
             update: &mut state.ytdlp_update,
+            gen: &mut state.ytdlp_gen,
         },
         Tool::Ffmpeg => ToolParts {
             path: &mut state.ffmpeg_path,
             version: &mut state.ffmpeg_version,
             status: &mut state.ffmpeg_status,
             update: &mut state.ffmpeg_update,
+            gen: &mut state.ffmpeg_gen,
         },
         Tool::Js => ToolParts {
+            // JS runtime chưa có thế hệ dò riêng; trường này không dùng cho Js.
+            gen: &mut state.js_gen,
             path: &mut state.js_path,
             version: &mut state.js_version,
             status: &mut state.js_status,
@@ -170,6 +175,7 @@ pub struct ToolState {
     pub js_version: Option<String>,
     pub js_status: ToolStatus,
     pub js_update: UpdateCheck,
+    pub js_gen: u64,
 }
 
 impl Default for ToolState {
@@ -190,6 +196,7 @@ impl Default for ToolState {
             js_version: None,
             js_status: ToolStatus::Unknown,
             js_update: UpdateCheck::Idle,
+            js_gen: 0,
         }
     }
 }

@@ -239,18 +239,18 @@ async fn download_and_install(
     max_bytes: u64,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<()> {
-    let zip_path = paths::tools_dir().join("ffmpeg-build.zip");
-    crate::ytdlp::download_file(
+    let target = managed_path();
+    let tmp_target = crate::ytdlp::download_verify_extract(
         url,
-        &zip_path,
+        digest,
+        "ffmpeg-build.zip",
+        binary_name(),
         max_bytes,
         std::time::Duration::from_secs(900),
         progress,
     )
     .await
     .with_context(|| format!("Tải bản dựng ffmpeg từ {url} thất bại"))?;
-    let target = managed_path();
-    let tmp_target = crate::ytdlp::verify_and_extract_exe(&zip_path, digest, binary_name()).await?;
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
     if let Err(e) = version(&tmp_target).await {
         let _ = std::fs::remove_file(&tmp_target);

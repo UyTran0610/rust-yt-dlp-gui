@@ -60,6 +60,13 @@ pub fn kill_tree(pid: u32) {
 /// Guard: drop (kể cả huỷ future bằng `abort`) thì giết cây tiến trình.
 /// Gọi `disarm` sau khi tiến trình đã thoát bình thường để không giết nhầm
 /// pid có thể đã được hệ điều hành dùng lại.
+/// Bản bất đồng bộ của `kill_tree`: `kill_tree` chờ `taskkill` xong bằng
+/// lệnh đồng bộ, gọi thẳng trong future sẽ chặn một worker của Tokio tới
+/// khi `taskkill` thoát — chạy ở blocking pool thay thế.
+pub async fn kill_tree_async(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || kill_tree(pid)).await;
+}
+
 pub struct KillTreeOnDrop {
     pid: Option<u32>,
 }
@@ -77,7 +84,9 @@ impl KillTreeOnDrop {
 impl Drop for KillTreeOnDrop {
     fn drop(&mut self) {
         if let Some(pid) = self.pid.take() {
-            kill_tree(pid);
+            // Drop có thể chạy trên worker của Tokio (future bị huỷ): giết
+            // ở luồng riêng để không chặn worker chờ `taskkill` xong.
+            let _ = std::thread::spawn(move || kill_tree(pid));
         }
     }
 }

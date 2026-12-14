@@ -39,8 +39,28 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           # Cargo.toml cho metadata exe (build.rs), build-release.ps1 cho tên file zip.
+          # Đọc phiên bản hiện tại từ Cargo.toml và thay đúng chuỗi đó —
+          # hardcode '0.1.0' chỉ đúng ở lần tăng phiên bản đầu tiên.
+          $current = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if (-not $current) { throw "Không đọc được version trong Cargo.toml" }
+          $old = [regex]::Escape($current)
           'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi', 'README.md' | ForEach-Object {
-            (Get-Content $_ -Raw) -replace '0\.1\.0', $env:VERSION | Set-Content $_ -NoNewline
+            (Get-Content $_ -Raw) -replace $old, $env:VERSION | Set-Content $_ -NoNewline
+          }
+          cargo update --workspace
+          if ($LASTEXITCODE -ne 0) { throw 'cargo update thất bại' }
+          # Commit ngay: tag release phải trỏ vào commit đã mang số phiên
+          # bản mới, không phải commit gốc trước khi bump.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock build-release.ps1 build-installer.ps1 installer/installer.nsi README.md
+          if (git status --porcelain) {
+            git commit -m "release: v$env:VERSION"
+            if ($env:GITHUB_REF_TYPE -ne "branch") {
+              throw "Chỉ chạy release workflow từ một nhánh (hiện tại: $env:GITHUB_REF_TYPE $env:GITHUB_REF_NAME)"
+            }
+            git push origin "HEAD:refs/heads/$env:GITHUB_REF_NAME"
+            if ($LASTEXITCODE -ne 0) { throw 'git push thất bại' }
           }
 
       - name: Kiểm tra tự động
@@ -61,4 +81,5 @@ jobs:
           RELEASE_NOTE: ${{ inputs.release_note }}
         run: |
           $body = $env:RELEASE_NOTE -replace '\\n', "`n"
-          gh release create "v$env:VERSION" "dist/RustYtDlpGui-$env:VERSION-win64.zip" --target "$env:GITHUB_SHA" --title "v$env:VERSION" --notes "$body"
+          $target = (git rev-parse HEAD).Trim()
+          gh release create "v$env:VERSION" "dist/RustYtDlpGui-$env:VERSION-win64.zip" --target "$target" --title "v$env:VERSION" --notes "$body"

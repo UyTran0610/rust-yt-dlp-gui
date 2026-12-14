@@ -27,6 +27,26 @@ pub(crate) fn process_slots() -> &'static Arc<tokio::sync::Semaphore> {
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_TOTAL_SUBPROCESSES)))
 }
 
+/// Chờ một ô tiến trình, nhưng bỏ cuộc ngay khi job bị huỷ — nếu không
+/// job đã huỷ vẫn giữ chỗ trong hàng đợi chờ tới 120 giây (probe timeout).
+async fn acquire_slot(
+    sem: Arc<tokio::sync::Semaphore>,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    // Ghim một future acquire duy nhất và chỉ ngắt nhịp để kiểm tra huỷ:
+    // huỷ-rồi-xếp-hàng-lại mỗi nhịp sẽ mất vị trí FIFO trong semaphore.
+    let mut acquire = Box::pin(sem.acquire_owned());
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            res = &mut acquire => return res.ok(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+        }
+    }
+}
+
 /// yt-dlp hỗ trợ cờ `--js-runtimes` từ bản này trở đi.
 pub const JS_RUNTIMES_MIN_VERSION: &str = "2025.11.12";
 
@@ -799,15 +819,23 @@ async fn run_job(
     options: Settings,
 ) {
     // Giữ permit suốt phiên tải: probe metadata dùng chung ngân sách này.
-    let _permit = match process_slots().clone().acquire_owned().await {
-        Ok(p) => p,
-        Err(_) => {
+    // Đã huỷ lúc đang chờ ô thì dừng ngay, không giữ chỗ trong hàng đợi.
+    let cancelled = ctx.clone();
+    let job_id = id.clone();
+    let Some(_permit) = acquire_slot(process_slots().clone(), move || {
+        cancelled.is_cancelled(&job_id)
+    })
+    .await
+    else {
+        if ctx.is_cancelled(&id) {
+            ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+        } else {
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
                 j.error = Some("Không dành được ô chạy tiến trình".into());
             });
-            return;
         }
+        return;
     };
     let tmp_dir = paths::session_tmp_dir().join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
@@ -897,7 +925,7 @@ async fn run_job(
             .and_then(|mut map| map.remove(&id));
         if let Some(child) = taken {
             if let Some(pid) = child.id() {
-                crate::proc::kill_tree(pid);
+                crate::proc::kill_tree_async(pid).await;
             }
             drop(child);
         }
@@ -961,7 +989,7 @@ async fn run_job(
                             .ok()
                             .and_then(|map| map.get(&id).and_then(|c| c.id()));
                         if let Some(pid) = pid {
-                            crate::proc::kill_tree(pid);
+                            crate::proc::kill_tree_async(pid).await;
                         }
                         break;
                     }
@@ -1009,7 +1037,7 @@ async fn run_job(
             Ok(Err(_)) => false,
             Err(_) => {
                 if let Some(pid) = child.id() {
-                    crate::proc::kill_tree(pid);
+                    crate::proc::kill_tree_async(pid).await;
                 }
                 let _ = child.start_kill();
                 false
@@ -1074,17 +1102,17 @@ async fn run_job(
             j.status = JobStatus::Error;
             j.error = Some(format!("Không tạo được thư mục lưu: {e}"));
         });
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        // Giữ thư mục tạm: file đã tải xong không được xoá vì lỗi thư mục lưu.
         return;
     }
 
-    // Chuyển tất cả file kết quả (media, file chia chapter, phụ đề rời) sang
-    // thư mục lưu, giữ nguyên cấu trúc thư mục con của mẫu tên file.
+    // Chuyển media trước, phụ đề sau: Done chỉ khi có ít nhất một file media
+    // tới được thư mục lưu — phụ đề chuyển được một mình không thành kết quả,
+    // và media còn trong thư mục tạm không bị dọn mất khi chuyển lỗi.
     // Lỗi một file: giữ file đã chuyển được và chuyển tiếp phần còn lại.
     let (media, extra) = produced;
-    let files: Vec<PathBuf> = media.iter().chain(extra.iter()).cloned().collect();
-    let (moved, move_error) =
-        match move_produced_files(&files, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
+    let (moved_media, media_error) =
+        match move_produced_files(&media, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
             .await
         {
             MoveProduced::Cancelled(moved) => {
@@ -1101,26 +1129,42 @@ async fn run_job(
             } => (moved, first_error),
         };
 
-    let Some(dest) = moved.into_iter().next() else {
+    let Some(dest) = moved_media.first().cloned() else {
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
             j.error = Some(
-                move_error
+                media_error
                     .unwrap_or_else(|| "Tải xong nhưng không tìm thấy file kết quả".into()),
             );
         });
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        // Giữ thư mục tạm để khôi phục file thay vì xoá lượt tải đã xong.
         return;
     };
+
+    let extra_error =
+        match move_produced_files(&extra, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
+            .await
+        {
+            MoveProduced::Cancelled(moved_extra) => {
+                ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+                for done in moved_media.iter().chain(moved_extra.iter()) {
+                    let _ = tokio::fs::remove_file(done).await;
+                }
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return;
+            }
+            MoveProduced::Done { first_error, .. } => first_error,
+        };
 
     ctx.patch(&id, |j| {
         j.status = JobStatus::Done;
         j.percent = 100.0;
         j.filename = Some(dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
         j.path = Some(dest);
-        // Lỗi ở file phụ không làm mất video, nhưng phải có cảnh báo thay
-        // vì Done im lặng (giao diện đọc `error` của job Done để hiện dòng này).
-        j.error = move_error;
+        // Lỗi ở file phụ (hoặc một chapter) không làm mất video, nhưng phải
+        // có cảnh báo thay vì Done im lặng (giao diện đọc `error` của job
+        // Done để hiện dòng này).
+        j.error = media_error.or(extra_error);
     });
 
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
@@ -1210,11 +1254,16 @@ async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> 
         return Produced::Files { media, extra: Vec::new() };
     }
 
-    // Chỉ giữ lại phụ đề thuộc về một file media (bỏ phụ đề mồ côi).
-    let extra: Vec<PathBuf> = subs
-        .into_iter()
-        .filter(|sub| media.iter().any(|m| belongs_to(m, sub)))
-        .collect();
+    // Chỉ giữ lại phụ đề thuộc về một file media (bỏ phụ đề mồ côi). Ngoại
+    // lệ: tách chapter thì phụ đề mang tên video gốc, không khớp tên từng
+    // chapter — mọi phụ đề trong thư mục tạm của lượt này đều thuộc về nó.
+    let extra: Vec<PathBuf> = if media.len() > 1 {
+        subs
+    } else {
+        subs.into_iter()
+            .filter(|sub| media.iter().any(|m| belongs_to(m, sub)))
+            .collect()
+    };
 
     let mut media = media;
     sort_by_preferred(&mut media, mode);
@@ -1302,6 +1351,34 @@ async fn move_produced_files(
     }
 }
 
+/// Giữ chỗ một tên đích trống bằng `create_new` (kèm hậu tố " (1)", " (2)"…
+/// khi trùng): hai job song song không thể cùng nhận một đích rồi job sau
+/// ghi đè job trước. Trả về đường dẫn placeholder đã tạo.
+async fn reserve_dest(dest_dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+    let mut n = 0u64;
+    loop {
+        let candidate = if n == 0 {
+            dest_dir.join(format!("{stem}{ext}"))
+        } else {
+            dest_dir.join(format!("{stem} ({n}){ext}"))
+        };
+        n += 1;
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(handle) => {
+                drop(handle);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không lưu được file: {e}")),
+        }
+    }
+}
+
 /// Giữ nguyên cấu trúc thư mục con của mẫu tên file (ví dụ mẫu
 /// `%(uploader)s/%(title)s.%(ext)s` sẽ tạo thư mục con theo tên uploader).
 async fn move_to_output(
@@ -1359,35 +1436,12 @@ async fn move_to_output(
         }
     };
 
-    // Giữ chỗ đích bằng create_new: hai job chạy song song không thể cùng
-    // nhận một đích rồi job sau ghi đè job trước. Đếm n ngay tại vòng lặp:
-    // unique_path dùng exists() nên symlink hỏng vẫn cho cùng ứng viên.
+    // Giữ chỗ đích bằng create_new (xem `reserve_dest`).
     let (stem, ext) = match split_name(&clean_name) {
         Some((s, e)) => (s, format!(".{e}")),
         None => (clean_name.clone(), String::new()),
     };
-    let mut n = 0u64;
-    let dest = loop {
-        let candidate = if n == 0 {
-            dest_dir.join(format!("{stem}{ext}"))
-        } else {
-            dest_dir.join(format!("{stem} ({n}){ext}"))
-        };
-        n += 1;
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(handle) => {
-                drop(handle);
-                break candidate;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Không lưu được file: {e}")),
-        }
-    };
+    let mut dest = reserve_dest(&dest_dir, &stem, &ext).await?;
     if tokio::fs::rename(file, &dest).await.is_err() {
         // Khác ổ đĩa → sao chép theo khối để hủy kiểm tra được giữa chừng:
         // file vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
@@ -1404,6 +1458,11 @@ async fn move_to_output(
             &dest_dir,
             &format!("{dest_name}.part-{}", std::process::id()),
         );
+        // Xoá placeholder tên cuối trước khi chép dài: trong lúc chép (vài
+        // phút với file lớn khác ổ) thư mục lưu không hiện file 0 byte mang
+        // tên cuối, và tắt app giữa chừng không để lại file rỗng đó. Tên
+        // cuối được giữ chỗ lại ngay trước rename cuối bên dưới.
+        let _ = tokio::fs::remove_file(&dest).await;
         let copied = async {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut src = tokio::fs::File::open(file).await?;
@@ -1427,10 +1486,14 @@ async fn move_to_output(
         }
         .await;
         if let Err(e) = copied {
+            // Placeholder tên cuối đã xoá trước khi chép — không đụng nữa
+            // (job khác có thể đã lấy tên đó trong lúc chép).
             let _ = tokio::fs::remove_file(&tmp_dest).await;
-            let _ = tokio::fs::remove_file(&dest).await;
             return Err(format!("Không lưu được file: {e}"));
         }
+        // Chép xong: giữ chỗ tên cuối lần nữa (có thể thêm hậu tố nếu job
+        // khác đã lấy tên trong lúc chép) rồi rename đè placeholder.
+        dest = reserve_dest(&dest_dir, &stem, &ext).await?;
         if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
             let _ = tokio::fs::remove_file(&dest).await;
@@ -1825,6 +1888,29 @@ mod tests {
                 assert_eq!(media.len(), 1);
                 assert_eq!(extra.len(), 1, "chỉ giữ phụ đề thuộc về video");
                 assert!(extra[0].ends_with("video [123].vi.vtt"));
+            }
+            other => panic!("kỳ vọng có file kết quả, có {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tách theo chapter: file phụ đề mang tên video gốc (không khớp tên
+    /// từng chapter) nhưng vẫn thuộc lượt tải này — không được bỏ mất.
+    #[tokio::test]
+    async fn produced_split_chapter_subtitles_are_kept() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-chapter-subs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video - 001 - Mo dau.mp4"), b"m").unwrap();
+        std::fs::write(dir.join("video - 002 - Ket.mp4"), b"m").unwrap();
+        std::fs::write(dir.join("video.vi.vtt"), b"s").unwrap();
+
+        match find_produced_files(&dir, FormatMode::Video, true).await {
+            Produced::Files { media, extra } => {
+                assert_eq!(media.len(), 2, "{media:?}");
+                assert_eq!(extra.len(), 1, "{extra:?}");
+                assert!(extra[0].ends_with("video.vi.vtt"));
             }
             other => panic!("kỳ vọng có file kết quả, có {other:?}"),
         }
@@ -2441,5 +2527,31 @@ mod tests {
         assert!(map.contains_key(&id));
         assert!(manager.statuses(&[]).is_empty());
         let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
+    }
+
+    #[tokio::test]
+    async fn acquire_slot_returns_none_when_cancelled_while_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = sem.clone().acquire_owned().await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let task = tokio::spawn(async move {
+            acquire_slot(sem, move || flag.load(Ordering::Relaxed)).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        cancelled.store(true, Ordering::Relaxed);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("acquire_slot không dừng khi đã huỷ")
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn acquire_slot_succeeds_when_permit_free() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = acquire_slot(sem, || false).await;
+        assert!(permit.is_some());
     }
 }

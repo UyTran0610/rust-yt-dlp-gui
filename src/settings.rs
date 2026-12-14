@@ -521,24 +521,7 @@ impl Settings {
     /// Giống `History::load_from`: chưa có file thì mặc định, lỗi đọc/hỏng thì
     /// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
     fn load_from(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            // Byte lạ (file sửa bằng ANSI): coi như hỏng như History — nhánh
-            // Err parse dưới sẽ rename sang .bak thay vì kẹt read-only mãi.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        match serde_json::from_str(&text) {
-            Ok(settings) => Ok(settings),
-            Err(_) => {
-                // Giữ file hỏng làm .bak thay vì âm thầm xoá mọi cài đặt.
-                std::fs::rename(path, path.with_extension("json.bak"))?;
-                Ok(Self::default())
-            }
-        }
+        paths::load_json_or_default(path)
     }
 
     pub fn save(&self) -> Result<()> {

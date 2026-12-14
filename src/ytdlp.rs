@@ -87,7 +87,7 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
             if let Some(pid) = pid {
-                crate::proc::kill_tree(pid);
+                crate::proc::kill_tree_async(pid).await;
             }
             guard.disarm();
             bail!("{} không phản hồi trong 15 giây", path.display());
@@ -120,6 +120,24 @@ pub(crate) async fn verify_and_extract_exe(
     tokio::task::spawn_blocking(move || extract_exe_sync(&zip_path, &exe_name))
         .await
         .context("Luồng giải nén bị huỷ")?
+}
+
+/// Tải zip công cụ về `tools\<zip_name>`, kiểm SHA-256 rồi trích exe vào
+/// `tools\<exe_name>.new`. Dùng chung cho ffmpeg/Deno để hai luồng cài
+/// không lệch nhau ở khâu tải-kiểm-giải nén; người gọi tự chạy thử và
+/// thay bản đang dùng bằng `replace_file`.
+pub(crate) async fn download_verify_extract(
+    url: &str,
+    digest: &str,
+    zip_name: &str,
+    exe_name: &str,
+    max_bytes: u64,
+    total_timeout: std::time::Duration,
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+) -> Result<PathBuf> {
+    let zip_path = paths::tools_dir().join(zip_name);
+    download_file(url, &zip_path, max_bytes, total_timeout, progress).await?;
+    verify_and_extract_exe(&zip_path, digest, exe_name).await
 }
 
 /// Trần dung lượng đã giải nén của một exe trong zip công cụ: zip tải về

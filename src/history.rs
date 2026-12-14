@@ -74,22 +74,9 @@ impl History {
     /// Đọc danh sách. Chưa có file → danh sách rỗng; file hỏng → đổi tên thành
     /// `.bak` rồi trả danh sách rỗng; lỗi đọc khác → `Err` (không được ghi đè).
     pub fn load_from(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
-            Err(e) => return Err(e.into()),
-        };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(mut history) => {
-                history.items.truncate(MAX_HISTORY_ITEMS);
-                Ok(history)
-            }
-            Err(_) => {
-                std::fs::rename(path, path.with_extension("json.bak"))?;
-                Ok(Self::default())
-            }
-        }
+        let mut history: Self = paths::load_json_or_default(path)?;
+        history.items.truncate(MAX_HISTORY_ITEMS);
+        Ok(history)
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {

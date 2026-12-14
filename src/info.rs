@@ -225,7 +225,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
             if let Some(pid) = pid {
-                crate::proc::kill_tree(pid);
+                crate::proc::kill_tree_async(pid).await;
             }
             guard.disarm();
             bail!("yt-dlp không phản hồi trong 120 giây");

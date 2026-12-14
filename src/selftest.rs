@@ -66,6 +66,8 @@ pub async fn run(
         let opts = info::FetchOptions {
             cookie_source: CookieSource::None,
             ytdlp_version: ytdlp::version(&ytdlp).await.ok(),
+            // Trần như GUI: kênh lớn không tải+parse toàn bộ JSON phẳng.
+            playlist_limit: Some(500),
             ..Default::default()
         };
         match info::probe(&ytdlp, url, &opts).await {

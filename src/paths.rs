@@ -144,6 +144,28 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Đọc một file JSON cấu hình: chưa có file thì mặc định, file hỏng (kể cả
+/// UTF-8 lỗi) thì đổi tên thành `.bak` rồi trả mặc định, lỗi đọc khác thì
+/// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
+pub(crate) fn load_json_or_default<T>(path: &Path) -> anyhow::Result<T>
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    match serde_json::from_str::<T>(&text) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            std::fs::rename(path, path.with_extension("json.bak"))?;
+            Ok(T::default())
+        }
+    }
+}
+
 pub fn archive_file() -> PathBuf {
     app_data_dir().join("download-archive.txt")
 }
