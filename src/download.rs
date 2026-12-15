@@ -18,40 +18,14 @@ use crate::settings::{
 /// "Đang chờ" và vẫn huỷ được.
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
-/// Ô tiến trình dành riêng cho tải: bằng trần tải đồng thời, nên lượt tải
-/// không bao giờ phải chờ probe metadata nhả ô (và ngược lại).
-pub(crate) fn download_slots() -> &'static Arc<tokio::sync::Semaphore> {
-    static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS)))
-}
-
 /// Trần probe song song: đợt dò 4 thẻ chỉ chạy 2 tiến trình một lúc thay vì
-/// chiếm hết ngân sách rồi bắt lượt tải vừa bấm phải xếp hàng sau.
+/// chiếm hết ngân sách rồi bắt lượt tải vừa bấm phải xếp hàng sau. Lượt tải
+/// không cần ô riêng: `SchedulerState::running` đã chặn ở cùng trần 3.
 const MAX_PROBE_SUBPROCESSES: usize = 2;
 
 pub(crate) fn probe_slots() -> &'static Arc<tokio::sync::Semaphore> {
     static SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PROBE_SUBPROCESSES)))
-}
-
-/// Chờ một ô tiến trình, nhưng bỏ cuộc ngay khi job bị huỷ — nếu không
-/// job đã huỷ vẫn giữ chỗ trong hàng đợi chờ tới 120 giây (probe timeout).
-async fn acquire_slot(
-    sem: Arc<tokio::sync::Semaphore>,
-    is_cancelled: impl Fn() -> bool,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    // Ghim một future acquire duy nhất và chỉ ngắt nhịp để kiểm tra huỷ:
-    // huỷ-rồi-xếp-hàng-lại mỗi nhịp sẽ mất vị trí FIFO trong semaphore.
-    let mut acquire = Box::pin(sem.acquire_owned());
-    loop {
-        if is_cancelled() {
-            return None;
-        }
-        tokio::select! {
-            res = &mut acquire => return res.ok(),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
-        }
-    }
 }
 
 /// yt-dlp hỗ trợ cờ `--js-runtimes` từ bản này trở đi.
@@ -441,6 +415,20 @@ struct SchedulerState {
     pending: VecDeque<String>,
 }
 
+/// Trả ô chạy khi task tải kết thúc bằng mọi đường, kể cả panic trong
+/// `run_job` — nếu không bộ đếm kẹt lại và hàng chờ không bao giờ chạy tiếp.
+struct SchedGuard {
+    sched: Arc<Mutex<SchedulerState>>,
+}
+
+impl Drop for SchedGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sched) = self.sched.lock() {
+            sched.running = sched.running.saturating_sub(1);
+        }
+    }
+}
+
 pub struct JobManager {
     pub jobs: Arc<Mutex<Vec<Job>>>,
     children: Arc<Mutex<HashMap<String, Child>>>,
@@ -804,8 +792,10 @@ impl RunCtx {
             let ctx = self.clone();
             let task_id = id.clone();
             self.spawner.spawn(async move {
+                let _guard = SchedGuard {
+                    sched: Arc::clone(&ctx.sched),
+                };
                 run_job(ctx.clone(), task_id, url, title, mode, format_id, options).await;
-                ctx.release_slot();
                 ctx.schedule();
             });
         }
@@ -827,25 +817,12 @@ async fn run_job(
     format_id: Option<String>,
     options: Settings,
 ) {
-    // Giữ permit suốt phiên tải (ô riêng của tải, xem `download_slots`).
-    // Đã huỷ lúc đang chờ ô thì dừng ngay, không giữ chỗ trong hàng đợi.
-    let cancelled = ctx.clone();
-    let job_id = id.clone();
-    let Some(_permit) = acquire_slot(download_slots().clone(), move || {
-        cancelled.is_cancelled(&job_id)
-    })
-    .await
-    else {
-        if ctx.is_cancelled(&id) {
-            ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        } else {
-            ctx.patch(&id, |j| {
-                j.status = JobStatus::Error;
-                j.error = Some("Không dành được ô chạy tiến trình".into());
-            });
-        }
+    // Đã huỷ trước khi kịp chạy (huỷ lúc còn trong hàng chờ của scheduler):
+    // dừng ngay, không tạo thư mục tạm hay tiến trình con.
+    if ctx.is_cancelled(&id) {
+        ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
         return;
-    };
+    }
     let tmp_dir = paths::session_tmp_dir().join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         ctx.patch(&id, |j| {
@@ -1230,7 +1207,16 @@ async fn stash_recovered_in(files: &[PathBuf], dir: &Path) -> Option<PathBuf> {
     let mut first = None;
     for file in files {
         let Some(name) = file.file_name() else { continue };
-        let dest = paths::unique_path(dir, &name.to_string_lossy());
+        // Giữ chỗ đích bằng create_new: hai job song song cất cùng tên không
+        // được cùng nhận một đích rồi job sau đè mất job trước trong recovered.
+        let name = name.to_string_lossy().to_string();
+        let (stem, ext) = split_name(&name)
+            .map(|(s, e)| (s, format!(".{e}")))
+            .unwrap_or_else(|| (name.clone(), String::new()));
+        let dest = match reserve_dest(dir, &stem, &ext).await {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
         // Thử rename vài lần (file vừa tải có thể bị trình quét khoá thoáng
         // qua), rồi lùi về copy + xoá gốc — cũng cứu trường hợp khác ổ.
         let mut moved = false;
@@ -1593,7 +1579,14 @@ async fn move_to_output(
         }
         // Chép xong: giữ chỗ tên cuối lần nữa (có thể thêm hậu tố nếu job
         // khác đã lấy tên trong lúc chép) rồi rename đè placeholder.
-        dest = reserve_dest(&dest_dir, &stem, &ext).await?;
+        // Lỗi ở đây phải dọn file tạm đã chép xong, không để sót `.part-*`.
+        dest = match reserve_dest(&dest_dir, &stem, &ext).await {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                return Err(e);
+            }
+        };
         if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
             let _ = tokio::fs::remove_file(&dest).await;
@@ -1804,9 +1797,13 @@ pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "video".to_string());
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    // Thêm bộ đếm: hai lần "Lưu thành…" cùng đích trong một tiến trình cùng
+    // pid sẽ dùng chung một file tạm và ghi trộn nội dung vào nhau.
+    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = paths::unique_path(
         parent,
-        &format!("{file_name}.part-{}", std::process::id()),
+        &format!("{file_name}.part-{}-{seq}", std::process::id()),
     );
     if let Err(e) = std::fs::copy(source, &tmp) {
         let _ = std::fs::remove_file(&tmp);
@@ -2073,6 +2070,40 @@ mod tests {
         assert!(kept.starts_with(&dest_dir), "{kept:?}");
         assert_eq!(tokio::fs::read(&kept).await.unwrap(), b"data");
         assert!(!src.exists(), "file gốc phải đã chuyển đi");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// Hai job song song cất cùng một tên file: cả hai file gốc phải còn
+    /// nguyên trong recovered (tên khác nhau), không đè mất nhau.
+    #[tokio::test]
+    async fn stash_recovered_parallel_same_name_keeps_both() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-stash-par-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let dest_dir = root.join("recovered");
+        let mut srcs = Vec::new();
+        for (job, data) in [("job1", b"mot".as_slice()), ("job2", b"hai".as_slice())] {
+            let dir = root.join(job);
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let src = dir.join("video.mp4");
+            tokio::fs::write(&src, data).await.unwrap();
+            srcs.push(src);
+        }
+        let (a, b) = tokio::join!(
+            stash_recovered_in(std::slice::from_ref(&srcs[0]), &dest_dir),
+            stash_recovered_in(std::slice::from_ref(&srcs[1]), &dest_dir),
+        );
+        let kept_a = a.expect("job1 phải giữ được file");
+        let kept_b = b.expect("job2 phải giữ được file");
+        assert_ne!(kept_a, kept_b, "hai job không được nhận cùng một đích");
+        let mut contents = vec![
+            tokio::fs::read(&kept_a).await.unwrap(),
+            tokio::fs::read(&kept_b).await.unwrap(),
+        ];
+        contents.sort();
+        assert_eq!(contents, vec![b"hai".to_vec(), b"mot".to_vec()]);
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
@@ -2687,29 +2718,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(paths::session_tmp_dir().join(&id));
     }
 
-    #[tokio::test]
-    async fn acquire_slot_returns_none_when_cancelled_while_waiting() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let _held = sem.clone().acquire_owned().await.unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancelled);
-        let task = tokio::spawn(async move {
-            acquire_slot(sem, move || flag.load(Ordering::Relaxed)).await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        cancelled.store(true, Ordering::Relaxed);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .expect("acquire_slot không dừng khi đã huỷ")
-            .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn acquire_slot_succeeds_when_permit_free() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = acquire_slot(sem, || false).await;
-        assert!(permit.is_some());
+    #[test]
+    fn sched_guard_releases_slot_on_drop() {
+        // Guard trả ô khi rơi khỏi phạm vi — kể cả khi `run_job` panic và
+        // không chạy tới lệnh trả ô thủ công.
+        let sched = Arc::new(Mutex::new(SchedulerState {
+            running: 1,
+            pending: VecDeque::new(),
+        }));
+        {
+            let _guard = SchedGuard {
+                sched: Arc::clone(&sched),
+            };
+        }
+        assert_eq!(sched.lock().unwrap().running, 0);
     }
 }

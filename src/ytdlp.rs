@@ -135,7 +135,14 @@ pub(crate) async fn download_verify_extract(
     total_timeout: std::time::Duration,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
 ) -> Result<PathBuf> {
-    let zip_path = paths::tools_dir().join(zip_name);
+    // Tên zip theo pid: GUI và ytdlp-check có thể cài cùng một công cụ song
+    // song (CLI chỉ giữ khoá phiên, xem `SessionLock::session_only`) — tên
+    // cố định sẽ bị hai tiến trình ghi cùng một file.
+    let pid_zip = match zip_name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{}.{ext}", std::process::id()),
+        None => format!("{zip_name}-{}", std::process::id()),
+    };
+    let zip_path = paths::tools_dir().join(pid_zip);
     download_file(url, &zip_path, max_bytes, total_timeout, progress).await?;
     verify_and_extract_exe(&zip_path, digest, exe_name).await
 }
@@ -150,7 +157,10 @@ fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
 
 fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result<PathBuf> {
     use std::io::Read as _;
-    let tmp_target = paths::tools_dir().join(format!("{exe_name}.new"));
+    // Theo pid như zip ở `download_verify_extract`: GUI và CLI cài song song
+    // không ghi đè cùng một file `.new`.
+    let tmp_target =
+        paths::tools_dir().join(format!("{exe_name}.{}.new", std::process::id()));
     // Zip lỗi giữa chừng (thiếu exe, hỏng) vẫn phải xoá zip đã tải và file
     // `.new` dở dang — mỗi lỗi sớm trước đây để lại zip ~114 MB trong tools\.
     let result = (|| -> Result<PathBuf> {
@@ -467,7 +477,20 @@ pub(crate) fn cleanup_stale_backups() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".old") {
+        if !name.ends_with(".old") {
+            continue;
+        }
+        // Backup vừa tạo có thể là bản dự phòng đang dùng dở của lần cài ở
+        // tiến trình khác (GUI chạy lúc CLI đang cài): chỉ dọn file cũ,
+        // đoạn thay thế chỉ kéo dài vài giây nên mốc 2 phút là đủ rộng.
+        let fresh = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| {
+                t.elapsed()
+                    .is_ok_and(|d| d < std::time::Duration::from_secs(120))
+            });
+        if !fresh {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -531,7 +554,8 @@ pub async fn install_latest(
     paths::ensure_dirs()?;
     let release = latest_release(channel).await?;
     let target = managed_path();
-    let tmp = paths::tools_dir().join(format!("{}.new", binary_name()));
+    // Theo pid: xem `download_verify_extract`.
+    let tmp = paths::tools_dir().join(format!("{}.{}.new", binary_name(), std::process::id()));
 
     // Trần cao hơn dung lượng GitHub báo một chút: Content-Length từ CDN có
     // thể lệch vài byte, không nên vì thế bỏ cả file tải về.

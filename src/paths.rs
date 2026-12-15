@@ -130,14 +130,41 @@ fn clear_dead_sessions_in(root: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         // Thư mục recovered giữ file tải xong chờ người dùng tìm lại:
-        // không được dọn như phiên đã chết.
+        // không dọn như phiên đã chết, nhưng file quá cũ (người dùng đã bỏ
+        // cuộc từ lâu) thì dọn để thư mục này không phình vô hạn.
         if path.file_name().is_some_and(|n| n == "recovered") {
+            prune_recovered(&path);
             continue;
         }
         if !path.is_dir() || SessionLock::is_alive(&path) {
             continue;
         }
         let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// File trong recovered cũ hơn 30 ngày coi như đã hết hy vọng tìm lại.
+const RECOVERED_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
+
+fn recovered_file_expired(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|d| d.as_secs() > RECOVERED_MAX_AGE_SECS)
+}
+
+fn prune_recovered(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| recovered_file_expired(t, now));
+        if expired && path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -479,6 +506,17 @@ mod tests {
         assert!(root.join("recovered/keep.mp4").is_file());
         assert!(!root.join("dead-session").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovered_files_expire_after_thirty_days() {
+        let now = std::time::SystemTime::now();
+        let fresh = now - std::time::Duration::from_secs(3600);
+        let stale = now - std::time::Duration::from_secs(RECOVERED_MAX_AGE_SECS + 1);
+        assert!(!recovered_file_expired(fresh, now));
+        assert!(recovered_file_expired(stale, now));
+        // Mốc tương lai (đồng hồ lệch) không bao giờ hết hạn.
+        assert!(!recovered_file_expired(now + std::time::Duration::from_secs(3600), now));
     }
 
     #[test]

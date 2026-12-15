@@ -560,6 +560,13 @@ pub struct App {
     /// Mốc phát hiện job Done đầu tiên trong đợt — chờ ngắn để gộp nhiều lượt
     /// hoàn tất gần nhau thành một lần ghi `history.json`.
     finished_pending_since: Option<std::time::Instant>,
+    /// Lượt ghi `history.json` đang chạy ở blocking pool (đọc/ghi toàn file
+    /// kèm `sync_all` sẽ khựng luồng UI trên đĩa chậm): kết quả về qua kênh,
+    /// `logic` tiêu thụ ở khung sau. `force` chờ lấy kết quả trước khi ghi
+    /// đồng bộ để hai lượt ghi không đè nhau.
+    history_save_rx: Option<std::sync::mpsc::Receiver<Result<History, String>>>,
+    /// (job ids, thông báo thành công) của lượt ghi đang bay.
+    history_save_pending: Option<(HashSet<String>, String)>,
     /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: url → chế độ lúc bấm.
     /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
     /// HashMap để kiểm tra mỗi thẻ là O(1), không quét tuyến tính mỗi frame.
@@ -569,6 +576,20 @@ pub struct App {
     frame_snapshot: Option<FrameSnapshot>,
     /// Hộp thoại file nền: kết quả chờ `logic`/`path_field` tiêu thụ.
     dialogs: Arc<Mutex<DialogSlots>>,
+}
+
+/// Đọc lại file → thêm các mục → ghi (dùng cho cả đường đồng bộ lẫn blocking
+/// pool). Trả bản đã lưu để nơi gọi thay bản trong RAM.
+fn write_history_items(path: &Path, items: Vec<DownloadedItem>) -> Result<History, String> {
+    let mut stored = History::default();
+    stored
+        .update(path, |history| {
+            for item in items {
+                history.add(item);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(stored)
 }
 
 impl App {
@@ -681,13 +702,15 @@ impl App {
         let output_dir = settings.output_dir();
         let theme = settings.theme;
 
-        // ffmpeg đã có trên đĩa thì ghi ngay vào cấu hình: tải bấm trước khi
-        // `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
+        // ffmpeg quản lý/đường dẫn riêng ghi ngay vào cấu hình: tải bấm trước
+        // khi `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
+        // Không quét PATH ở luồng UI: PATH có ổ mạng chết làm `is_file` treo
+        // tới timeout của OS trước khi cửa sổ đầu tiên hiện — nhánh PATH do
+        // `resolve_tools` ở nền lo (xem `spawn_blocking` tại đó).
         let seeded_ffmpeg = Settings::tool_path(&settings.ffmpeg_path)
             .map(PathBuf::from)
             .filter(|p| p.is_file())
-            .or_else(ffmpeg::find_existing)
-            .or_else(|| paths::find_in_path(ffmpeg::binary_name()));
+            .or_else(ffmpeg::find_existing);
         let manager = Arc::new(JobManager::new(
             rt.clone(),
             ToolConfig {
@@ -756,6 +779,8 @@ impl App {
             history_generation: 0,
             history_filter_cache: None,
             finished_pending_since: None,
+            history_save_rx: None,
+            history_save_pending: None,
             waiting_ffmpeg: HashMap::new(),
             frame_snapshot: None,
             dialogs: Arc::default(),
@@ -879,8 +904,15 @@ impl App {
                 let ffmpeg = if has_custom {
                     custom.map(PathBuf::from).filter(|p| p.is_file())
                 } else {
-                    ffmpeg::find_existing()
-                        .or_else(|| paths::find_in_path(ffmpeg::binary_name()))
+                    // Như nhánh JS runtime: quét PATH có thể treo trên ổ mạng
+                    // chết — chạy ở blocking pool, không chặn worker async.
+                    tokio::task::spawn_blocking(|| {
+                        ffmpeg::find_existing()
+                            .or_else(|| paths::find_in_path(ffmpeg::binary_name()))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 };
                 let (version, version_err) = if has_custom {
                     (None, None)
@@ -950,8 +982,14 @@ impl App {
             let resolved = if has_custom {
                 custom_ytdlp.map(PathBuf::from).filter(|p| p.is_file())
             } else {
-                ytdlp::find_existing()
-                    .or_else(|| paths::find_in_path(ytdlp::binary_name()))
+                // Blocking pool như nhánh ffmpeg: xem chú thích tại đó.
+                tokio::task::spawn_blocking(|| {
+                    ytdlp::find_existing()
+                        .or_else(|| paths::find_in_path(ytdlp::binary_name()))
+                })
+                .await
+                .ok()
+                .flatten()
             };
             match resolved {
                 Some(path) => {
@@ -1297,6 +1335,17 @@ impl App {
     /// thành…". Thẻ chỉ được đánh dấu `saved` sau khi lưu lịch sử thành công;
     /// lưu lỗi thì thử lại sau tối đa mỗi giây.
     fn collect_finished(&mut self, force: bool) {
+        if self.history_save_rx.is_some() {
+            if force {
+                // Xoá thẻ/thoát app: chờ lượt ghi nền xong rồi mới tiếp tục
+                // ghi đồng bộ phần còn lại — hai lượt ghi song song sẽ đè
+                // mất bản ghi của nhau (xem `write_history_items`).
+                self.finish_history_save_blocking();
+            } else {
+                self.poll_history_save();
+                return;
+            }
+        }
         if !force
             && self
                 .last_finished_failure
@@ -1354,13 +1403,73 @@ impl App {
             [item] => format!("Đã tải xong \"{}\". Đã thêm vào mục Đã tải", item.title),
             _ => format!("Đã tải xong {} file. Đã thêm vào mục Đã tải", items.len()),
         };
-        let saved = self.history.update(&self.history_path, |history| {
-            for item in items {
-                history.add(item);
+        self.history_save_pending = Some((job_ids, message));
+        if force {
+            let result = write_history_items(&self.history_path, items);
+            self.apply_history_save(result);
+        } else {
+            // Ghi ở blocking pool: `logic` chỉ tiêu thụ kết quả ở khung sau.
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.history_save_rx = Some(rx);
+            self.finished_pending_since = None;
+            let path = self.history_path.clone();
+            let ctx = self.egui_ctx.clone();
+            self.rt.spawn(async move {
+                let result =
+                    tokio::task::spawn_blocking(move || write_history_items(&path, items))
+                        .await
+                        .unwrap_or_else(|_| Err("Không lưu được danh sách đã tải".to_string()));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Tiêu thụ kết quả lượt ghi history nền nếu đã xong (không chặn).
+    fn poll_history_save(&mut self) {
+        let outcome = match &self.history_save_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(result) => Some(Some(result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match outcome {
+            Some(Some(result)) => {
+                self.history_save_rx = None;
+                self.apply_history_save(result);
             }
-        });
-        match saved {
-            Ok(()) => {
+            Some(None) => {
+                self.history_save_rx = None;
+                self.history_save_pending = None;
+                self.last_finished_failure = Some(std::time::Instant::now());
+            }
+            None => {}
+        }
+    }
+
+    /// Chờ lượt ghi history nền xong (đường `force`: xoá thẻ/thoát app).
+    fn finish_history_save_blocking(&mut self) {
+        let result = self.history_save_rx.take().and_then(|rx| rx.recv().ok());
+        match result {
+            Some(result) => self.apply_history_save(result),
+            None => {
+                self.history_save_pending = None;
+                self.last_finished_failure = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Áp kết quả lượt ghi history: cập nhật bản trong RAM, đánh dấu thẻ,
+    /// thông báo. Dùng chung cho đường đồng bộ (`force`) và đường nền.
+    fn apply_history_save(&mut self, result: Result<History, String>) {
+        let Some((job_ids, message)) = self.history_save_pending.take() else {
+            return;
+        };
+        match result {
+            Ok(stored) => {
+                self.history = stored;
                 self.last_finished_failure = None;
                 self.finished_pending_since = None;
                 self.history_generation = self.history_generation.wrapping_add(1);
@@ -6654,19 +6763,38 @@ fn ip_is_private(ip: &std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || v4.is_broadcast()
+                // Các dải `is_private` của std không phủ: "this host" 0/8,
+                // CGNAT 100.64/10, 192.0.0/24, benchmark 198.18/15, reserved 240/4.
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
+            if v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+            {
+                return true;
+            }
+            // Địa chỉ mapped/compatible (::ffff:127.0.0.1) nối tới IPv4 thật
+            // bên dưới OS — phải xét như IPv4, không xét như IPv6 riêng.
+            if let Some(v4) = v6.to_ipv4() {
+                return ip_is_private(&IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // Site-local cũ fec0::/10 và dải documentation 2001:db8::/32 không route ra ngoài.
+            (seg[0] & 0xffc0) == 0xfec0 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
 }
@@ -6691,37 +6819,38 @@ fn thumbnail_host_allowed(host: &str) -> bool {
 
 /// URL thumbnail có được tải không: chỉ http/https, host không thuộc mạng
 /// riêng/local, và mọi địa chỉ DNS của host đều là địa chỉ công khai.
-async fn thumbnail_url_allowed(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
+/// Trả về các địa chỉ đã kiểm tra để nơi gọi nối đúng chúng (chống DNS
+/// rebinding: phân giải lại lúc nối có thể ra địa chỉ riêng khác).
+async fn thumbnail_url_allowed(url: &str) -> Option<Vec<std::net::SocketAddr>> {
+    let parsed = reqwest::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
+        return None;
     }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
+    let host = parsed.host_str()?;
     if !thumbnail_host_allowed(host) {
-        return false;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return true;
+        return None;
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let result = match tokio::net::lookup_host((host, port)).await {
-        Ok(addrs) => {
-            let mut any = false;
-            for addr in addrs {
-                any = true;
-                if ip_is_private(&addr.ip()) {
-                    return false;
-                }
-            }
-            any
-        }
-        Err(_) => false,
-    };
-    result
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+    if addrs.is_empty() || addrs.iter().any(|a| ip_is_private(&a.ip())) {
+        return None;
+    }
+    Some(addrs)
+}
+
+/// Client nối đúng các địa chỉ đã kiểm tra cho host này: reqwest không
+/// phân giải lại tên nên DNS đổi đáp án giữa kiểm tra và nối không lọt được.
+fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .ok()
 }
 
 fn cached_file_exists(
@@ -6800,10 +6929,23 @@ async fn cache_thumbnail(
     let mut current_url = url.clone();
     let mut hops = 0usize;
     let mut resp = loop {
-        if !thumbnail_url_allowed(&current_url).await {
+        let Some(addrs) = thumbnail_url_allowed(&current_url).await else {
             return false;
-        }
-        let r = match client.get(&current_url).send().await {
+        };
+        // IP literal đã kiểm tra ở trên thì nối thẳng; tên miền phải nối
+        // đúng các địa chỉ vừa kiểm tra qua client ghim (xem `pinned_client`).
+        let request_client = match reqwest::Url::parse(&current_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            Some(host) if host.parse::<std::net::IpAddr>().is_ok() => client.clone(),
+            Some(host) => match pinned_client(&host, &addrs) {
+                Some(c) => c,
+                None => return false,
+            },
+            None => return false,
+        };
+        let r = match request_client.get(&current_url).send().await {
             Ok(r) => r,
             Err(_) => return false,
         };
@@ -7949,21 +8091,37 @@ mod tests {
             "foo.localhost",
             "printer.local",
             "",
+            // IPv4-mapped IPv6 trỏ vào loopback/LAN: OS nối tới IPv4 thật.
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "::ffff:192.168.1.1",
+            // Dải không phải địa chỉ public toàn cầu.
+            "100.64.1.5",
+            "0.1.2.3",
+            "192.0.0.9",
+            "198.18.0.5",
+            "240.0.0.1",
         ] {
             assert!(!thumbnail_host_allowed(host), "{host}");
         }
         assert!(thumbnail_host_allowed("8.8.8.8"));
+        assert!(thumbnail_host_allowed("::ffff:8.8.8.8"));
         assert!(thumbnail_host_allowed("172.32.0.1"));
         assert!(thumbnail_host_allowed("i.ytimg.com"));
     }
 
     #[tokio::test]
     async fn thumbnail_url_rejects_local_targets() {
-        assert!(!thumbnail_url_allowed("http://127.0.0.1/x.jpg").await);
-        assert!(!thumbnail_url_allowed("http://192.168.1.10/x.jpg").await);
-        assert!(!thumbnail_url_allowed("http://localhost/x.jpg").await);
-        assert!(!thumbnail_url_allowed("file:///etc/passwd").await);
-        assert!(thumbnail_url_allowed("https://8.8.8.8/x.jpg").await);
+        for url in [
+            "http://127.0.0.1/x.jpg",
+            "http://192.168.1.10/x.jpg",
+            "http://localhost/x.jpg",
+            "file:///etc/passwd",
+            "http://[::ffff:127.0.0.1]/x.jpg",
+        ] {
+            assert!(thumbnail_url_allowed(url).await.is_none(), "{url}");
+        }
+        assert!(thumbnail_url_allowed("https://8.8.8.8/x.jpg").await.is_some());
     }
 
     #[test]

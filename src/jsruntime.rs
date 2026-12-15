@@ -9,6 +9,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::paths;
 use crate::settings::JsRuntimeChoice;
@@ -112,23 +113,62 @@ pub fn find_kind(kind: JsRuntimeKind) -> Option<PathBuf> {
     None
 }
 
+/// Kết quả dò gần nhất theo lựa chọn. Mỗi lần probe/tải đều dò lại PATH:
+/// PATH có ổ mạng chết thì mỗi lần dò treo tới timeout của OS trên worker
+/// async. Cache 30 giây đủ cắt đợt dò hàng trăm thẻ; cài Deno xong
+/// (`install_deno`) xoá cache để khỏi chờ hết hạn.
+struct ResolveCache {
+    choice: JsRuntimeChoice,
+    at: std::time::Instant,
+    value: Option<JsRuntime>,
+}
+
+fn resolve_cache() -> &'static Mutex<Option<ResolveCache>> {
+    static CACHE: OnceLock<Mutex<Option<ResolveCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_resolve_cache() {
+    if let Ok(mut cache) = resolve_cache().lock() {
+        *cache = None;
+    }
+}
+
 /// `Auto` dò theo thứ tự ưu tiên của yt-dlp; `None` không dùng runtime nào.
 pub fn resolve(choice: JsRuntimeChoice) -> Option<JsRuntime> {
+    if let Ok(cache) = resolve_cache().lock() {
+        if let Some(entry) = cache.as_ref() {
+            if entry.choice == choice
+                && entry.at.elapsed() < std::time::Duration::from_secs(30)
+            {
+                return entry.value.clone();
+            }
+        }
+    }
     let kinds: &[JsRuntimeKind] = match choice {
         JsRuntimeChoice::None => &[],
         JsRuntimeChoice::Deno => &[JsRuntimeKind::Deno],
         JsRuntimeChoice::Node => &[JsRuntimeKind::Node],
         JsRuntimeChoice::Auto => &PRIORITY,
     };
+    let mut found = None;
     for kind in kinds {
         if let Some(path) = find_kind(*kind) {
-            return Some(JsRuntime {
+            found = Some(JsRuntime {
                 kind: *kind,
                 path,
             });
+            break;
         }
     }
-    None
+    if let Ok(mut cache) = resolve_cache().lock() {
+        *cache = Some(ResolveCache {
+            choice,
+            at: std::time::Instant::now(),
+            value: found.clone(),
+        });
+    }
+    found
 }
 
 /// Đọc phiên bản của một JS runtime (ví dụ "deno 2.9.8").
@@ -223,6 +263,8 @@ pub async fn install_deno(
         }
     };
     crate::ytdlp::replace_file(&tmp_target, &target)?;
+    // Runtime vừa xuất hiện: bỏ cache dò cũ để lượt tải/probe kế tiếp thấy ngay.
+    clear_resolve_cache();
     Ok(ver)
 }
 
