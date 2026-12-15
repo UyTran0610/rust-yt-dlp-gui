@@ -11,6 +11,7 @@ pub mod paths;
 pub mod proc;
 pub mod selftest;
 pub mod settings;
+pub mod thumb;
 pub mod tools;
 pub mod urls;
 pub mod window;

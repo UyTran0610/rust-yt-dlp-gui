@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::settings::{CookieSource, JsRuntimeChoice};
@@ -217,7 +218,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     cmd.arg("--").arg(url);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
     let pid = child.id();
@@ -225,9 +226,47 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     // không chỉ tiến trình cha PyInstaller. Không kill_on_drop: sẽ giết cha
     // trước khi taskkill của guard kịp tìm thấy PID.
     let mut guard = crate::proc::KillTreeOnDrop::new(pid);
+    // Đọc tay thay vì `wait_with_output`: stdout cần đủ để parse JSON, còn
+    // stderr chỉ để dựng thông báo lỗi nên chỉ giữ đoạn cuối ~256 KB như
+    // đường tải — extractor hỏng có thể phun cảnh báo không giới hạn trong
+    // 120 giây chờ, không được để RAM phình theo.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        match stdout_pipe.as_mut() {
+            Some(pipe) => pipe.read_to_end(&mut buf).await.map(|_| buf),
+            None => Ok(buf),
+        }
+    };
+    let read_stderr = async move {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > 256_000 {
+                            let cut = buf.len() - 32_000;
+                            buf.drain(..cut);
+                        }
+                    }
+                }
+            }
+        }
+        buf
+    };
+    let joined_fut = async { tokio::join!(read_stdout, read_stderr, child.wait()) };
     let out = tokio::select! {
-        res = child.wait_with_output() => {
-            res.with_context(|| format!("Không chạy được {}", ytdlp.display()))?
+        joined = joined_fut => {
+            let (stdout_res, stderr, status_res) = joined;
+            let stdout = stdout_res
+                .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+            let status = status_res
+                .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+            std::process::Output { status, stdout, stderr }
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
             if let Some(pid) = pid {

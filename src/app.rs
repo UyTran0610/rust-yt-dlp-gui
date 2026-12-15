@@ -1,7 +1,7 @@
 //! Giao diện người dùng (egui): nhập URL, xem thẻ video, tải về, quản lý file
 //! đã tải, cài đặt công cụ.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,9 @@ use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
     SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
 };
+use crate::thumb::{cache_thumbnail, thumb_retry_due, thumb_uri, ThumbCache, ThumbCacheInner};
+#[cfg(test)]
+use crate::thumb::stable_hash;
 use crate::{clipboard, ffmpeg, info, jsruntime, paths, window, ytdlp};
 
 const SIZE_SECONDARY: f32 = 12.5;
@@ -36,13 +39,6 @@ const MAX_CONTENT_WIDTH: f32 = 760.0;
 const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Số video lấy thông tin song song.
 const FETCH_CONCURRENCY: usize = 4;
-/// Số ảnh thumbnail giữ trong bộ nhớ đệm (mỗi ảnh tối đa 5 MB).
-const MAX_THUMB_CACHE_ENTRIES: usize = 500;
-/// Trần dung lượng cho bộ đệm thumbnail: đếm theo byte, không chỉ số ảnh,
-/// để 500 ảnh lớn không phình thành hàng GB RAM.
-const MAX_THUMB_CACHE_BYTES: usize = 128 * 1024 * 1024;
-/// URL thumbnail lỗi chỉ bị chặn thử lại trong khoảng này (mạng rớt thoáng qua không chặn vĩnh viễn).
-const THUMB_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 /// Kết quả `is_file` của dòng lịch sử được giữ trong khoảng này thay vì chạm đĩa mỗi khung hình.
 const HISTORY_EXISTS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Số video trong playlist được lấy thông tin chi tiết trong một đợt.
@@ -161,51 +157,6 @@ fn apply_motion(style: &mut egui::Style, reduce: bool) {
     // Con trỏ nhấp nháy trong ô nhập cũng là chuyển động.
     style.visuals.text_cursor.blink = !reduce;
 }
-
-/// Cache thumbnail kèm thứ tự dùng gần nhất: ảnh đang hiện được chạm tới
-/// khi vẽ nên không bị trim đá ra trước ảnh ít dùng hơn.
-#[derive(Default)]
-struct ThumbCacheInner {
-    map: HashMap<String, Arc<[u8]>>,
-    /// Đầu hàng đợi là ảnh dùng ít gần nhất.
-    order: VecDeque<String>,
-}
-
-impl ThumbCacheInner {
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    fn contains_key(&self, url: &str) -> bool {
-        self.map.contains_key(url)
-    }
-
-    fn get_touch(&mut self, url: &str) -> Option<Arc<[u8]>> {
-        let bytes = self.map.get(url)?.clone();
-        if let Some(pos) = self.order.iter().position(|u| u == url) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(url.to_string());
-        Some(bytes)
-    }
-
-    fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
-        if self.map.contains_key(&url) {
-            if let Some(pos) = self.order.iter().position(|u| *u == url) {
-                self.order.remove(pos);
-            }
-        }
-        self.order.push_back(url.clone());
-        self.map.insert(url, bytes);
-    }
-
-    fn remove(&mut self, url: &str) {
-        self.order.retain(|u| u != url);
-        self.map.remove(url);
-    }
-}
-
-type ThumbCache = Arc<Mutex<ThumbCacheInner>>;
 
 /// Bảng màu của giao diện (sáng hoặc tối).
 #[derive(Clone, Copy)]
@@ -595,7 +546,19 @@ fn write_history_items(path: &Path, items: Vec<DownloadedItem>) -> Result<Histor
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<tokio::runtime::Runtime>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        let _ = paths::ensure_dirs();
+        // Thư mục dữ liệu không tạo được là lỗi đĩa/quyền, không phải "đang
+        // chạy bản khác" — báo đúng nguyên nhân và thoát mã khác 0 để script
+        // nhận ra khởi động thất bại.
+        if let Err(e) = paths::ensure_dirs() {
+            let _ = rfd::MessageDialog::new()
+                .set_title(paths::APP_TITLE)
+                .set_description(format!(
+                    "Không tạo được thư mục dữ liệu tạm ({}): {e}",
+                    paths::app_data_dir().display()
+                ))
+                .show();
+            std::process::exit(1);
+        }
         // Chỉ một bản GUI được chạy: hai bản cùng lúc tranh nhau file tạm
         // cài công cụ (`yt-dlp.exe.new`) và file tạm lưu cài đặt.
         let session_lock = match paths::SessionLock::start() {
@@ -1368,20 +1331,26 @@ impl App {
             let Ok(cards) = self.cards.lock() else {
                 return;
             };
-            let Ok(jobs) = self.manager.jobs.lock() else {
-                return;
-            };
-            let index: HashMap<&str, usize> = jobs
-                .iter()
-                .enumerate()
-                .map(|(i, j)| (j.id.as_str(), i))
-                .collect();
-            let outcome = |id: &str| {
-                index
-                    .get(id)
-                    .map(|&i| (jobs[i].status, jobs[i].path.clone()))
-            };
-            peek_finished(&cards, outcome, history::now_secs())
+            // Trường hợp thường mỗi frame: không thẻ nào chờ ghi — bỏ qua
+            // khoá jobs và dựng index thay vì làm việc đó rồi bỏ đi.
+            if !cards.iter().any(|c| c.job.is_some() && !c.saved) {
+                Vec::new()
+            } else {
+                let Ok(jobs) = self.manager.jobs.lock() else {
+                    return;
+                };
+                let index: HashMap<&str, usize> = jobs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| (j.id.as_str(), i))
+                    .collect();
+                let outcome = |id: &str| {
+                    index
+                        .get(id)
+                        .map(|&i| (jobs[i].status, jobs[i].path.clone()))
+                };
+                peek_finished(&cards, outcome, history::now_secs())
+            }
         };
         if finished.is_empty() {
             self.finished_pending_since = None;
@@ -1661,6 +1630,11 @@ impl App {
     }
 
     fn update_history(&mut self, change: impl FnOnce(&mut History)) {
+        // Lượt ghi nền đang chạy dở sẽ ghi bản chụp trước khi xoá đè lên:
+        // chờ nó xong rồi mới sửa, như đường `force` của collect_finished.
+        if self.history_save_rx.is_some() {
+            self.finish_history_save_blocking();
+        }
         match self.history.update(&self.history_path, change) {
             Ok(()) => {
                 self.history_generation = self.history_generation.wrapping_add(1);
@@ -2557,6 +2531,15 @@ impl App {
     /// theo codec mới rồi ghi đè vào chính thẻ đó (giữ nguyên thẻ đang tải và
     /// lịch sử tải của thẻ).
     fn refresh_cards_for_new_codec(&mut self) {
+        // Cùng luật với fetch_urls/start_download_as: không tự chạy đường dẫn
+        // yt-dlp riêng chưa được kiểm tra, kể cả qua đường làm mới codec.
+        if self.ytdlp_custom_unprobed() {
+            self.notice.set(
+                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                true,
+            );
+            return;
+        }
         let Some(ytdlp) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) else {
             return;
         };
@@ -6713,146 +6696,9 @@ async fn resolve_targets(
     .await
 }
 
-/// Tải ảnh thumbnail và lưu vào cache để thẻ video hiển thị.
-/// URL thumbnail do nguồn bên ngoài cấp: đọc theo chunk và bỏ nếu quá 5 MB,
-/// không nạp toàn bộ thân trả lời vào RAM.
-/// Giới hạn số ảnh trong bộ nhớ đệm thumbnail. Vượt quá thì bỏ bớt
-/// ảnh dùng ít nhất trước (ảnh nào cũng tải lại được khi cần).
-fn trim_thumb_cache(
-    cache: &mut ThumbCacheInner,
-    cap_entries: usize,
-    cap_bytes: usize,
-) -> Vec<String> {
-    let mut total: usize = cache.map.values().map(|b| b.len()).sum();
-    let mut evicted = Vec::new();
-    while cache.len() > cap_entries || total > cap_bytes {
-        let Some(key) = cache.order.pop_front() else {
-            break;
-        };
-        if let Some(v) = cache.map.remove(&key) {
-            total -= v.len();
-            evicted.push(key);
-        }
-    }
-    evicted
-}
-
-/// URL này tới lượt thử tải thumbnail lại chưa: chưa lỗi bao giờ hoặc đã
-/// hết thời gian chờ. Mục hết chờ bị gỡ khỏi danh sách lỗi luôn.
-fn thumb_retry_due(
-    failed: &mut HashMap<String, std::time::Instant>,
-    url: &str,
-    now: std::time::Instant,
-) -> bool {
-    match failed.get(url) {
-        None => true,
-        Some(at) if now.duration_since(*at) < THUMB_FAILURE_COOLDOWN => false,
-        Some(_) => {
-            failed.remove(url);
-            true
-        }
-    }
-}
-
 /// Kết quả `is_file` còn hạn trong cache: `Some` khi còn trong TTL, `None`
 /// khi chưa có/hết hạn — nơi gọi kiểm tra lại ở nền thay vì chạm đĩa ngay
 /// trên luồng UI.
-/// Địa chỉ IP thuộc mạng riêng/local — thumbnail từ nguồn ngoài không được
-/// trỏ vào đây (LAN của người dùng) dù là IP literal hay tên tự phân giải.
-fn ip_is_private(ip: &std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                // Các dải `is_private` của std không phủ: "this host" 0/8,
-                // CGNAT 100.64/10, 192.0.0/24, benchmark 198.18/15, reserved 240/4.
-                || o[0] == 0
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || o[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-            {
-                return true;
-            }
-            // Địa chỉ mapped/compatible (::ffff:127.0.0.1) nối tới IPv4 thật
-            // bên dưới OS — phải xét như IPv4, không xét như IPv6 riêng.
-            if let Some(v4) = v6.to_ipv4() {
-                return ip_is_private(&IpAddr::V4(v4));
-            }
-            let seg = v6.segments();
-            // Site-local cũ fec0::/10 và dải documentation 2001:db8::/32 không route ra ngoài.
-            (seg[0] & 0xffc0) == 0xfec0 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-        }
-    }
-}
-
-/// Host của URL thumbnail có được phép tải không: chặn IP riêng/local dạng
-/// literal và các tên local (`localhost`, `*.local`). Tên miền công khai
-/// còn phải qua kiểm tra DNS ở `thumbnail_url_allowed`.
-fn thumbnail_host_allowed(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    let bare = lower
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&lower);
-    if bare.is_empty() {
-        return false;
-    }
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return !ip_is_private(&ip);
-    }
-    !(bare == "localhost" || bare.ends_with(".localhost") || bare.ends_with(".local"))
-}
-
-/// URL thumbnail có được tải không: chỉ http/https, host không thuộc mạng
-/// riêng/local, và mọi địa chỉ DNS của host đều là địa chỉ công khai.
-/// Trả về các địa chỉ đã kiểm tra để nơi gọi nối đúng chúng (chống DNS
-/// rebinding: phân giải lại lúc nối có thể ra địa chỉ riêng khác).
-async fn thumbnail_url_allowed(url: &str) -> Option<Vec<std::net::SocketAddr>> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    if !thumbnail_host_allowed(host) {
-        return None;
-    }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(vec![std::net::SocketAddr::new(ip, port)]);
-    }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| ip_is_private(&a.ip())) {
-        return None;
-    }
-    Some(addrs)
-}
-
-/// Client nối đúng các địa chỉ đã kiểm tra cho host này: reqwest không
-/// phân giải lại tên nên DNS đổi đáp án giữa kiểm tra và nối không lọt được.
-fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("rust-yt-dlp-gui/", env!("CARGO_PKG_VERSION")))
-        .resolve_to_addrs(host, addrs)
-        .build()
-        .ok()
-}
-
 fn cached_file_exists(
     cache: &HashMap<PathBuf, (bool, std::time::Instant)>,
     path: &Path,
@@ -6863,155 +6709,6 @@ fn cached_file_exists(
         .get(path)
         .filter(|(_, at)| now.duration_since(*at) < ttl)
         .map(|(exists, _)| *exists)
-}
-
-/// Thu nhỏ thumbnail về bề rộng hiển thị (gấp đôi 120px cho màn DPI cao) trước khi cache:
-/// bản đã giải mã trong egui giữ nguyên kích thước ảnh gốc, ảnh 1280px tốn RAM gấp ~28 lần ảnh 240px.
-fn downscale_thumb_bytes(bytes: &[u8]) -> Vec<u8> {
-    // Đọc kích thước từ header trước: ảnh khai báo quá lớn (bom giải nén) bị
-    // loại ngay, không đưa xuống bộ giải mã rồi vào egui decode lần nữa.
-    // Trả Vec rỗng làm dấu hiệu loại; nơi gọi không cache gì cả.
-    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_dimensions().ok());
-    if let Some((w, h)) = dims {
-        if w > 2000 || h > 2000 {
-            return Vec::new();
-        }
-    }
-    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-    {
-        Ok(r) => r,
-        Err(_) => return bytes.to_vec(),
-    };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(2000);
-    limits.max_image_height = Some(2000);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let Ok(img) = reader.decode() else {
-        return bytes.to_vec();
-    };
-    if img.width() <= 240 {
-        return bytes.to_vec();
-    }
-    let small = img.thumbnail(240, 160);
-    let mut out = Vec::new();
-    match small.write_to(
-        &mut std::io::Cursor::new(&mut out),
-        image::ImageFormat::Jpeg,
-    ) {
-        Ok(()) => out,
-        Err(_) => bytes.to_vec(),
-    }
-}
-
-/// Tải + cache một thumbnail. Trả `false` khi tải/giải mã hỏng để nơi gọi đánh dấu không thử lại.
-async fn cache_thumbnail(
-    client: &reqwest::Client,
-    thumbs: &ThumbCache,
-    url: String,
-    ctx: Option<egui::Context>,
-) -> bool {
-    const MAX_THUMB_BYTES: usize = 5_000_000;
-    if url.is_empty() {
-        return false;
-    }
-    // Đã có trong cache thì không tải lại (fetch lại cùng URL, mục Đã tải đã preload...).
-    if thumbs.lock().map(|t| t.contains_key(&url)).unwrap_or(false) {
-        return true;
-    }
-    // URL thumbnail do trang ngoài cấp và được tải tự động khi vẽ thẻ:
-    // không để nó trỏ vào mạng riêng/local của người dùng, kể cả qua
-    // chuyển hướng — tự đi từng bước chuyển hướng và kiểm tra mỗi đích.
-    let mut current_url = url.clone();
-    let mut hops = 0usize;
-    let mut resp = loop {
-        let Some(addrs) = thumbnail_url_allowed(&current_url).await else {
-            return false;
-        };
-        // IP literal đã kiểm tra ở trên thì nối thẳng; tên miền phải nối
-        // đúng các địa chỉ vừa kiểm tra qua client ghim (xem `pinned_client`).
-        let request_client = match reqwest::Url::parse(&current_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-        {
-            Some(host) if host.parse::<std::net::IpAddr>().is_ok() => client.clone(),
-            Some(host) => match pinned_client(&host, &addrs) {
-                Some(c) => c,
-                None => return false,
-            },
-            None => return false,
-        };
-        let r = match request_client.get(&current_url).send().await {
-            Ok(r) => r,
-            Err(_) => return false,
-        };
-        if !r.status().is_redirection() {
-            break r;
-        }
-        // Quá 5 bước chuyển hướng thì bỏ qua như một URL hỏng.
-        hops += 1;
-        if hops > 5 {
-            return false;
-        }
-        let Some(location) = r
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-        else {
-            return false;
-        };
-        let Ok(base) = reqwest::Url::parse(&current_url) else {
-            return false;
-        };
-        let Ok(next) = base.join(&location) else {
-            return false;
-        };
-        current_url = next.to_string();
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let mut bytes: Vec<u8> = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if bytes.len() + chunk.len() > MAX_THUMB_BYTES {
-                    return false;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return false,
-        }
-    }
-    let bytes = match tokio::task::spawn_blocking(move || downscale_thumb_bytes(&bytes)).await {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    if bytes.is_empty() {
-        return false;
-    }
-    let evicted = {
-        let Ok(mut t) = thumbs.lock() else {
-            return false;
-        };
-        t.insert(url, bytes.into());
-        trim_thumb_cache(&mut t, MAX_THUMB_CACHE_ENTRIES, MAX_THUMB_CACHE_BYTES)
-    };
-    // Dọn cả bản đã giải mã tương ứng, nếu không decode cache của egui phình vô hạn.
-    if let Some(ctx) = ctx {
-        for key in &evicted {
-            ctx.forget_image(&thumb_uri(key));
-        }
-        // Đánh thức frame để thẻ/row đang hiện placeholder vẽ ảnh vừa về.
-        ctx.request_repaint();
-    }
-    true
 }
 
 /// Đường dẫn công cụ riêng đã có file nhưng chưa được chạy thử (chưa có
@@ -7095,6 +6792,15 @@ fn splice_playlist_entries(
         let mut card = Card::new(entry.url.clone());
         card.title = entry.title.clone();
         new_cards.push(Arc::new(card));
+    }
+    if new_cards.is_empty() {
+        // Không mục nào thêm được (toàn trùng thẻ sẵn có hoặc hết ngân sách):
+        // giữ thẻ playlist kèm lý do thay vì để nó biến mất không dấu vết.
+        existing.insert(url.to_string());
+        Arc::make_mut(&mut cards[pos]).state = CardState::InfoError(
+            "Không thêm được video nào từ danh sách này (đã có sẵn hoặc vượt giới hạn)".into(),
+        );
+        return truncated;
     }
     cards.splice(pos..pos + 1, new_cards);
     truncated
@@ -7221,21 +6927,6 @@ fn format_bytes(bytes: f64) -> String {
 /// Định dạng dung lượng gọn (bỏ phần thập phân khi tròn).
 fn format_bytes_short(bytes: f64) -> String {
     format_bytes(bytes).replace(".0 ", " ")
-}
-
-/// URI dùng cho cả bytes cache lẫn decode cache của egui — phải thống nhất để `forget_image` đúng khoá.
-fn thumb_uri(url: &str) -> String {
-    format!("bytes://thumb_{}", stable_hash(url))
-}
-
-/// Hash ổn định để tạo khoá texture cho ảnh.
-fn stable_hash(text: &str) -> u64 {
-    let mut hash: u64 = 14695981039346656037;
-    for byte in text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(1099511628211);
-    }
-    hash
 }
 
 #[cfg(test)]
@@ -7771,6 +7462,24 @@ mod tests {
     }
 
     #[test]
+    fn splice_playlist_entries_keeps_placeholder_when_all_duplicates() {
+        let mut cards = vec![
+            splice_test_card("playlist", "Playlist"),
+            splice_test_card("https://a.com/old", "Có sẵn"),
+        ];
+        let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
+        let entries = vec![splice_test_entry("https://a.com/old", "trùng thẻ cũ")];
+        let mut budget = 5usize;
+        let truncated =
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &entries, &mut budget);
+        assert_eq!(truncated, 0);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].url, "playlist");
+        assert!(matches!(cards[0].state, CardState::InfoError(_)));
+        assert!(existing.contains("playlist"));
+    }
+
+    #[test]
     fn refresh_apply_info_skips_busy_card() {
         let mut c = Card::new("https://a.com/x".to_string());
         c.state = CardState::Ready;
@@ -7871,52 +7580,6 @@ mod tests {
         assert_eq!(skipped.len(), 3);
     }
 
-    #[test]
-    fn thumb_cache_trim_evicts_down_to_cap() {
-        let mut cache = ThumbCacheInner::default();
-        for i in 0..5 {
-            cache.insert(format!("u{i}"), Arc::from(vec![1u8].into_boxed_slice()));
-        }
-        trim_thumb_cache(&mut cache, 2, usize::MAX);
-        assert_eq!(cache.len(), 2);
-        trim_thumb_cache(&mut cache, 10, usize::MAX);
-        assert_eq!(cache.len(), 2);
-        // Trần theo byte: thêm ảnh 10 byte, trần 15 byte → tổng không vượt 15.
-        for i in 0..3 {
-            cache.insert(
-                format!("big{i}"),
-                Arc::from(vec![1u8; 10].into_boxed_slice()),
-            );
-        }
-        trim_thumb_cache(&mut cache, 10, 15);
-        assert!(cache.map.values().map(|b| b.len()).sum::<usize>() <= 15);
-    }
-
-    #[test]
-    fn downscale_rejects_oversized_dimensions() {
-        use std::io::Cursor;
-        // Ảnh đen đặc 2001x2000 nén PNG còn rất nhỏ nhưng giải mã tốn ~12 MB;
-        // lớn hơn nữa (10000x10000) là bom RAM. Phải bị loại trước khi vào cache/egui decode.
-        let img = image::DynamicImage::new_rgb8(2001, 2000);
-        let mut png = Vec::new();
-        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        assert!(downscale_thumb_bytes(&png).is_empty());
-    }
-
-    #[test]
-    fn downscale_thumb_shrinks_wide_image_to_display_width() {
-        use std::io::Cursor;
-        let img = image::DynamicImage::new_rgb8(800, 400);
-        let mut png = Vec::new();
-        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let small = downscale_thumb_bytes(&png);
-        let decoded = image::load_from_memory(&small).unwrap();
-        assert_eq!(decoded.width(), 240);
-        assert!(small.len() < png.len());
-    }
-
     
     #[test]
     fn failed_card_can_be_retried_but_finished_one_cannot() {
@@ -7983,36 +7646,6 @@ mod tests {
     }
 
     #[test]
-    fn thumb_cache_evicts_least_recently_used() {
-        let mut cache = ThumbCacheInner::default();
-        for i in 0..5 {
-            cache.insert(format!("u{i}"), Arc::from(vec![1u8].into_boxed_slice()));
-        }
-        // Ảnh đang hiện được chạm tới → không bị đá ra đầu tiên.
-        assert!(cache.get_touch("u0").is_some());
-        trim_thumb_cache(&mut cache, 2, usize::MAX);
-        assert_eq!(cache.len(), 2);
-        assert!(cache.contains_key("u0"));
-        assert!(cache.contains_key("u4"));
-        assert!(!cache.contains_key("u1"));
-    }
-
-    #[test]
-    fn thumb_failure_retry_due_after_cooldown() {
-        let mut failed: HashMap<String, std::time::Instant> = HashMap::new();
-        let now = std::time::Instant::now();
-        // Chưa từng lỗi → được thử.
-        assert!(thumb_retry_due(&mut failed, "u", now));
-        failed.insert("u".to_string(), now);
-        // Mới lỗi → chưa thử lại.
-        assert!(!thumb_retry_due(&mut failed, "u", now));
-        // Hết thời gian chờ → được thử lại và được gỡ khỏi danh sách lỗi.
-        let later = now + std::time::Duration::from_secs(61);
-        assert!(thumb_retry_due(&mut failed, "u", later));
-        assert!(!failed.contains_key("u"));
-    }
-
-    #[test]
     fn cached_file_exists_respects_ttl() {
         use std::time::{Duration, Instant};
         let path = std::env::temp_dir().join(format!(
@@ -8075,53 +7708,6 @@ mod tests {
         let dropped = drop_to_card_cap(&mut cards, 1, 2, &statuses);
         assert!(dropped.is_empty());
         assert_eq!(cards.len(), 2);
-    }
-
-    #[test]
-    fn thumbnail_host_rejects_private_and_local_hosts() {
-        for host in [
-            "127.0.0.1",
-            "192.168.1.1",
-            "10.0.0.5",
-            "172.16.0.1",
-            "169.254.1.1",
-            "0.0.0.0",
-            "::1",
-            "localhost",
-            "foo.localhost",
-            "printer.local",
-            "",
-            // IPv4-mapped IPv6 trỏ vào loopback/LAN: OS nối tới IPv4 thật.
-            "::ffff:127.0.0.1",
-            "::ffff:7f00:1",
-            "::ffff:192.168.1.1",
-            // Dải không phải địa chỉ public toàn cầu.
-            "100.64.1.5",
-            "0.1.2.3",
-            "192.0.0.9",
-            "198.18.0.5",
-            "240.0.0.1",
-        ] {
-            assert!(!thumbnail_host_allowed(host), "{host}");
-        }
-        assert!(thumbnail_host_allowed("8.8.8.8"));
-        assert!(thumbnail_host_allowed("::ffff:8.8.8.8"));
-        assert!(thumbnail_host_allowed("172.32.0.1"));
-        assert!(thumbnail_host_allowed("i.ytimg.com"));
-    }
-
-    #[tokio::test]
-    async fn thumbnail_url_rejects_local_targets() {
-        for url in [
-            "http://127.0.0.1/x.jpg",
-            "http://192.168.1.10/x.jpg",
-            "http://localhost/x.jpg",
-            "file:///etc/passwd",
-            "http://[::ffff:127.0.0.1]/x.jpg",
-        ] {
-            assert!(thumbnail_url_allowed(url).await.is_none(), "{url}");
-        }
-        assert!(thumbnail_url_allowed("https://8.8.8.8/x.jpg").await.is_some());
     }
 
     #[test]

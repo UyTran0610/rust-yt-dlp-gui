@@ -519,11 +519,7 @@ impl SponsorBlockMode {
 }
 
 impl Settings {
-    pub fn load() -> Result<Self> {
-        Ok(Self::load_from_report(&paths::settings_file())?.0)
-    }
-
-    /// Như [`Settings::load`], kèm thông báo khi phải đặt lại dữ liệu:
+    /// Đọc cài đặt kèm thông báo khi phải đặt lại dữ liệu:
     /// file hỏng hẳn đã được giữ thành `.bak`, hoặc vài trường không hợp lệ
     /// (ví dụ giá trị enum của bản khác) đã lùi về mặc định.
     pub(crate) fn load_with_notice() -> Result<(Self, Option<String>)> {

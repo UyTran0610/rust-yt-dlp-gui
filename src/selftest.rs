@@ -1,8 +1,8 @@
-//! Chế độ tự kiểm tra (`--selftest`) — chạy không cần GUI để kiểm tra phần lõi.
+//! Chế độ tự kiểm tra chạy qua CLI `ytdlp-check` (không cần GUI):
 //!
 //! ```text
-//! rust-yt-dlp-gui.exe --selftest            # kiểm tra yt-dlp + ffmpeg
-//! rust-yt-dlp-gui.exe --selftest <url>      # kiểm tra thêm việc đọc metadata
+//! ytdlp-check.exe               # kiểm tra yt-dlp + ffmpeg
+//! ytdlp-check.exe <url>         # kiểm tra thêm việc đọc metadata
 //! ```
 
 use anyhow::Result;

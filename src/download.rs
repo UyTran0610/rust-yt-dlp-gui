@@ -792,10 +792,15 @@ impl RunCtx {
             let ctx = self.clone();
             let task_id = id.clone();
             self.spawner.spawn(async move {
-                let _guard = SchedGuard {
-                    sched: Arc::clone(&ctx.sched),
-                };
-                run_job(ctx.clone(), task_id, url, title, mode, format_id, options).await;
+                {
+                    let _guard = SchedGuard {
+                        sched: Arc::clone(&ctx.sched),
+                    };
+                    run_job(ctx.clone(), task_id, url, title, mode, format_id, options).await;
+                }
+                // Guard phải thả slot trước: gọi schedule() trong lúc guard còn
+                // sống thì bộ đếm vẫn đủ 3 chỗ, job chờ bị bỏ rơi vĩnh viễn nếu
+                // cả 3 job cùng kết thúc trong cùng một khoảnh khắc.
                 ctx.schedule();
             });
         }
@@ -1687,17 +1692,18 @@ fn apply_progress(job: &mut Job, parts: &[&str]) {
         job.stream_finished = true;
     }
 
-    // Chuyển luồng khi luồng trước đã xong hẳn: báo `finished`, chạm tổng,
-    // hoặc không rõ tổng dung lượng. Byte tụt giữa chừng mà luồng chưa xong
-    // là yt-dlp đang thử tải lại, không phải luồng mới. `total_bytes_estimate`
-    // có thể lớn thừa (950 < 1000) nên không chỉ dựa vào chạm tổng.
+    // Chuyển luồng khi luồng trước đã xong hẳn: báo `finished` hoặc chạm tổng.
+    // Byte tụt giữa chừng mà luồng chưa xong là yt-dlp đang thử tải lại, không
+    // phải luồng mới — kể cả khi không rõ tổng dung lượng (stream_total == 0):
+    // lấy đó làm dấu chuyển luồng sẽ cộng trùng byte đã tải dở vào done_bytes.
+    // `total_bytes_estimate` có thể lớn thừa (950 < 1000) nên không chỉ dựa
+    // vào chạm tổng.
     let new_stream = match downloaded {
         Some(d) => {
             d < job.stream_downloaded
                 && job.stream_downloaded > 0
                 && (job.stream_finished
-                    || job.stream_total == 0
-                    || job.stream_downloaded >= job.stream_total)
+                    || (job.stream_total > 0 && job.stream_downloaded >= job.stream_total))
         }
         None => false,
     };
@@ -2419,6 +2425,20 @@ mod tests {
     }
 
     #[test]
+    fn progress_reset_with_unknown_total_is_retry_not_new_stream() {
+        let mut j = job(FormatMode::Video);
+        // Không có tổng lẫn ước lượng: byte tụt giữa chừng là thử tải lại.
+        let before: Vec<&str> = vec!["downloading", "800", "NA", "NA", "250", "2"];
+        apply_progress(&mut j, &before);
+        let after: Vec<&str> = vec!["downloading", "100", "NA", "NA", "250", "5"];
+        apply_progress(&mut j, &after);
+        assert_eq!(j.stream_index, 0);
+        assert_eq!(j.stream_label(), "Đang tải video");
+        assert_eq!(j.done_bytes, 0);
+        assert_eq!(j.downloaded, 100);
+    }
+
+    #[test]
     fn progress_finished_switches_stream_before_estimate_reached() {
         let mut j = job(FormatMode::Video);
         // Estimate 1000 (parts[3]) nhưng luồng dừng ở 950 rồi báo finished.
@@ -2550,31 +2570,36 @@ mod tests {
             .build()
             .expect("không tạo được runtime");
         rt.block_on(async {
-            let manager = JobManager::new_current(ToolConfig {
-                // Đường dẫn không tồn tại → mỗi job sẽ báo lỗi ngay.
-                ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
-                ffmpeg: None,
-                ytdlp_version: None,
-                output_dir: paths::session_tmp_dir().join("selftest-output"),
-            });
+            // Lặp nhiều vòng: lỗi cũ (gọi schedule() trước khi thả slot) chỉ
+            // kẹt hàng chờ khi cả 3 job đầu cùng kết thúc một lúc — một vòng
+            // đơn lẻ có thể bỏ sót.
+            for round in 0..20 {
+                let manager = JobManager::new_current(ToolConfig {
+                    // Đường dẫn không tồn tại → mỗi job sẽ báo lỗi ngay.
+                    ytdlp: PathBuf::from("khong-ton-tai-yt-dlp"),
+                    ffmpeg: None,
+                    ytdlp_version: None,
+                    output_dir: paths::session_tmp_dir().join("selftest-output"),
+                });
 
-            let ids: Vec<String> = (0..5)
-                .map(|i| {
-                    manager.start(
-                        format!("https://example.com/{i}"),
-                        format!("video {i}"),
-                        FormatMode::Video,
-                        None,
-                    )
-                })
-                .collect();
+                let ids: Vec<String> = (0..5)
+                    .map(|i| {
+                        manager.start(
+                            format!("https://example.com/r{round}/{i}"),
+                            format!("video {round}-{i}"),
+                            FormatMode::Video,
+                            None,
+                        )
+                    })
+                    .collect();
 
-            for id in &ids {
-                assert_eq!(
-                    wait_terminal(&manager, id).await,
-                    JobStatus::Error,
-                    "job {id} không kết thúc bằng lỗi như kỳ vọng"
-                );
+                for id in &ids {
+                    assert_eq!(
+                        wait_terminal(&manager, id).await,
+                        JobStatus::Error,
+                        "vòng {round}: job {id} không kết thúc bằng lỗi như kỳ vọng"
+                    );
+                }
             }
         });
     }
@@ -2592,6 +2617,137 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("job {id} không tới trạng thái cuối");
+    }
+
+    /// End-to-end với yt-dlp giả (biên dịch từ một đoạn Rust nhỏ bằng rustc,
+    /// không cần script theo hệ điều hành): phát dòng tiến độ `__DL__`, tạo
+    /// file ở thư mục tạm của job rồi thoát 0. Kiểm chứng cả đường thành
+    /// công (file tới thư mục lưu) lẫn huỷ giữa chừng (không còn file nào).
+    /// Chế độ ngủ bật bằng biến môi trường nên hai pha phải chạy tuần tự
+    /// trong một test, không đặt biến dùng chung giữa các test song song.
+    #[test]
+    fn run_job_with_fake_ytdlp_downloads_and_cancels() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-fake-ytdlp-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("fake_yt_dlp.rs");
+        std::fs::write(
+            &src,
+            r#"
+use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-o" {
+            out = args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    println!("__DL__|downloading|500|1000|NA|100|5");
+    let _ = std::io::stdout().flush();
+    if std::env::var("FAKE_YTDLP_SLEEP").is_ok() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    if let Some(o) = out {
+        let p = std::path::Path::new(&o);
+        let dest = p.parent().unwrap().join("fake.mp4");
+        std::fs::write(dest, b"fake-video").unwrap();
+    }
+    println!("__DL__|finished|1000|1000|NA|100|0");
+}
+"#,
+        )
+        .unwrap();
+        let exe_name = if cfg!(windows) {
+            "fake-yt-dlp.exe"
+        } else {
+            "fake-yt-dlp"
+        };
+        let fake = base.join(exe_name);
+        let built = std::process::Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&fake)
+            .status()
+            .expect("không chạy được rustc để biên dịch yt-dlp giả");
+        assert!(built.success(), "rustc biên dịch yt-dlp giả thất bại");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &fake,
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        rt.block_on(async {
+            // Pha 1: tải thành công.
+            std::env::remove_var("FAKE_YTDLP_SLEEP");
+            let out_dir = base.join("out-ok");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let manager = JobManager::new_current(ToolConfig {
+                ytdlp: fake.clone(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: out_dir.clone(),
+            });
+            let id = manager.start(
+                "https://example.com/fake".into(),
+                "fake video".into(),
+                FormatMode::Video,
+                None,
+            );
+            assert_eq!(wait_terminal(&manager, &id).await, JobStatus::Done);
+            let job = manager.find(&id).expect("job biến mất sau khi xong");
+            let path = job.path.clone().expect("job xong nhưng không có path");
+            assert_eq!(path.parent(), Some(out_dir.as_path()));
+            assert_eq!(std::fs::read(&path).unwrap(), b"fake-video");
+
+            // Pha 2: yt-dlp giả treo, huỷ giữa chừng.
+            std::env::set_var("FAKE_YTDLP_SLEEP", "1");
+            let out_dir2 = base.join("out-cancel");
+            std::fs::create_dir_all(&out_dir2).unwrap();
+            let manager2 = JobManager::new_current(ToolConfig {
+                ytdlp: fake.clone(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: out_dir2.clone(),
+            });
+            let id2 = manager2.start(
+                "https://example.com/fake-slow".into(),
+                "fake slow".into(),
+                FormatMode::Video,
+                None,
+            );
+            let mut downloading = false;
+            for _ in 0..400 {
+                if matches!(
+                    manager2.find(&id2).map(|j| j.status),
+                    Some(JobStatus::Downloading | JobStatus::Merging)
+                ) {
+                    downloading = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(downloading, "job ngủ không tới trạng thái đang tải");
+            manager2.cancel(&id2);
+            assert_eq!(wait_terminal(&manager2, &id2).await, JobStatus::Cancelled);
+            std::env::remove_var("FAKE_YTDLP_SLEEP");
+            assert_eq!(
+                std::fs::read_dir(&out_dir2).unwrap().count(),
+                0,
+                "job bị huỷ không được để lại file trong thư mục lưu"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Huỷ một job còn đang chờ trong hàng: job đó không được chạy, và
