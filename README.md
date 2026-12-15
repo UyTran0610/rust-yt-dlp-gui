@@ -63,9 +63,11 @@ Trong gói zip có:
 ## Cách sử dụng
 
 1. **Dán link** vào ô nhập. Nếu có nhiều link, mỗi link một dòng.
-2. **Chọn loại file:** **Video MP4** hoặc **Âm thanh MP3**.
+2. **Chọn loại file:** **MP4** (video) hoặc **MP3** (chỉ âm thanh). Nút thứ hai đổi tên theo định dạng âm thanh chọn
+   trong **Cài đặt**.
 3. **Lấy thông tin.** Khi bạn dán link, ứng dụng tự làm bước này. Bạn cũng có thể bấm nút **Lấy thông tin**.
-4. **Chọn chất lượng** nếu muốn, rồi bấm nút tải trên từng video hoặc **Tải tất cả**.
+4. **Chọn chất lượng** nếu muốn, rồi bấm nút tải trên từng video, hoặc nút **Tải … đã chọn** ở cuối danh sách để
+   tải nhiều video một lượt.
 5. **Mở file.** Khi tải xong, bấm **Mở thư mục** để xem file, hoặc **Lưu thành...** để lưu bản sao sang nơi khác.
 
 Video được lưu vào thư mục Downloads (nếu không có thì lưu ra Desktop). Bạn có thể đổi thư mục lưu trong
@@ -83,8 +85,8 @@ không còn đang tải.
 
 ### Tìm video ngay trong ứng dụng
 
-Không có link? Gõ theo dạng `ytsearch5:tên bài hát` để lấy 5 kết quả tìm kiếm từ YouTube. Mỗi từ khóa viết trên
-một dòng.
+Không có link? Gõ theo dạng `ytsearch5:tên bài hát` để lấy 5 kết quả tìm kiếm từ YouTube. Mỗi lượt tìm viết trên
+một dòng riêng, dòng nào cũng phải bắt đầu bằng `ytsearch`.
 
 ## Tính năng
 
@@ -97,18 +99,21 @@ một dòng.
   trên giây trở lên được ghi thêm số khung hình, ví dụ `1080p60`.
 - **Hai chế độ định dạng nén (codec):**
   - *Chất lượng cao nhất:* hình ảnh tốt nhất, nhưng có thể dùng AV1 hoặc VP9 mà một số thiết bị không mở được.
-  - *Tương thích:* dùng H.264 và AAC, mở được trên iPhone, Smart TV, Premiere…
+  - *Ưu tiên tương thích (H.264):* ưu tiên H.264 và AAC để mở được trên iPhone, Smart TV, Premiere… Đổi lại,
+    YouTube thường chỉ có H.264 tới 1080p.
 
 ### Tải nhiều video cùng lúc
 
 - Dán nhiều link một lần, link trùng tự được loại bỏ.
 - Nạp danh sách link từ file `.txt` bằng nút **Nhập file .txt**.
 - Hỗ trợ **playlist, kênh YouTube, album, trang cá nhân**: ứng dụng tự liệt kê các video bên trong. Bạn có thể
-  chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5).
-- Có ba cách xử lý link:
-  - *Tự động:* link của một video thì chỉ lấy video đó, link kênh hoặc playlist thì lấy toàn bộ.
-  - *Luôn bung:* luôn lấy toàn bộ danh sách.
-  - *Chỉ video này:* chỉ lấy một video.
+  chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5). Mỗi đợt lấy tối đa
+  500 video.
+- Có ba cách xử lý link (chọn trong **Cài đặt > Playlist & livestream**):
+  - *Tự động theo link:* link của một video thì chỉ lấy video đó, link kênh hoặc playlist thì lấy toàn bộ. Với link
+    video nằm trong playlist, thẻ video có thêm nút **Lấy cả playlist**.
+  - *Tải cả playlist/kênh:* luôn lấy toàn bộ danh sách.
+  - *Chỉ một video:* chỉ lấy một video.
 - Tải cùng lúc tối đa 3 video. Các video còn lại xếp hàng chờ và vẫn hủy được.
 
 ### Theo dõi quá trình tải
@@ -129,25 +134,28 @@ Các tùy chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổi
 | File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khóa cookie). |
 | Proxy | Khi cần đi qua máy chủ trung gian, ví dụ `socks5://127.0.0.1:1080`. |
 | Giới hạn tốc độ | Khi không muốn việc tải chiếm hết đường truyền, ví dụ `2M`. |
-| Tải nhanh nhiều luồng | Tăng tốc với những video được chia thành nhiều mảnh. |
+| Số mảnh tải cùng lúc (mỗi video) | Tăng tốc với những video được chia thành nhiều mảnh. |
 
 ### Phụ đề và thông tin file
 
-- **Phụ đề:** nhúng vào video hoặc tải thành file `.srt` riêng; lấy được cả phụ đề tự động của YouTube. Ngôn ngữ
-  mặc định là tiếng Việt và tiếng Anh (`vi,en.*`). Có thể chuyển đổi định dạng phụ đề (ví dụ sang `srt`).
-- **Thông tin bài hát, video:** ghi tên bài, ca sĩ, album… vào file và giữ danh sách chương (chapter).
+- **Phụ đề:** nhúng vào video hoặc lưu thành file riêng; lấy được cả phụ đề tự động của YouTube. Ngôn ngữ mặc định
+  là tiếng Việt và tiếng Anh (`vi,en.*`). File riêng giữ định dạng gốc của trang; muốn có file `.srt`, điền `srt` vào
+  ô chuyển định dạng (cần ffmpeg).
+- **Thông tin bài hát, video:** ghi tên bài, ca sĩ, album… và ảnh bìa vào file, giữ danh sách chương (chapter).
 
 ### Cắt và chia video
 
-- **SponsorBlock:** cắt bỏ hoặc đánh dấu các đoạn quảng cáo tài trợ, đoạn mở đầu, đoạn kết (cần ffmpeg).
-- **Tải một đoạn:** nhập khoảng thời gian, ví dụ `*01:20-03:45` để tải từ 1 phút 20 giây đến 3 phút 45 giây.
-- **Tách theo chương:** chia video dài thành nhiều file, mỗi chương một file.
+- **SponsorBlock** (chỉ cho YouTube, cần ffmpeg): cắt bỏ hoặc đánh dấu đoạn quảng cáo tài trợ. Muốn xử lý cả đoạn
+  mở đầu, đoạn kết thì điền `sponsor,intro,outro` vào ô loại đoạn.
+- **Tải một đoạn:** nhập khoảng thời gian, ví dụ `*01:20-03:45` để tải từ 1 phút 20 giây đến 3 phút 45 giây (cần ffmpeg).
+  Giá trị này áp dụng cho mọi video tải sau đó, nên nhớ xoá khi xong.
+- **Tách theo chương:** chia video dài thành nhiều file, mỗi chương một file (cần ffmpeg).
 
 ### Playlist lớn và livestream
 
-- **Nhớ video đã tải:** bỏ qua video cũ khi bạn tải lại cùng một playlist hoặc kênh.
+- **Bỏ qua video đã tải trước đây:** không tải lại video cũ khi bạn tải lại cùng một playlist hoặc kênh.
 - **Nghỉ giữa các video** và **bộ lọc video:** hữu ích khi tải playlist lớn.
-- **Livestream:** tải lại từ đầu buổi phát, hoặc chờ đến khi buổi phát bắt đầu (ứng dụng tự thử lại sau mỗi
+- **Livestream:** tải từ đầu buổi phát (chỉ một số trang hỗ trợ), hoặc chờ đến khi buổi phát bắt đầu (ứng dụng tự thử lại sau mỗi
   10 đến 60 giây).
 
 ### Đặt tên file
@@ -166,7 +174,8 @@ Mẫu có thư mục con được giữ nguyên cấu trúc thư mục khi lưu.
 
 ### Giao diện
 
-Chọn giao diện sáng, tối hoặc theo cài đặt của hệ thống.
+Chọn giao diện sáng, tối hoặc theo cài đặt của hệ thống. Bạn cũng có thể đổi cỡ chữ và nút (90–150%) hoặc giảm
+hiệu ứng chuyển động.
 
 ## Các công cụ đi kèm và cách cập nhật
 
@@ -187,13 +196,13 @@ Chọn giao diện sáng, tối hoặc theo cài đặt của hệ thống.
 2. Bấm **Kiểm tra cập nhật**.
 3. Nếu có bản mới, bấm **Cập nhật lên …**.
 
-Ứng dụng cũng tự kiểm tra khi khởi động, tải bản phát hành mới nhất từ GitHub, hiển thị tiến trình và thay thế
-bản cũ.
+Khi khởi động, ứng dụng cũng tự kiểm tra (tối đa một lần mỗi ngày); nếu có bản mới thì tải từ GitHub, hiển thị tiến
+trình và thay thế bản cũ. Việc tự cập nhật chỉ áp dụng cho bản yt-dlp do ứng dụng tải về.
 
 Có hai kênh cập nhật để chọn trong Cài đặt:
 
 - **Ổn định:** bản chính thức, khoảng một tháng ra một lần. Phù hợp với đa số người dùng.
-- **Nightly:** bản mới dựng hằng đêm, sửa lỗi nhanh hơn. Nên dùng khi YouTube vừa thay đổi và bản ổn định bị lỗi.
+- **Thử nghiệm** (nightly): bản mới dựng hằng đêm, sửa lỗi nhanh hơn. Nên dùng khi YouTube vừa thay đổi và bản ổn định bị lỗi.
 
 ### Cài đặt cho YouTube (JavaScript runtime)
 
@@ -206,34 +215,35 @@ Nếu máy bạn chưa có, chỉ cần vào **Cài đặt** và bấm **Tải D
 
 Trong **Cài đặt**, mục **ffmpeg**:
 
-- Bấm **Tải ffmpeg** để tải hoặc tải lại.
+- Khi chưa có, bấm **Tải ffmpeg**. Nếu lần tải trước lỗi, nút đổi thành **Thử tải lại**.
 - Khi đã cài, bấm **Kiểm tra cập nhật**. Nếu có bản mới, nút **Cập nhật lên …** sẽ hiện ra.
 
-Nếu thiếu ffmpeg, các tác vụ cần đến nó (ghép video, đổi định dạng âm thanh, nhúng phụ đề, ảnh bìa, thông tin
-file, cắt đoạn SponsorBlock) sẽ báo lỗi kèm hướng dẫn cài đặt.
+Nếu thiếu ffmpeg, lượt tải cần đến nó (tải video, đổi định dạng âm thanh, nhúng phụ đề, ảnh bìa, thông tin file,
+cắt đoạn…) sẽ xếp hàng chờ. Trên Windows, bấm **Cài ffmpeg ngay** trên thông báo, cài xong ứng dụng tự tải tiếp.
 
 ### Dùng công cụ có sẵn trên máy
 
-Nếu muốn dùng yt-dlp hoặc ffmpeg đã cài sẵn, điền đường dẫn vào ô tương ứng trong **Cài đặt** (ví dụ ô
-**yt-dlp.exe**, dùng được cả bản cài bằng `pip`). Khi đã đặt đường dẫn ffmpeg riêng, ứng dụng không tự tải ffmpeg nữa. Nút
-**Kiểm tra đường dẫn** giúp bạn xác nhận đường dẫn có đúng không.
+Nếu muốn dùng yt-dlp hoặc ffmpeg đã cài sẵn, điền đường dẫn vào ô **Đường dẫn yt-dlp riêng** (dùng được cả bản cài
+bằng `pip`) hoặc **Đường dẫn ffmpeg riêng** trong **Cài đặt**. Khi đã đặt đường dẫn riêng, ứng dụng không tự tải
+hay cập nhật công cụ đó. Vì lý do an toàn, ứng dụng không tự chạy file ở đường dẫn riêng khi khởi động: sau mỗi lần
+mở, hãy bấm **Kiểm tra đường dẫn** trước khi tải.
 
 ## Dữ liệu được lưu ở đâu
 
-Ứng dụng chạy theo kiểu **portable**: không ghi gì vào hệ thống, mọi dữ liệu nằm cạnh file `.exe`. Bạn có thể
-chép nguyên thư mục sang máy khác và dùng ngay.
+Ứng dụng chạy theo kiểu **portable**: dữ liệu của ứng dụng nằm cạnh file `.exe`. Bạn có thể chép nguyên thư mục
+sang máy khác và dùng ngay.
 
 | Tên | Nội dung |
 | --- | --- |
 | `tools\` | yt-dlp, ffmpeg và Deno do ứng dụng tải về |
-| `tmp\` | File đang tải dở, tự xóa sau khi chuyển sang thư mục lưu |
-| `download-archive.txt` | Danh sách video đã tải (khi bật "Nhớ video đã tải") |
+| `tmp\` | File đang tải dở, tự xóa sau khi chuyển sang thư mục lưu. File chuyển thất bại được giữ ở `tmp\recovered\` |
+| `download-archive.txt` | Danh sách video đã tải (khi bật "Bỏ qua video đã tải trước đây") |
 | `settings.json` | Các tùy chọn của bạn |
 | `history.json` | Danh sách file đã tải, hiển thị trong bảng **Đã tải** |
 
 Nếu thư mục chứa ứng dụng không cho phép ghi (ví dụ đặt trong `Program Files`), dữ liệu sẽ được lưu ở
 `%APPDATA%\rust-yt-dlp-gui`. Bạn xem đường dẫn đang dùng tại **Cài đặt > Thông tin kỹ thuật**. Nếu trước đó đã có
-cấu hình trong `%APPDATA%`, ứng dụng tự chép sang thư mục portable ở lần chạy đầu.
+`settings.json` trong `%APPDATA%`, ứng dụng tự chép sang thư mục portable ở lần chạy đầu.
 
 ## Lưu ý sử dụng
 
@@ -250,8 +260,9 @@ Mã nguồn được phát hành theo giấy phép [MIT](LICENSE).
 | --- | --- | --- |
 | Inter (phông chữ) | SIL Open Font License 1.1 | Nhúng trong ứng dụng |
 | DejaVu Sans (phông chữ) | Giấy phép DejaVu (dòng Bitstream Vera) | Nhúng trong ứng dụng |
-| yt-dlp | Unlicense | Tải về khi chạy |
-| ffmpeg (bản gyan.dev) | GPLv3 | Tải về khi chạy, được gọi như một chương trình riêng, không nhúng vào ứng dụng |
+| yt-dlp | Unlicense (mã nguồn); file chạy đóng gói sẵn: GPLv3+ | Tải về khi chạy |
+| ffmpeg (gyan.dev, dự phòng BtbN) | GPLv3 (gyan.dev), LGPL (BtbN) | Tải về khi chạy, được gọi như một chương trình riêng, không nhúng vào ứng dụng |
+| Deno | MIT | Tải về khi bấm **Tải Deno** |
 
 ---
 
@@ -301,12 +312,13 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 ### Cách ứng dụng tìm và tải công cụ
 
 - **yt-dlp và ffmpeg** được tìm theo thứ tự: đường dẫn chỉ định trong Cài đặt, thư mục `tools\` trong thư mục dữ
-  liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy, ứng dụng tự tải về
-  `tools\`.
-- **yt-dlp** được tải và cập nhật từ GitHub Releases (`github.com/yt-dlp/yt-dlp`) vào `tools\`, theo kênh stable
-  hoặc nightly (bản dựng từ nhánh `master`).
+  liệu, chính thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy và
+  không đặt đường dẫn riêng, ứng dụng tự tải về `tools\` (ffmpeg: chỉ trên Windows).
+- **yt-dlp** được tải và cập nhật từ GitHub Releases vào `tools\`, theo kênh stable (`yt-dlp/yt-dlp`) hoặc nightly
+  (`yt-dlp/yt-dlp-nightly-builds`). File tải về được kiểm tra SHA-256.
 - **Playlist và kênh** được nhận diện bằng cách hỏi trực tiếp yt-dlp, nên không chỉ giới hạn ở URL có `list=`.
-- **ffmpeg** là bản Windows "essentials" từ gyan.dev. Ứng dụng giải nén `ffmpeg.exe` vào `tools\`.
+- **ffmpeg** là bản Windows "essentials" từ gyan.dev; nếu nguồn này lỗi thì dùng bản LGPL của BtbN trên GitHub. Ứng
+  dụng kiểm tra SHA-256 rồi giải nén `ffmpeg.exe` vào `tools\`.
 - **JavaScript runtime** là bắt buộc với YouTube từ yt-dlp **2025.11.12** để giải mã chữ ký video. Ứng dụng dò
   theo thứ tự ưu tiên của yt-dlp: Deno, Node.js, QuickJS, Bun (trong `tools\`, cạnh file `.exe`, rồi `PATH`) và
   tự truyền `--js-runtimes`. Cờ này chỉ được truyền khi yt-dlp từ 2025.11.12 trở lên, nên bản cũ hơn vẫn chạy
@@ -316,10 +328,10 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 
 | Tùy chọn trong ứng dụng | Tham số yt-dlp |
 | --- | --- |
-| Tải nhanh nhiều luồng | `-N` |
-| Nhớ video đã tải | `--download-archive` |
+| Số mảnh tải cùng lúc (mỗi video) | `-N` |
+| Bỏ qua video đã tải trước đây | `--download-archive` |
 | Tải livestream từ đầu | `--live-from-start` |
-| Chờ livestream bắt đầu | `--wait-for-video` |
+| Chờ nếu livestream/premiere chưa bắt đầu | `--wait-for-video` |
 | Nghỉ giữa các video | `--sleep-interval` |
 | Bộ lọc video | `--match-filters` |
 
@@ -338,6 +350,7 @@ src/
   ffmpeg.rs     phát hiện, tải và cập nhật ffmpeg
   jsruntime.rs  phát hiện JavaScript runtime (Deno/Node/QuickJS/Bun) và cài Deno cho yt-dlp
   clipboard.rs  đọc/ghi clipboard và thao tác vùng bôi đen trong ô nhập
+  window.rs     căn giữa cửa sổ và đồng bộ màu thanh tiêu đề sáng/tối (Windows)
   paths.rs      thư mục dữ liệu, tên file an toàn, mở trình quản lý file
   proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
   settings.rs   lưu và đọc cấu hình người dùng (settings.json)

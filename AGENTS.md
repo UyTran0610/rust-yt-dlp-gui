@@ -4,7 +4,7 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 
 ## Project Map
 
-- `src/lib.rs` — exports all crate modules (`download`, `selftest`, `info`, etc. are UI-free core modules shared by GUI and CLI; `app` and `clipboard` depend on `egui`).
+- `src/lib.rs` — exports all crate modules (`download`, `selftest`, `info`, etc. are UI-free core modules shared by GUI and CLI; `app` and `clipboard` depend on `egui`, `window` on `eframe`).
 - `src/main.rs` — GUI entry; creates a multi-thread tokio runtime (`rt`) for `App`.
 - `src/bin/ytdlp-check.rs` — headless CLI check calling `selftest::run`.
 - `src/selftest.rs` — headless core/metadata/download self-test (`selftest::run`).
@@ -12,6 +12,9 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 - `src/clipboard.rs` — system clipboard (`arboard`) and `egui::TextEdit` cursor/selection helpers.
 - `src/download.rs` — `JobManager` queue, progress, cancel, output move.
 - `src/history.rs` — UI-free history of finished downloads (`history.json`), shown in the left panel.
+- `src/tools.rs` — UI-free tool status, install and update logic.
+- `src/urls.rs` — UI-free parsing of pasted/imported URLs, playlist detection, range selection.
+- `src/window.rs` — native window centering and title-bar theme (Windows).
 - `src/{info,ytdlp,ffmpeg,jsruntime,paths,settings,proc}.rs` — probing, tool/JS-runtime management, paths/settings, Windows console hiding.
 
 ## Comment Rules
@@ -23,7 +26,7 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 ## Working on the Project
 
 - **Verify:** `cargo test` (offline unit tests), `cargo clippy --all-targets`, `cargo run` (GUI), `cargo run --bin ytdlp-check -- [url]` (CLI).
-- **Toolchain & `eframe` 0.37:** Requires Rust 1.95+ (despite `Cargo.toml` declaring `1.80`). `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`, not `update` (`README`'s `0.38` is outdated).
+- **Toolchain & `eframe` 0.37:** Requires Rust 1.95+ (`rust-version` in `Cargo.toml`). `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`, not `update`.
 - **Formatting & CI:** No CI; repo is not `rustfmt`-clean, so avoid whole-repo `cargo fmt`.
 - **Runtime & Windows:** Run async work on `rt.spawn` (`tokio::spawn` inside existing tasks or `JobManager::new_current` in `selftest`) with `Arc<Mutex<_>>` state; spawn Windows child processes via `proc::hide_console` / `hide_console_async`.
 - **Portable data:** `settings.json`, `history.json`, `download-archive.txt`, `tools\`, and `tmp\` live beside the exe (`target\debug\` under `cargo run`) if writable, else `%APPDATA%\rust-yt-dlp-gui`.
