@@ -536,13 +536,8 @@ impl Settings {
     }
 
     fn load_from_report(path: &Path) -> Result<(Self, Option<String>)> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), None));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
-            Err(e) => return Err(e.into()),
+        let Some(text) = paths::read_json_text(path)? else {
+            return Ok((Self::default(), None));
         };
         let value: serde_json::Value = match serde_json::from_str(&text) {
             Ok(value) => value,
@@ -756,6 +751,30 @@ mod tests {
         assert_eq!(loaded.theme, ThemeMode::default());
         assert!(dir.join("settings.json.bak").is_file());
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_prefixed_settings_load_normally() {
+        // PowerShell 5.1 `Set-Content -Encoding UTF8` ghi BOM: file vẫn phải
+        // đọc được, không bị đổi thành .bak rồi đặt lại toàn bộ cài đặt.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-bom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"output_dir\":\"C:/MyDownloads\",\"theme\":\"dark\"}",
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.output_dir.as_deref(), Some("C:/MyDownloads"));
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(path.is_file(), "file còn lành phải giữ nguyên");
+        assert!(!dir.join("settings.json.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

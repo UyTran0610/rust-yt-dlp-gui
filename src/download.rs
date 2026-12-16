@@ -166,7 +166,14 @@ impl Settings {
             },
             FormatMode::Video => {
                 let audio = self.video_codec.audio_selector();
-                let selector = match format_id {
+                let selector = match format_id.filter(|id| {
+                    // `/` và `[...]` là cú pháp chọn định dạng của yt-dlp:
+                    // id lạ ghép thô sẽ tải định dạng khác chip người dùng chọn.
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                }) {
                     // Ngoặc nhóm: ghép video + âm thanh, nếu ghép không được
                     // (format đã có sẵn âm thanh) thì lấy đúng format đã chọn
                     // — không rơi về "best" và tải nhầm chất lượng khác.
@@ -2242,6 +2249,18 @@ mod tests {
                 .any(|a| a == "(137+bestaudio[acodec^=mp4a]/bestaudio)/137"),
             "{args:?}"
         );
+    }
+
+    #[test]
+    fn unsafe_format_id_falls_back_to_best_selector() {
+        // Id chứa cú pháp selector của yt-dlp (`/`) không được ghép thô.
+        let options = Settings::default();
+        let args = options.build_args(FormatMode::Video, Some("137/best"), None);
+        assert!(
+            args.iter().any(|a| a == "bestvideo+bestaudio/best"),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a.contains("137")), "{args:?}");
     }
 
     #[test]

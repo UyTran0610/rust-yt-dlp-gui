@@ -178,6 +178,32 @@ fn playlist_items_arg(opts: &FetchOptions) -> Option<String> {
         .map(|n| format!("1-{n}"))
 }
 
+/// Trần stdout của probe. JSON thật (một video, hoặc playlist 500 mục) nhỏ
+/// hơn rất nhiều; vượt ngưỡng là extractor hỏng, không được giữ cả trong RAM.
+const MAX_PROBE_STDOUT: usize = 32 * 1024 * 1024;
+
+/// Đọc stdout tới hạn `max`: vượt hạn thì bỏ, tránh giữ cả JSON khổng lồ.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    max: usize,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > max {
+            bail!(
+                "yt-dlp trả về dữ liệu quá lớn (hơn {} MB)",
+                max / (1024 * 1024)
+            );
+        }
+    }
+}
+
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
 pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
@@ -226,17 +252,16 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     // không chỉ tiến trình cha PyInstaller. Không kill_on_drop: sẽ giết cha
     // trước khi taskkill của guard kịp tìm thấy PID.
     let mut guard = crate::proc::KillTreeOnDrop::new(pid);
-    // Đọc tay thay vì `wait_with_output`: stdout cần đủ để parse JSON, còn
-    // stderr chỉ để dựng thông báo lỗi nên chỉ giữ đoạn cuối ~256 KB như
+    // Đọc tay thay vì `wait_with_output`: stdout chỉ giữ tới `MAX_PROBE_STDOUT`,
+    // còn stderr chỉ để dựng thông báo lỗi nên chỉ giữ đoạn cuối ~256 KB như
     // đường tải — extractor hỏng có thể phun cảnh báo không giới hạn trong
     // 120 giây chờ, không được để RAM phình theo.
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let read_stdout = async move {
-        let mut buf = Vec::new();
         match stdout_pipe.as_mut() {
-            Some(pipe) => pipe.read_to_end(&mut buf).await.map(|_| buf),
-            None => Ok(buf),
+            Some(pipe) => read_capped(pipe, MAX_PROBE_STDOUT).await,
+            None => Ok(Vec::new()),
         }
     };
     let read_stderr = async move {
@@ -262,8 +287,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     let out = tokio::select! {
         joined = joined_fut => {
             let (stdout_res, stderr, status_res) = joined;
-            let stdout = stdout_res
-                .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+            let stdout = stdout_res?;
             let status = status_res
                 .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
             std::process::Output { status, stdout, stderr }
@@ -523,6 +547,27 @@ pub fn format_duration(seconds: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn probe_stdout_under_cap_is_returned() {
+        let (mut writer, reader) = tokio::io::duplex(8);
+        writer.write_all(b"{}").await.unwrap();
+        drop(writer);
+        assert_eq!(read_capped(reader, 32).await.unwrap(), b"{}");
+    }
+
+    #[tokio::test]
+    async fn probe_stdout_over_cap_is_rejected() {
+        // Extractor hỏng phun JSON khổng lồ: phải dừng đọc, không giữ hết RAM.
+        let (mut writer, reader) = tokio::io::duplex(8);
+        let write = async {
+            let _ = writer.write_all(b"0123456789").await;
+        };
+        let (read, ()) = tokio::join!(read_capped(reader, 4), write);
+        let err = read.unwrap_err();
+        assert!(err.to_string().contains("quá lớn"), "{err}");
+    }
 
     #[test]
     fn format_label_adds_fps_suffix_from_50fps() {

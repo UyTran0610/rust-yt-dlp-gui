@@ -533,15 +533,10 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
         bail!("Không cài được file mới: {}", target.display());
     }
     if backed_up {
-        // Không nuốt lỗi xoá: trước đây `let _ =` để sót ~23 MB rồi lần cài
-        // sau báo lỗi gây hiểu lầm. Bản mới đã vào chỗ, lỗi này chỉ là
-        // chưa dọn được file cũ (tiến trình cũ còn giữ) — sẽ thử lại lần sau.
-        std::fs::remove_file(&backup).with_context(|| {
-            format!(
-                "Đã cài bản mới nhưng chưa xoá được file cũ {}",
-                backup.display()
-            )
-        })?;
+        // Bản mới đã vào chỗ. Không xoá được bản sao (tiến trình cũ còn giữ
+        // file) chỉ là chưa dọn đĩa: `cleanup_stale_backups` thử lại lần cài
+        // sau, không được báo cập nhật thất bại.
+        let _ = std::fs::remove_file(&backup);
     }
     Ok(())
 }

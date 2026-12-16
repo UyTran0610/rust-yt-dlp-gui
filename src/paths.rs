@@ -114,9 +114,28 @@ impl SessionLock {
         }
         #[cfg(not(windows))]
         {
-            dir.join(".lock").exists()
+            // Không phải Windows không cưỡng chế được khoá file, nên khoá
+            // tồn tại mãi sau khi app bị giết: hỏi thẳng pid ghi trong tên
+            // thư mục. Tên không phải pid (thư mục lạ) → giữ cách cũ.
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<u32>().ok())
+                .map_or_else(|| dir.join(".lock").exists(), pid_alive)
         }
     }
+}
+
+#[cfg(not(windows))]
+fn pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // Signal 0 chỉ kiểm tra tiến trình còn tồn tại, không gửi gì.
+    if unsafe { kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    // EPERM (mã 1): tiến trình của người dùng khác vẫn đang sống.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
 pub fn clear_dead_sessions() {
@@ -186,6 +205,25 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Đọc file JSON cấu hình. `None` = chưa có file; UTF-8 lỗi trả chuỗi rỗng
+/// (coi như file hỏng) để người gọi giữ `.bak` rồi dùng mặc định; lỗi đọc
+/// khác trả `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
+///
+/// Bỏ BOM: Windows PowerShell 5.1 (`Set-Content -Encoding UTF8`) ghi BOM,
+/// `serde_json` từ chối nó và cả file cài đặt bị đổi thành `.bak`.
+pub(crate) fn read_json_text(path: &Path) -> std::io::Result<Option<String>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::from_utf8(bytes).unwrap_or_default();
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(Some(text))
+}
+
 /// Đọc một file JSON cấu hình: chưa có file thì mặc định, file hỏng (kể cả
 /// UTF-8 lỗi) thì đổi tên thành `.bak` rồi trả mặc định, lỗi đọc khác thì
 /// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
@@ -193,11 +231,8 @@ pub(crate) fn load_json_or_default<T>(path: &Path) -> anyhow::Result<T>
 where
     T: Default + serde::de::DeserializeOwned,
 {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => String::new(),
-        Err(e) => return Err(e.into()),
+    let Some(text) = read_json_text(path)? else {
+        return Ok(T::default());
     };
     match serde_json::from_str::<T>(&text) {
         Ok(value) => Ok(value),
@@ -584,6 +619,22 @@ mod tests {
         assert!(dir.is_dir());
         assert!(!dir.join("job1").exists());
         assert!(!dir.join("loose.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_text_strips_bom() {
+        // PowerShell 5.1 ghi BOM; JSON parser từ chối nó.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-bom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "\u{feff}{\"a\":1}").unwrap();
+        assert_eq!(read_json_text(&path).unwrap().as_deref(), Some("{\"a\":1}"));
+        assert!(read_json_text(&dir.join("khong-co.json")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

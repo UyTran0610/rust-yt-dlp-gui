@@ -47,16 +47,36 @@ impl DownloadedItem {
             .unwrap_or_default()
     }
 
-    /// Khớp ô tìm kiếm: theo tiêu đề hoặc tên file, không phân biệt hoa thường.
+    /// Khớp ô tìm kiếm: theo tiêu đề hoặc tên file, không phân biệt hoa
+    /// thường và không cần gõ dấu tiếng Việt.
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim();
         if query.is_empty() {
             return true;
         }
-        let query = query.to_lowercase();
-        self.title.to_lowercase().contains(&query)
-            || self.file_name().to_lowercase().contains(&query)
+        let query = fold_vietnamese(query);
+        fold_vietnamese(&self.title).contains(&query)
+            || fold_vietnamese(&self.file_name()).contains(&query)
     }
+}
+
+/// Bỏ dấu tiếng Việt: người dùng gõ "ca phe" phải tìm thấy "Cà Phê Sáng".
+fn fold_vietnamese(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' | 'ă' | 'ằ' | 'ắ'
+            | 'ẳ' | 'ẵ' | 'ặ' => 'a',
+            'đ' => 'd',
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' => 'o',
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+            c => c,
+        })
+        .collect()
 }
 
 /// Toàn bộ danh sách đã tải, mục mới nhất đứng đầu.
@@ -212,6 +232,24 @@ mod tests {
     }
 
     #[test]
+    fn bom_prefixed_history_loads_items() {
+        // BOM từ PowerShell 5.1 không được làm mất cả danh sách đã tải.
+        let dir = temp_dir("bom");
+        let path = dir.join("history.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"items\":[{\"path\":\"a.mp4\",\"title\":\"A\",\"url\":\"https://a.com/x\"}]}",
+        )
+        .unwrap();
+        let history = History::load_from(&path).unwrap();
+        assert_eq!(history.items.len(), 1);
+        assert_eq!(history.items[0].title, "A");
+        assert!(path.is_file(), "file còn lành phải giữ nguyên");
+        assert!(!dir.join("history.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn history_is_capped_at_newest_items() {
         let mut history = History::default();
         for i in 0..(MAX_HISTORY_ITEMS + 5) {
@@ -223,10 +261,15 @@ mod tests {
 
     #[test]
     fn search_and_labels() {
-        let it = item("dir/Bai Hat.mp3", "Bài Hát Hay");
+        let it = item("dir/Bài Hát Hay.mp3", "Bài Hát Hay");
         assert!(it.matches("  hát "));
         assert!(it.matches("bai hat"));
+        assert!(it.matches("BAI HAT"));
         assert!(!it.matches("phim"));
+        // File thật giữ dấu: gõ không dấu vẫn phải tìm thấy.
+        let accented = item("dir/Cà Phê Sáng [abc].mp4", "Cà Phê Sáng");
+        assert!(accented.matches("ca phe"));
+        assert!(accented.matches("cà phê"));
         assert_eq!(it.format_label(), "MP3");
         assert_eq!(age_label(100, 90), "vừa xong");
         assert_eq!(age_label(1000, 100), "15 phút trước");
