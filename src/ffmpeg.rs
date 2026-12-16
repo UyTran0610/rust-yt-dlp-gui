@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(short_version("N8.1"), "8.1");
         assert_eq!(short_version("n-129635-gabc"), "129635");
         assert!(
-            !crate::tools::is_newer_version("9.1", &short_version("N-129635-g3d9c1e0a2")),
-            "bản dựng N-129635 không được báo mới hơn 9.1"
+            crate::tools::is_newer_version("9.1", &short_version("N-129635-g3d9c1e0a2")),
+            "bản dựng N-129635 phải được coi là cũ để còn nhắc cập nhật"
         );
     }
 }

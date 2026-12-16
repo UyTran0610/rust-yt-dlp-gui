@@ -27,6 +27,6 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 
 - **Verify:** `cargo test` (offline unit tests), `cargo clippy --all-targets`, `cargo run` (GUI), `cargo run --bin ytdlp-check -- [url]` (CLI).
 - **Toolchain & `eframe` 0.37:** Requires Rust 1.95+ (`rust-version` in `Cargo.toml`). `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`, not `update`.
-- **Formatting & CI:** No CI; repo is not `rustfmt`-clean, so avoid whole-repo `cargo fmt`.
+- **Formatting & CI:** CI runs clippy and tests on push/PR; `cargo fmt --check` is report-only, so avoid whole-repo `cargo fmt` (repo is not `rustfmt`-clean).
 - **Runtime & Windows:** Run async work on `rt.spawn` (`tokio::spawn` inside existing tasks or `JobManager::new_current` in `selftest`) with `Arc<Mutex<_>>` state; spawn Windows child processes via `proc::hide_console` / `hide_console_async`.
 - **Portable data:** `settings.json`, `history.json`, `download-archive.txt`, `tools\`, and `tmp\` live beside the exe (`target\debug\` under `cargo run`) if writable, else `%APPDATA%\rust-yt-dlp-gui`.

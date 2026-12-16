@@ -1539,73 +1539,86 @@ async fn move_to_output(
         Some((s, e)) => (s, format!(".{e}")),
         None => (clean_name.clone(), String::new()),
     };
-    let mut dest = reserve_dest(&dest_dir, &stem, &ext).await?;
+    let dest = reserve_dest(&dest_dir, &stem, &ext).await?;
     if tokio::fs::rename(file, &dest).await.is_err() {
-        // Khác ổ đĩa → sao chép theo khối để hủy kiểm tra được giữa chừng:
-        // file vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
-        // Chép vào file tạm cùng thư mục đích trước rồi rename đè placeholder:
-        // tắt app giữa chừng không để lại file `.mp4` cụt ở tên cuối.
-        // Tên tạm lấy từ đích đã giữ chỗ (đã gồm hậu tố " (1)" nếu trùng):
-        // hai job song song không thể cùng chọn một file tạm như khi dùng
-        // clean_name trần — unique_path chỉ kiểm tra-exists chứ không giữ chỗ.
-        let dest_name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| clean_name.clone());
-        let tmp_dest = paths::unique_path(
-            &dest_dir,
-            &format!("{dest_name}.part-{}", std::process::id()),
-        );
-        // Xoá placeholder tên cuối trước khi chép dài: trong lúc chép (vài
-        // phút với file lớn khác ổ) thư mục lưu không hiện file 0 byte mang
-        // tên cuối, và tắt app giữa chừng không để lại file rỗng đó. Tên
-        // cuối được giữ chỗ lại ngay trước rename cuối bên dưới.
-        let _ = tokio::fs::remove_file(&dest).await;
-        let copied = async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut src = tokio::fs::File::open(file).await?;
-            let mut dst = tokio::fs::File::create(&tmp_dest).await?;
-            let mut buf = vec![0u8; 1024 * 1024];
-            loop {
-                if is_cancelled() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Đã hủy",
-                    ));
-                }
-                let n = src.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                dst.write_all(&buf[..n]).await?;
-            }
-            dst.flush().await?;
-            Ok::<(), std::io::Error>(())
-        }
-        .await;
-        if let Err(e) = copied {
-            // Placeholder tên cuối đã xoá trước khi chép — không đụng nữa
-            // (job khác có thể đã lấy tên đó trong lúc chép).
-            let _ = tokio::fs::remove_file(&tmp_dest).await;
-            return Err(format!("Không lưu được file: {e}"));
-        }
-        // Chép xong: giữ chỗ tên cuối lần nữa (có thể thêm hậu tố nếu job
-        // khác đã lấy tên trong lúc chép) rồi rename đè placeholder.
-        // Lỗi ở đây phải dọn file tạm đã chép xong, không để sót `.part-*`.
-        dest = match reserve_dest(&dest_dir, &stem, &ext).await {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_dest).await;
-                return Err(e);
-            }
-        };
-        if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp_dest).await;
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err("Không lưu được file: không thay được file tạm vào đích".into());
-        }
-        let _ = tokio::fs::remove_file(file).await;
+        return copy_to_output(file, dest, &dest_dir, &stem, &ext, &clean_name, is_cancelled)
+            .await;
     }
+    Ok(dest)
+}
+
+/// Nhánh khác ổ đĩa của `move_to_output`: chép theo khối để hủy kiểm tra
+/// được giữa chừng, vào file tạm cùng thư mục đích rồi mới rename vào tên cuối.
+async fn copy_to_output(
+    file: &Path,
+    dest: PathBuf,
+    dest_dir: &Path,
+    stem: &str,
+    ext: &str,
+    clean_name: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<PathBuf, String> {
+    // File vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
+    // Tên tạm lấy từ đích đã giữ chỗ (đã gồm hậu tố " (1)" nếu trùng):
+    // hai job song song không thể cùng chọn một file tạm như khi dùng
+    // clean_name trần — unique_path chỉ kiểm tra-exists chứ không giữ chỗ.
+    let dest_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| clean_name.to_string());
+    let tmp_dest = paths::unique_path(
+        dest_dir,
+        &format!("{dest_name}.part-{}", std::process::id()),
+    );
+    // Xoá placeholder tên cuối trước khi chép dài: trong lúc chép (vài
+    // phút với file lớn khác ổ) thư mục lưu không hiện file 0 byte mang
+    // tên cuối, và tắt app giữa chừng không để lại file rỗng đó. Tên
+    // cuối được giữ chỗ lại ngay trước rename cuối bên dưới.
+    let _ = tokio::fs::remove_file(&dest).await;
+    let copied = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut src = tokio::fs::File::open(file).await?;
+        let mut dst = tokio::fs::File::create(&tmp_dest).await?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            if is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Đã hủy",
+                ));
+            }
+            let n = src.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).await?;
+        }
+        dst.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(e) = copied {
+        // Placeholder tên cuối đã xoá trước khi chép — không đụng nữa
+        // (job khác có thể đã lấy tên đó trong lúc chép).
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(format!("Không lưu được file: {e}"));
+    }
+    // Chép xong: giữ chỗ tên cuối lần nữa (có thể thêm hậu tố nếu job
+    // khác đã lấy tên trong lúc chép) rồi rename đè placeholder.
+    // Lỗi ở đây phải dọn file tạm đã chép xong, không để sót `.part-*`.
+    let dest = match reserve_dest(dest_dir, stem, ext).await {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            return Err(e);
+        }
+    };
+    if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err("Không lưu được file: không thay được file tạm vào đích".into());
+    }
+    let _ = tokio::fs::remove_file(file).await;
     Ok(dest)
 }
 
@@ -2471,6 +2484,51 @@ mod tests {
         apply_progress(&mut j, &progress("downloading", "100", "200", "250", "1"));
         assert_eq!(j.stream_index, 1);
         assert_eq!(j.stream_label(), "Đang tải âm thanh");
+    }
+
+    /// Nhánh khác ổ đĩa (rename thất bại) không chạy trong test thường vì
+    /// mọi thư mục tạm cùng ổ; gọi thẳng helper để kiểm tra hủy giữa chừng
+    /// dọn sạch cả file đích lẫn file tạm `.part-*`.
+    #[tokio::test]
+    async fn copy_to_output_cancel_leaves_no_files() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-copy-cancel-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp_dir = base.join("tmp");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let source = tmp_dir.join("video.mp4");
+        // Lớn hơn một khối 1 MB: hủy xảy ra sau khi đã chép dữ liệu thật.
+        std::fs::write(&source, vec![7u8; 1024 * 1024 + 1]).unwrap();
+        let dest = out_dir.join("video.mp4");
+        std::fs::write(&dest, b"").unwrap();
+
+        let checks = std::cell::Cell::new(0usize);
+        let result = copy_to_output(
+            &source,
+            dest.clone(),
+            &out_dir,
+            "video",
+            ".mp4",
+            "video.mp4",
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n >= 1
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!dest.exists(), "đích còn sau khi hủy");
+        let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "còn sót file: {leftovers:?}");
+        assert!(source.is_file(), "nguồn phải còn để tải lại");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

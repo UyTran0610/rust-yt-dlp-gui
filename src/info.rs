@@ -569,6 +569,95 @@ mod tests {
         assert!(err.to_string().contains("quá lớn"), "{err}");
     }
 
+    #[cfg(windows)]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .is_some_and(|p| p.trim().trim_matches('"') == pid.to_string())
+        })
+    }
+
+    /// Huỷ future `probe` (xoá danh sách giữa đợt dò) phải giết tiến trình
+    /// con, không để yt-dlp giả ngủ 60 giây thành tiến trình mồ côi.
+    #[cfg(windows)]
+    #[test]
+    fn probe_drop_kills_child_process() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-probe-kill-test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("fake_yt_dlp.rs");
+        std::fs::write(
+            &src,
+            r#"
+fn main() {
+    if let Ok(p) = std::env::var("FAKE_YTDLP_PID_FILE") {
+        let _ = std::fs::write(p, std::process::id().to_string());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+"#,
+        )
+        .unwrap();
+        let fake = base.join("fake-yt-dlp.exe");
+        let built = std::process::Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&fake)
+            .status()
+            .expect("không chạy được rustc để biên dịch yt-dlp giả");
+        assert!(built.success(), "rustc biên dịch yt-dlp giả thất bại");
+        let pid_file = base.join("pid.txt");
+        std::env::set_var("FAKE_YTDLP_PID_FILE", &pid_file);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("không tạo được runtime");
+        rt.block_on(async {
+            let opts = FetchOptions::default();
+            // Future chỉ chạy khi được poll: chờ pid xuất hiện rồi huỷ nó
+            // (select! thả future thua ngay khi nhánh chờ thắng).
+            let appeared = tokio::select! {
+                r = probe(&fake, "https://example.com/x", &opts) => {
+                    panic!("yt-dlp giả thoát sớm: {r:?}")
+                }
+                appeared = async {
+                    for _ in 0..400 {
+                        if pid_file.exists() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    pid_file.exists()
+                } => appeared,
+            };
+            assert!(appeared, "yt-dlp giả không ghi pid");
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut gone = false;
+            for _ in 0..100 {
+                if !pid_alive(pid) {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(gone, "tiến trình yt-dlp {pid} còn sống sau khi huỷ future");
+        });
+        std::env::remove_var("FAKE_YTDLP_PID_FILE");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn format_label_adds_fps_suffix_from_50fps() {
         assert_eq!(format_label(1080, None), "1080p");

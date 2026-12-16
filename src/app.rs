@@ -1224,8 +1224,13 @@ impl App {
                 let Ok(mut t) = tools.lock() else {
                     return;
                 };
+                let stale = match tool {
+                    Tool::Ytdlp => t.ytdlp_gen != gen,
+                    Tool::Ffmpeg => t.ffmpeg_gen != gen,
+                    Tool::Js => return,
+                };
                 let parts = tool_parts(&mut t, tool);
-                if *parts.gen != gen || matches!(&*parts.status, ToolStatus::Working(_, _)) {
+                if stale || matches!(&*parts.status, ToolStatus::Working(_, _)) {
                     return;
                 }
                 *parts.path = Some(path);
@@ -2143,15 +2148,17 @@ impl App {
                 let mut existing: HashSet<String> =
                     cs.iter().map(|c| c.url.clone()).collect();
                 let mut budget = MAX_INFO_PROBES;
-                for (url, result) in &resolved {
+                for (url, result, dropped) in &resolved {
                     let Ok(info::Probe::Playlist(list)) = result else {
                         continue;
                     };
+                    truncated_count += *dropped;
                     truncated_count += splice_playlist_entries(
                         &mut cs,
                         &mut existing,
                         url,
                         &list.entries,
+                        *dropped,
                         &mut budget,
                     );
                 }
@@ -2169,7 +2176,7 @@ impl App {
             let mut thumb_urls: Vec<String> = Vec::new();
             let mut ok_count = 0usize;
             let mut failed = 0usize;
-            for (url, result) in &resolved {
+            for (url, result, _) in &resolved {
                 match result {
                     Ok(info::Probe::Video(mi)) => {
                         apply_info(&cards, url, mi, false, None);
@@ -2196,27 +2203,16 @@ impl App {
             }
 
             // 3b. Tải thumbnail của video đơn ở nền (song song với bước 4):
-            // thumbnail chậm không được chặn việc dò playlist. `cache_thumbnail`
-            // tự bỏ qua URL đã có, ở đây dedup thêm các URL trùng trong đợt.
-            {
-                let mut seen_thumbs: HashSet<String> = HashSet::new();
-                thumb_urls.retain(|u| seen_thumbs.insert(u.clone()));
-                let client = client.clone();
-                let thumbs = thumbs.clone();
-                let ctx = egui_ctx.clone();
-                let cancel = fetch_cancel.clone();
-                tokio::spawn(async move {
-                    run_with_concurrency(thumb_urls, FETCH_CONCURRENCY, &cancel, |url| {
-                        let client = client.clone();
-                        let thumbs = thumbs.clone();
-                        let ctx = ctx.clone();
-                        async move {
-                            cache_thumbnail(&client, &thumbs, url, Some(ctx)).await;
-                        }
-                    })
-                    .await;
-                });
-            }
+            // thumbnail chậm không được chặn việc dò playlist.
+            // Thả handle = chạy nền; drop tường minh để clippy không tưởng
+            // future bị bỏ quên.
+            drop(spawn_thumbnail_batch(
+                thumb_urls,
+                client.clone(),
+                thumbs.clone(),
+                egui_ctx.clone(),
+                fetch_cancel.clone(),
+            ));
             if fetch_cancel.load(Ordering::Relaxed) {
                 fetching.store(false, Ordering::Relaxed);
                 return;
@@ -2279,28 +2275,15 @@ impl App {
             failed += skipped_count;
 
             // Thumbnail playlist: tối đa FETCH_CONCURRENCY tải cùng lúc như
-            // video đơn (bước 3b), khử trùng lặp trong đợt.
-            {
-                let mut seen_thumbs: HashSet<String> = HashSet::new();
-                playlist_thumb_urls.retain(|u| seen_thumbs.insert(u.clone()));
-                let client = client.clone();
-                let thumbs = thumbs.clone();
-                let ctx = egui_ctx.clone();
-                run_with_concurrency(
-                    playlist_thumb_urls,
-                    FETCH_CONCURRENCY,
-                    &fetch_cancel,
-                    |url| {
-                        let client = client.clone();
-                        let thumbs = thumbs.clone();
-                        let ctx = ctx.clone();
-                        async move {
-                            cache_thumbnail(&client, &thumbs, url, Some(ctx)).await;
-                        }
-                    },
-                )
-                .await;
-            }
+            // video đơn (bước 3b).
+            let _ = spawn_thumbnail_batch(
+                playlist_thumb_urls,
+                client.clone(),
+                thumbs.clone(),
+                egui_ctx.clone(),
+                fetch_cancel.clone(),
+            )
+            .await;
             if fetch_cancel.load(Ordering::Relaxed) {
                 fetching.store(false, Ordering::Relaxed);
                 return;
@@ -4955,7 +4938,9 @@ impl App {
                     .lost_focus();
             setting_hint(
                 ui,
-                "Chỉ điền khi mạng cần proxy. Để trống nếu không rõ.",
+                "Chỉ điền khi mạng cần proxy. Để trống nếu không rõ. Mật khẩu trong \
+                 proxy được lưu dạng văn bản thường trong settings.json — đừng chia sẻ \
+                 thư mục này.",
                 pal,
             );
 
@@ -6617,6 +6602,30 @@ where
     out
 }
 
+/// Khử URL trùng rồi tải thumbnail nền với giới hạn song song. Trả handle để
+/// nơi gọi thả (video đơn, không chặn bước sau) hoặc await (playlist).
+fn spawn_thumbnail_batch(
+    urls: Vec<String>,
+    client: reqwest::Client,
+    thumbs: ThumbCache,
+    ctx: egui::Context,
+    cancel: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let urls: Vec<String> = urls.into_iter().filter(|u| seen.insert(u.clone())).collect();
+    tokio::spawn(async move {
+        run_with_concurrency(urls, FETCH_CONCURRENCY, &cancel, |url| {
+            let client = client.clone();
+            let thumbs = thumbs.clone();
+            let ctx = ctx.clone();
+            async move {
+                cache_thumbnail(&client, &thumbs, url, Some(ctx)).await;
+            }
+        })
+        .await;
+    })
+}
+
 /// Thẻ vừa xoá có phải thẻ "đang lấy thông tin" cuối cùng không. Chỉ xét khi
 /// chính nó đang chờ: xoá thẻ đã sẵn sàng không được huỷ đợt làm mới codec
 /// (đợt đó cũng dùng cờ `fetching` nhưng không có thẻ `Loading`).
@@ -6670,7 +6679,7 @@ async fn resolve_targets(
     mode: PlaylistMode,
     cancel: &AtomicBool,
     entry_budget: &Arc<AtomicUsize>,
-) -> Vec<(String, Result<info::Probe, String>)> {
+) -> Vec<(String, Result<info::Probe, String>, usize)> {
     let ytdlp = ytdlp.to_path_buf();
     run_with_concurrency(urls.iter().cloned(), FETCH_CONCURRENCY, cancel, |url| {
         let ytdlp = ytdlp.clone();
@@ -6678,6 +6687,7 @@ async fn resolve_targets(
         let mut opts = opts.clone();
         opts.single = wants_single_video(&url, mode);
         async move {
+            let mut dropped = 0usize;
             let result = info::probe(&ytdlp, &url, &opts)
                 .await
                 .map(|mut probe| {
@@ -6685,12 +6695,13 @@ async fn resolve_targets(
                     // hàng nghìn playlist không giữ entry trong bộ nhớ chờ splice.
                     if let info::Probe::Playlist(list) = &mut probe {
                         let keep = take_entry_budget(&entry_budget, list.entries.len());
+                        dropped = list.entries.len() - keep;
                         list.entries.truncate(keep);
                     }
                     probe
                 })
                 .map_err(|e| e.to_string());
-            (url, result)
+            (url, result, dropped)
         }
     })
     .await
@@ -6763,20 +6774,29 @@ fn refresh_allowed(job: Option<&str>, saved: bool, status: Option<JobStatus>) ->
 
 /// Thay thẻ placeholder của playlist bằng thẻ của từng mục, tôn trọng ngân
 /// sách thẻ của cả đợt và danh sách URL đã có thẻ. Trả về số mục bị cắt vì
-/// hết ngân sách. Playlist rỗng/không còn thẻ placeholder thì giữ nguyên.
+/// hết ngân sách. Playlist rỗng được đánh dấu lỗi ngay trên thẻ thay vì để
+/// thẻ kẹt "Đang lấy thông tin…" tới lượt dọn thẻ cuối đợt.
 fn splice_playlist_entries(
     cards: &mut Vec<Arc<Card>>,
     existing: &mut HashSet<String>,
     url: &str,
     entries: &[info::PlaylistEntry],
+    dropped: usize,
     budget: &mut usize,
 ) -> usize {
-    if entries.is_empty() {
-        return 0;
-    }
     let Some(pos) = cards.iter().position(|c| c.url == url) else {
         return 0;
     };
+    if entries.is_empty() {
+        // Rỗng thật hoặc bị ngân sách chung cắt sạch: báo lý do ngay, không
+        // để thẻ kẹt "Đang lấy thông tin…" tới lượt dọn thẻ cuối đợt.
+        Arc::make_mut(&mut cards[pos]).state = CardState::InfoError(if dropped > 0 {
+            format!("Danh sách vượt giới hạn {MAX_INFO_PROBES} video mỗi đợt")
+        } else {
+            "Danh sách này không có video nào".into()
+        });
+        return 0;
+    }
     existing.remove(url);
     let mut new_cards: Vec<Arc<Card>> = Vec::new();
     let mut truncated = 0usize;
@@ -7434,8 +7454,14 @@ mod tests {
             splice_test_entry("https://a.com/b", "B trùng trong playlist"),
         ];
         let mut budget = 1usize;
-        let truncated =
-            splice_playlist_entries(&mut cards, &mut existing, "playlist", &entries, &mut budget);
+        let truncated = splice_playlist_entries(
+            &mut cards,
+            &mut existing,
+            "playlist",
+            &entries,
+            0,
+            &mut budget,
+        );
         let urls: Vec<&str> = cards.iter().map(|c| c.url.as_str()).collect();
         assert_eq!(urls, ["https://a.com/b", "https://a.com/old"]);
         assert_eq!(cards[0].title, "B");
@@ -7444,21 +7470,46 @@ mod tests {
     }
 
     #[test]
-    fn splice_playlist_entries_leaves_cards_when_unknown_or_empty() {
+    fn splice_playlist_entries_marks_empty_playlist_as_error() {
         let mut cards = vec![splice_test_card("playlist", "Playlist")];
         let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
         let entries = vec![splice_test_entry("https://a.com/b", "B")];
         let mut budget = 5usize;
         assert_eq!(
-            splice_playlist_entries(&mut cards, &mut existing, "khong-co", &entries, &mut budget),
-            0
-        );
-        assert_eq!(
-            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], &mut budget),
+            splice_playlist_entries(
+                &mut cards,
+                &mut existing,
+                "khong-co",
+                &entries,
+                0,
+                &mut budget
+            ),
             0
         );
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].url, "playlist");
+        assert!(matches!(cards[0].state, CardState::Loading));
+
+        assert_eq!(
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], 0, &mut budget),
+            0
+        );
+        assert_eq!(cards.len(), 1);
+        assert!(matches!(
+            &cards[0].state,
+            CardState::InfoError(msg) if msg.contains("không có video")
+        ));
+    }
+
+    #[test]
+    fn splice_playlist_entries_marks_budget_cut_as_error() {
+        let mut cards = vec![splice_test_card("playlist", "Playlist")];
+        let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
+        let mut budget = 5usize;
+        splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], 7, &mut budget);
+        assert!(matches!(
+            &cards[0].state,
+            CardState::InfoError(msg) if msg.contains("vượt giới hạn")
+        ));
     }
 
     #[test]
@@ -7470,8 +7521,14 @@ mod tests {
         let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
         let entries = vec![splice_test_entry("https://a.com/old", "trùng thẻ cũ")];
         let mut budget = 5usize;
-        let truncated =
-            splice_playlist_entries(&mut cards, &mut existing, "playlist", &entries, &mut budget);
+        let truncated = splice_playlist_entries(
+            &mut cards,
+            &mut existing,
+            "playlist",
+            &entries,
+            0,
+            &mut budget,
+        );
         assert_eq!(truncated, 0);
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].url, "playlist");

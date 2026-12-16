@@ -472,12 +472,23 @@ pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
 /// Best-effort: file đang chạy không xoá được sẽ được lần thay thế sau
 /// thử lại — tên duy nhất theo pid khiến nó không cản lần cài sau.
 pub(crate) fn cleanup_stale_backups() {
-    let Ok(entries) = std::fs::read_dir(paths::tools_dir()) else {
+    cleanup_stale_backups_in(&paths::tools_dir(), std::time::Duration::from_secs(120));
+}
+
+fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.ends_with(".old") {
+        let Some(stem) = name.strip_suffix(".old") else {
+            continue;
+        };
+        // Tên dự phòng `<tên gốc>.<pid>.old`; tên gốc có thể chứa dấu chấm.
+        let Some((target_name, pid)) = stem.rsplit_once('.') else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         // Backup vừa tạo có thể là bản dự phòng đang dùng dở của lần cài ở
@@ -486,12 +497,17 @@ pub(crate) fn cleanup_stale_backups() {
         let fresh = entry
             .metadata()
             .and_then(|m| m.modified())
-            .is_ok_and(|t| {
-                t.elapsed()
-                    .is_ok_and(|d| d < std::time::Duration::from_secs(120))
-            });
-        if !fresh {
+            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < max_age));
+        if fresh {
+            continue;
+        }
+        let target = entry.path().with_file_name(target_name);
+        if target.exists() {
             let _ = std::fs::remove_file(entry.path());
+        } else {
+            // Mất bản chính giữa lúc thay file: trả dự phòng về chỗ cũ thay
+            // vì xoá — nếu không, app mất luôn bản duy nhất còn chạy được.
+            let _ = std::fs::rename(entry.path(), target);
         }
     }
 }
@@ -675,6 +691,23 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".old"))
             .collect();
         assert!(leftovers.is_empty(), "còn sót file dự phòng: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_backups_restores_backup_when_target_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("yt-dlp.exe");
+        let backup = dir.join("yt-dlp.exe.1234.old");
+        std::fs::write(&backup, b"old").unwrap();
+        cleanup_stale_backups_in(&dir, std::time::Duration::ZERO);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!backup.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
