@@ -263,10 +263,6 @@ impl Settings {
             args.push(WAIT_FOR_VIDEO_RANGE.into());
         }
 
-        if let Some(interval) = Settings::trimmed(&self.sleep_interval) {
-            args.push("--sleep-interval".into());
-            args.push(interval);
-        }
         if let Some(filters) = Settings::trimmed(&self.match_filters) {
             args.push("--match-filters".into());
             args.push(filters);
@@ -1149,7 +1145,7 @@ async fn run_job(
         return;
     };
 
-    let extra_error =
+    let (moved_extra, extra_error) =
         match move_produced_files(&extra, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
             .await
         {
@@ -1161,7 +1157,10 @@ async fn run_job(
                 let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
                 return;
             }
-            MoveProduced::Done { first_error, .. } => first_error,
+            MoveProduced::Done {
+                moved,
+                first_error,
+            } => (moved, first_error),
         };
 
     // File chuyển lỗi một phần (chapter/phụ đề) còn sót trong thư mục tạm:
@@ -1179,6 +1178,18 @@ async fn run_job(
         }
         None => None,
     };
+
+    // Các bước trên có await (dọn file thừa, cất file lỗi): người dùng có thể
+    // đã bấm Hủy trong lúc đó. Đặt Done đè lên sẽ làm nút Hủy trông như không
+    // có tác dụng; hoàn lại file đã chuyển giống các nhánh hủy phía trên.
+    if ctx.is_cancelled(&id) {
+        ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
+        for done in moved_media.iter().chain(moved_extra.iter()) {
+            let _ = tokio::fs::remove_file(done).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return;
+    }
 
     ctx.patch(&id, |j| {
         j.status = JobStatus::Done;
@@ -1566,9 +1577,13 @@ async fn copy_to_output(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| clean_name.to_string());
+    // Hai job cùng tên chạy song song dùng chung pid: thiếu bộ đếm thì cả
+    // hai ghi vào một file tạm rồi một job báo Done với nội dung trộn.
+    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_dest = paths::unique_path(
         dest_dir,
-        &format!("{dest_name}.part-{}", std::process::id()),
+        &format!("{dest_name}.part-{}-{seq}", std::process::id()),
     );
     // Xoá placeholder tên cuối trước khi chép dài: trong lúc chép (vài
     // phút với file lớn khác ổ) thư mục lưu không hiện file 0 byte mang
@@ -2531,6 +2546,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Hai job cùng tên chạy song song phải dùng hai file tạm khác nhau:
+    /// chung một `.part-<pid>` thì byte của hai nguồn trộn vào nhau.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_to_output_same_dest_concurrently_keeps_both_copies() {
+        let base = std::env::temp_dir().join("rust-yt-dlp-gui-copy-race-test");
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp_dir = base.join("tmp");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let one = tmp_dir.join("one.mp4");
+        let two = tmp_dir.join("two.mp4");
+        std::fs::write(&one, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        std::fs::write(&two, vec![b'b'; 1024 * 1024 + 1]).unwrap();
+        let dest = out_dir.join("video.mp4");
+        std::fs::write(&dest, b"").unwrap();
+
+        // Chờ cả hai đã mở file tạm rồi mới chép: ép đua xảy ra đúng chỗ.
+        // Phải chạy trên hai task (hai worker) — barrier chặn cả luồng, gọi
+        // trực tiếp trong `join!` sẽ tự khoá nhau.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = |src: PathBuf,
+                   dest: PathBuf,
+                   out_dir: PathBuf,
+                   gate: std::sync::Arc<std::sync::Barrier>,
+                   entered: std::sync::Arc<std::sync::atomic::AtomicBool>| async move {
+            copy_to_output(
+                &src,
+                dest,
+                &out_dir,
+                "video",
+                ".mp4",
+                "video.mp4",
+                move || {
+                    if !entered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        gate.wait();
+                    }
+                    false
+                },
+            )
+            .await
+        };
+        let entered = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a, b) = tokio::join!(
+            tokio::spawn(run(
+                one,
+                dest.clone(),
+                out_dir.clone(),
+                std::sync::Arc::clone(&barrier),
+                entered()
+            )),
+            tokio::spawn(run(
+                two,
+                dest.clone(),
+                out_dir.clone(),
+                std::sync::Arc::clone(&barrier),
+                entered()
+            )),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+
+        assert!(a.is_ok(), "{a:?}");
+        assert!(b.is_ok(), "{b:?}");
+        let files: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 2, "phải còn đủ hai bản sao: {files:?}");
+        let mut contents: Vec<Vec<u8>> = files
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        contents.sort();
+        assert_eq!(contents[0], vec![b'a'; 1024 * 1024 + 1]);
+        assert_eq!(contents[1], vec![b'b'; 1024 * 1024 + 1]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn move_to_output_collision_gets_counter_suffix() {
         let base = std::env::temp_dir().join("rust-yt-dlp-gui-move-collision-test");
@@ -2728,11 +2823,24 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs(60));
         return;
     }
-    if let Some(o) = out {
-        let p = std::path::Path::new(&o);
-        let dest = p.parent().unwrap().join("fake.mp4");
-        std::fs::write(dest, b"fake-video").unwrap();
+    let Some(o) = out.as_ref() else { return };
+    let dest = std::path::Path::new(o).parent().unwrap();
+    if std::env::var("FAKE_YTDLP_FAIL").is_ok() {
+        // Có file hoàn chỉnh trong thư mục tạm rồi thoát lỗi: nhánh lỗi vẫn
+        // phải dọn thư mục đó, không được để người dùng mất dung lượng.
+        std::fs::write(dest.join("fake.mp4"), b"fake-video").unwrap();
+        std::process::exit(1);
     }
+    if std::env::var("FAKE_YTDLP_FRAGMENT").is_ok() {
+        // Chỉ có mảnh chưa ghép, thoát 0: app phải báo lỗi thiếu ffmpeg.
+        std::fs::write(dest.join("fake.f140.mp4"), b"fragment").unwrap();
+        return;
+    }
+    if std::env::var("FAKE_YTDLP_EMPTY").is_ok() {
+        // Thoát 0 mà không ghi file nào (archive/bộ lọc bỏ qua video).
+        return;
+    }
+    std::fs::write(dest.join("fake.mp4"), b"fake-video").unwrap();
     println!("__DL__|finished|1000|1000|NA|100|0");
 }
 "#,
@@ -2823,8 +2931,81 @@ fn main() {
                 0,
                 "job bị huỷ không được để lại file trong thư mục lưu"
             );
+
+            // Pha 3: yt-dlp thoát lỗi sau khi đã ghi file vào thư mục tạm.
+            std::env::set_var("FAKE_YTDLP_FAIL", "1");
+            let out_dir3 = base.join("out-error");
+            std::fs::create_dir_all(&out_dir3).unwrap();
+            let manager3 = JobManager::new_current(ToolConfig {
+                ytdlp: fake.clone(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: out_dir3.clone(),
+            });
+            let id3 = manager3.start(
+                "https://example.com/fake-error".into(),
+                "fake error".into(),
+                FormatMode::Video,
+                None,
+            );
+            assert_eq!(wait_terminal(&manager3, &id3).await, JobStatus::Error);
+            std::env::remove_var("FAKE_YTDLP_FAIL");
+            assert_eq!(std::fs::read_dir(&out_dir3).unwrap().count(), 0);
+            wait_path_gone(&paths::session_tmp_dir().join(&id3)).await;
+
+            // Pha 4: chỉ có mảnh chưa ghép, thoát 0 nhưng không có kết quả.
+            std::env::set_var("FAKE_YTDLP_FRAGMENT", "1");
+            let out_dir4 = base.join("out-fragment");
+            std::fs::create_dir_all(&out_dir4).unwrap();
+            let manager4 = JobManager::new_current(ToolConfig {
+                ytdlp: fake.clone(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: out_dir4.clone(),
+            });
+            let id4 = manager4.start(
+                "https://example.com/fake-fragment".into(),
+                "fake fragment".into(),
+                FormatMode::Video,
+                None,
+            );
+            assert_eq!(wait_terminal(&manager4, &id4).await, JobStatus::Error);
+            std::env::remove_var("FAKE_YTDLP_FRAGMENT");
+            assert_eq!(std::fs::read_dir(&out_dir4).unwrap().count(), 0);
+            wait_path_gone(&paths::session_tmp_dir().join(&id4)).await;
+
+            // Pha 5: thoát 0 nhưng không có file nào (bị archive/lọc bỏ qua).
+            std::env::set_var("FAKE_YTDLP_EMPTY", "1");
+            let out_dir5 = base.join("out-empty");
+            std::fs::create_dir_all(&out_dir5).unwrap();
+            let manager5 = JobManager::new_current(ToolConfig {
+                ytdlp: fake.clone(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: out_dir5.clone(),
+            });
+            let id5 = manager5.start(
+                "https://example.com/fake-empty".into(),
+                "fake empty".into(),
+                FormatMode::Video,
+                None,
+            );
+            assert_eq!(wait_terminal(&manager5, &id5).await, JobStatus::Error);
+            std::env::remove_var("FAKE_YTDLP_EMPTY");
+            assert_eq!(std::fs::read_dir(&out_dir5).unwrap().count(), 0);
+            wait_path_gone(&paths::session_tmp_dir().join(&id5)).await;
         });
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn wait_path_gone(path: &Path) {
+        for _ in 0..400 {
+            if !path.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("{} vẫn còn sau khi job kết thúc", path.display());
     }
 
     /// Huỷ một job còn đang chờ trong hàng: job đó không được chạy, và

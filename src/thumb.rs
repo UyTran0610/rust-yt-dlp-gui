@@ -140,15 +140,19 @@ fn ip_is_private(ip: &std::net::IpAddr) -> bool {
     }
 }
 
+/// Bỏ ngoặc của IPv6 literal (`[2606:…]` → `2606:…`) trước khi parse địa chỉ.
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Host của URL thumbnail có được phép tải không: chặn IP riêng/local dạng
 /// literal và các tên local (`localhost`, `*.local`). Tên miền công khai
 /// còn phải qua kiểm tra DNS ở `thumbnail_url_allowed`.
 pub(crate) fn thumbnail_host_allowed(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    let bare = lower
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&lower);
+    let bare = unbracket(&lower);
     if bare.is_empty() {
         return false;
     }
@@ -172,7 +176,7 @@ pub(crate) async fn thumbnail_url_allowed(url: &str) -> Option<Vec<std::net::Soc
         return None;
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = unbracket(host).parse::<std::net::IpAddr>() {
         return Some(vec![std::net::SocketAddr::new(ip, port)]);
     }
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
@@ -269,7 +273,7 @@ pub(crate) async fn cache_thumbnail(
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
         {
-            Some(host) if host.parse::<std::net::IpAddr>().is_ok() => client.clone(),
+            Some(host) if unbracket(&host).parse::<std::net::IpAddr>().is_ok() => client.clone(),
             Some(host) => match pinned_client(&host, &addrs) {
                 Some(c) => c,
                 None => return false,
@@ -469,6 +473,7 @@ mod tests {
         }
         assert!(thumbnail_host_allowed("8.8.8.8"));
         assert!(thumbnail_host_allowed("::ffff:8.8.8.8"));
+        assert!(thumbnail_host_allowed("[2606:2800:220:1:248:1893:25c8:1946]"));
         assert!(thumbnail_host_allowed("172.32.0.1"));
         assert!(thumbnail_host_allowed("i.ytimg.com"));
     }
@@ -485,5 +490,11 @@ mod tests {
             assert!(thumbnail_url_allowed(url).await.is_none(), "{url}");
         }
         assert!(thumbnail_url_allowed("https://8.8.8.8/x.jpg").await.is_some());
+        // IPv6 literal công khai phải parse được cả khi URL giữ ngoặc.
+        assert!(
+            thumbnail_url_allowed("http://[2606:2800:220:1:248:1893:25c8:1946]/x.jpg")
+                .await
+                .is_some()
+        );
     }
 }

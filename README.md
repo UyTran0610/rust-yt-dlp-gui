@@ -154,7 +154,7 @@ Các tùy chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổi
 ### Playlist lớn và livestream
 
 - **Bỏ qua video đã tải trước đây:** không tải lại video cũ khi bạn tải lại cùng một playlist hoặc kênh.
-- **Nghỉ giữa các video** và **bộ lọc video:** hữu ích khi tải playlist lớn.
+- **Bộ lọc video:** hữu ích khi tải playlist lớn.
 - **Livestream:** tải từ đầu buổi phát (chỉ một số trang hỗ trợ), hoặc chờ đến khi buổi phát bắt đầu (ứng dụng tự thử lại sau mỗi
   10 đến 60 giây).
 
@@ -332,7 +332,6 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 | Bỏ qua video đã tải trước đây | `--download-archive` |
 | Tải livestream từ đầu | `--live-from-start` |
 | Chờ nếu livestream/premiere chưa bắt đầu | `--wait-for-video` |
-| Nghỉ giữa các video | `--sleep-interval` |
 | Bộ lọc video | `--match-filters` |
 
 ### Cấu trúc mã nguồn
@@ -343,7 +342,11 @@ src/
   main.rs       điểm vào của ứng dụng GUI (egui và tokio runtime)
   bin/
     ytdlp-check.rs   công cụ dòng lệnh: kiểm tra yt-dlp/ffmpeg, đọc metadata, tải thử
-  app.rs        toàn bộ giao diện (egui): ô nhập URL, thẻ video, tiến trình, Cài đặt
+  app.rs        khung giao diện (egui): ô nhập URL, tiến trình, cửa sổ, điều phối
+  app/
+    cards.rs          vẽ danh sách thẻ video và vùng tiến trình
+    history_panel.rs  panel "Đã tải"
+    settings_ui.rs    panel Cài đặt và các mục công cụ
   download.rs   quản lý phiên tải: dựng tham số yt-dlp, đọc tiến trình, hàng chờ, hủy, đổi tên file
   info.rs       lấy metadata (tiêu đề, thumbnail, danh sách chất lượng), dò playlist/kênh, dịch thông báo lỗi
   ytdlp.rs      tìm, tải và cập nhật binary yt-dlp từ GitHub Releases (kênh stable/nightly)

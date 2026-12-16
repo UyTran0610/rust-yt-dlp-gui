@@ -466,9 +466,6 @@ pub struct Settings {
     /// Chờ tới khi livestream/premiere mở màn.
     #[serde(default)]
     pub wait_for_video: bool,
-    /// Nghỉ giữa các video khi tải playlist, ví dụ `5-10`.
-    #[serde(default)]
-    pub sleep_interval: Option<String>,
     /// Bộ lọc video, ví dụ `!is_live` hoặc `duration > 60`.
     #[serde(default)]
     pub match_filters: Option<String>,

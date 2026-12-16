@@ -1,0 +1,776 @@
+use super::*;
+
+impl App {
+    /// Danh sách thẻ video (nằm trong cột nội dung đã căn giữa).
+    pub(super) fn card_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        cards: &[Arc<Card>],
+        jobs: &HashMap<String, JobView>,
+    ) {
+        // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
+        let waiting_urls: HashSet<&str> =
+            self.waiting_ffmpeg.keys().map(|u| u.as_str()).collect();
+        let ready_count = cards
+            .iter()
+            .filter(|c| {
+                c.state == CardState::Ready
+                    && c.chosen
+                    && !waiting_urls.contains(c.url.as_str())
+                    && status_needs_download(
+                        c.job.as_ref().and_then(|id| jobs.get(id)).map(|j| j.status),
+                    )
+            })
+            .count();
+        // Nút tải ghim ở đáy cột để danh sách dài vẫn luôn thấy hành động chính.
+        if cards.len() > 1 && ready_count > 0 {
+            egui::Panel::bottom("download_chosen")
+                .exact_size(46.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 4)))
+                .show(ui, |ui| {
+                    let button = primary_button(
+                        &batch_download_label(
+                            self.mode,
+                            self.settings.audio_format,
+                            ready_count,
+                        ),
+                        pal,
+                    );
+                    // Độ rộng vô hạn trong min_size làm vỡ bố cục — dùng add_sized.
+                    if ui.add_sized([ui.available_width(), 38.0], button).clicked() {
+                        self.download_all();
+                    }
+                });
+        }
+
+        // Thanh công cụ ghim phía trên danh sách: playlist dài vẫn bấm được ngay.
+        if cards.len() > 1 {
+            self.list_toolbar(ui, pal, cards);
+        }
+
+        // Vùng cuộn lấn sang phải một rãnh cho thanh cuộn, thẻ giữ đúng bề
+        // rộng cột nên không dính vào thanh cuộn.
+        let column_width = ui.available_width();
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x += SCROLL_GUTTER;
+        let mut list_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("card_list_area")
+                .max_rect(area)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        list_ui.spacing_mut().scroll.bar_inner_margin = SCROLL_GAP;
+        list_ui.spacing_mut().scroll.bar_outer_margin = 0.0;
+
+        // id_salt riêng: mặc định mọi ScrollArea dùng chung id, sibling
+        // cùng cột (ô nhập link) sẽ cuộn theo nhau.
+        egui::ScrollArea::vertical()
+            .id_salt("card_list_scroll")
+            .auto_shrink([false, false])
+            .show(&mut list_ui, |ui| {
+                ui.set_max_width(column_width);
+                if cards.is_empty() {
+                    self.empty_state(ui, pal);
+                    return;
+                }
+
+                let show_checkbox = cards.len() > 1;
+                let mut actions = CardActions::default();
+
+                // Dọn chiều cao của thẻ đã biến mất qua đường khác (ví dụ
+                // thẻ playlist bị thay bằng các thẻ con trong task nền).
+                if self.card_heights.len() > cards.len() {
+                    let alive: HashSet<u64> = cards.iter().map(|c| c.uid).collect();
+                    self.card_heights.retain(|uid, _| alive.contains(uid));
+                }
+
+                for card in cards.iter() {
+                    // Thẻ ngoài vùng nhìn (+mép đệm) chỉ giữ chỗ bằng chiều
+                    // cao đã đo lần trước: danh sách 500 thẻ không tốn công
+                    // dựng toàn bộ mỗi khung hình.
+                    // `est` là tổng độ dời con trỏ của một thẻ đã vẽ (kể cả
+                    // khoảng đệm giữa các widget), không phải chiều cao khung.
+                    let est = self.card_heights.get(&card.uid).copied().unwrap_or(150.0);
+                    let top = ui.cursor().min.y;
+                    let block = Rect::from_min_size(
+                        pos2(ui.cursor().min.x, top),
+                        Vec2::new(ui.available_width(), est),
+                    );
+                    if !block.intersects(ui.clip_rect().expand(600.0)) {
+                        // Trừ một khoảng đệm: allocate tự cộng thêm vào sau widget.
+                        ui.allocate_exact_size(
+                            Vec2::new(
+                                ui.available_width(),
+                                (est - ui.spacing().item_spacing.y).max(1.0),
+                            ),
+                            egui::Sense::hover(),
+                        );
+                        continue;
+                    }
+                    // Thẻ mới mờ dần hiện ra và trượt nhẹ lên vị trí. Khoảng trống
+                    // phía trên + phía dưới luôn bằng nhau nên các thẻ khác đứng yên.
+                    let t = appear_progress(ui, egui::Id::unique(("card_appear", card.uid)), 0.3);
+                    let rise = ((1.0 - t) * CARD_RISE).round();
+                    // Mỗi thẻ phải nằm trong một phạm vi id riêng. `ui.scope` không
+                    // tự sinh id khác nhau cho mỗi lần gọi trong vòng lặp, nên nếu
+                    // không đặt id riêng thì chip chất lượng, nút Tải, nút xoá của
+                    // các thẻ sẽ trùng id — egui chỉ giữ vị trí của thẻ cuối cùng
+                    // và bấm vào thẻ khác sẽ không ăn.
+                    ui.push_id(("card", card.uid), |ui| {
+                        ui.multiply_opacity(t);
+                        ui.add_space(rise);
+                        self.render_card(ui, card, show_checkbox, pal, jobs, &mut actions);
+                    });
+                    ui.add_space(CARD_RISE - rise);
+                    // Phải dùng min.y: max.y của con trỏ TopDown là vô cực.
+                    let measured = (ui.cursor().min.y - top).max(1.0);
+                    debug_assert!(measured.is_finite());
+                    self.card_heights.insert(card.uid, measured);
+                }
+
+                ui.add_space(8.0);
+
+                // Áp dụng hành động sau khi vẽ xong (tránh khoá lồng nhau).
+                if let Some((uid, format_id)) = actions.select {
+                    if let Ok(mut cs) = self.cards.lock() {
+                        if let Some(card) = cs.iter_mut().find(|c| c.uid == uid) {
+                            Arc::make_mut(card).selected = Some(format_id);
+                        }
+                    }
+                }
+                if let Some(uid) = actions.remove {
+                    self.remove_card(uid);
+                }
+                if let Some(url) = actions.retry_fetch {
+                    // Chỉ bỏ thẻ lỗi khi đợt lấy mới chắc chắn chạy được:
+                    // fetch_urls từ chối lúc đang lấy thì thẻ phải còn nguyên.
+                    if self.can_fetch() {
+                        self.remove_cards_with_url(&url);
+                        self.fetch_urls(vec![url]);
+                    } else {
+                        self.notice.set(
+                            "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
+                            false,
+                        );
+                    }
+                }
+                if let Some(uid) = actions.toggle_chosen {
+                    if let Ok(mut cs) = self.cards.lock() {
+                        if let Some(card) = cs.iter_mut().find(|c| c.uid == uid) {
+                            let card = Arc::make_mut(card);
+                            card.chosen = !card.chosen;
+                        }
+                    }
+                }
+                if let Some((uid, url, title, format_id)) = actions.start {
+                    self.start_download_for_card(uid, &url, &title, format_id);
+                }
+                if let Some(url) = actions.reset {
+                    let old = self.cards.lock().ok().and_then(|mut cs| {
+                        let card = cs.iter_mut().find(|c| c.url == url)?;
+                        let card = Arc::make_mut(card);
+                        card.saved = false;
+                        card.job.take()
+                    });
+                    if let Some(id) = old {
+                        self.manager.forget(&id);
+                    }
+                }
+                if let Some(url) = actions.unqueue {
+                    self.waiting_ffmpeg.remove(&url);
+                }
+                if let Some(url) = actions.dismiss_playlist {
+                    if let Ok(mut cs) = self.cards.lock() {
+                        if let Some(card) = cs.iter_mut().find(|c| c.url == url) {
+                            Arc::make_mut(card).offer_playlist = false;
+                        }
+                    }
+                }
+                if let Some(url) = actions.expand_playlist {
+                    self.expand_playlist(&url);
+                }
+                if let Some(job_id) = actions.cancel {
+                    self.manager.cancel_background(&job_id);
+                }
+                if let Some(path) = actions.reveal {
+                    paths::reveal_in_file_manager(&path);
+                }
+                if let Some((src, name)) = actions.save_as {
+                    self.save_copy(src, &name);
+                }
+            });
+    }
+
+    /// Thanh công cụ danh sách — chỉ hiện khi có nhiều hơn một video.
+    fn list_toolbar(&mut self, ui: &mut egui::Ui, pal: &Palette, cards: &[Arc<Card>]) {
+        let chosen_count = cards.iter().filter(|c| c.chosen).count();
+        egui::Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Thanh được ghim nên phải gọn: cột hẹp tối đa hai hàng.
+                ui.spacing_mut().button_padding.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Đã chọn {chosen_count}/{}", cards.len()))
+                            .bold_font()
+                            .size(SIZE_SECONDARY)
+                            .color(pal.fg),
+                    );
+                    if ui.add(pill_button("Chọn tất cả")).clicked() {
+                        self.set_all_chosen(true);
+                    }
+                    if ui.add(pill_button("Bỏ chọn")).clicked() {
+                        self.set_all_chosen(false);
+                    }
+                    self.advanced_select_menu(ui, pal);
+                    if cards.iter().any(|c| c.saved)
+                        && ui.add(pill_button("Dọn đã xong")).clicked()
+                    {
+                        self.remove_saved_cards(None);
+                    }
+                    if ui.add(pill_button("Xoá danh sách")).clicked() {
+                        self.clear_confirm = true;
+                    }
+                });
+            });
+    }
+
+    /// Menu "Chọn nâng cao…": các cách chọn ít dùng.
+    fn advanced_select_menu(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        // Mặc định menu đóng khi bấm vào bên trong — sẽ không gõ được vào ô nhập.
+        // Kiểu menu mặc định cũng bỏ viền; giữ kiểu chung để ô nhập và nút rõ ràng.
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .style(egui::style::StyleModifier::default());
+        egui::containers::menu::MenuButton::from_button(pill_button("Chọn nâng cao…"))
+            .config(config)
+            .ui(ui, |ui| {
+                ui.label(
+                    RichText::new("Chỉ chọn video theo số thứ tự")
+                        .size(SIZE_SECONDARY)
+                        .color(pal.muted),
+                );
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.range_input)
+                            .desired_width(96.0)
+                            .hint_text(example_hint("2-5", pal)),
+                    );
+                    let entered =
+                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let clicked = ui.add(secondary_button("Chọn", pal)).clicked();
+                    if (clicked || entered) && self.select_range() {
+                        ui.close();
+                    }
+                });
+            });
+    }
+
+    /// Màn hình trống: hướng dẫn 3 bước + các trang hỗ trợ.
+    fn empty_state(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let t = appear_progress(ui, egui::Id::unique("empty_state_appear"), 0.4);
+        ui.multiply_opacity(t);
+        ui.add_space(28.0 + (1.0 - t) * 10.0);
+        ui.vertical_centered(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
+            ui.painter().circle_filled(icon_rect.center(), 32.0, pal.accent_soft);
+            ui.painter().text(
+                icon_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "↓",
+                egui::FontId::new(30.0, bold_family()),
+                pal.accent,
+            );
+            ui.add_space(8.0);
+            let heading = if self.history.items.is_empty() {
+                "Chưa có video nào"
+            } else {
+                "Không còn video nào chờ tải"
+            };
+            ui.label(RichText::new(heading).size(17.0).bold_font().color(pal.fg));
+            ui.add_space(12.0);
+
+            let steps = [
+                ("1", "Dán link video hoặc playlist vào ô phía trên"),
+                ("2", "Chọn MP4 (video) hoặc âm thanh, rồi bấm “Lấy thông tin”"),
+                ("3", "Bấm “Tải”. File tải xong được lưu vào mục “Đã tải”"),
+            ];
+            for (num, text) in steps {
+                egui::Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(520.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(num).bold_font().color(pal.accent));
+                            ui.label(RichText::new(text).size(SIZE_SECONDARY + 0.5).color(pal.fg));
+                        });
+                    });
+            }
+
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("Hỗ trợ: YouTube · TikTok · Instagram · Facebook · X · SoundCloud")
+                    .size(SIZE_SECONDARY)
+                    .color(pal.muted),
+            );
+
+            if self.fetching.load(Ordering::Relaxed) {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    spinner(ui);
+                    ui.label(
+                        RichText::new("Đang lấy thông tin…")
+                            .size(SIZE_SECONDARY)
+                            .color(pal.accent),
+                    );
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &Card,
+        show_checkbox: bool,
+        pal: &Palette,
+        jobs: &HashMap<String, JobView>,
+        actions: &mut CardActions,
+    ) {
+        let error_card = matches!(card.state, CardState::InfoError(_));
+        let border = if error_card {
+            pal.error_border
+        } else {
+            pal.border
+        };
+
+        egui::Frame::group(ui.style())
+            .fill(if error_card { pal.error_soft } else { pal.card_bg })
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(12.0)
+            .inner_margin(12.0)
+            .shadow(egui::Shadow {
+                offset: [0, 2],
+                blur: 10,
+                spread: 0,
+                color: pal.shadow,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if show_checkbox {
+                        let mut chosen = card.chosen;
+                        if checkbox(ui, &mut chosen, "", pal).changed() {
+                            actions.toggle_chosen = Some(card.uid);
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    let thumb_key = card.thumbnail.clone();
+                    let bytes = self
+                        .thumbs
+                        .lock()
+                        .ok()
+                        .and_then(|mut t| t.get_touch(&thumb_key));
+                    match bytes {
+                        Some(bytes) => {
+                            let uri = thumb_uri(&thumb_key);
+                            let image = egui::Image::from_bytes(uri, bytes)
+                                .fit_to_exact_size(THUMB_SIZE)
+                                .corner_radius(6.0);
+                            // Ảnh vừa tải về mờ dần hiện ra thay cho khung chờ.
+                            let t = appear_progress(
+                                ui,
+                                egui::Id::unique(("thumb_appear", card.uid)),
+                                0.3,
+                            );
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(t);
+                                ui.add(image);
+                            });
+                        }
+                        None => {
+                            if card.state == CardState::Ready {
+                                self.ensure_thumbnail(&thumb_key);
+                            }
+                            // Khung placeholder phải đúng kích thước thumbnail.
+                            // Dùng `Frame` ở đây sẽ bị co giãn theo bề ngang còn
+                            // trống của `ui.horizontal`, đẩy cột chữ bên phải về
+                            // ~0 px và làm chữ vỡ từng ký tự.
+                            let (rect, _) =
+                                ui.allocate_exact_size(THUMB_SIZE, egui::Sense::hover());
+                            // Khi đang lấy thông tin, khung chờ "thở" nhẹ (skeleton).
+                            let fill = if card.state == CardState::Loading && motion_enabled(ui) {
+                                let time = ui.input(|i| i.time);
+                                let pulse = ((time * 2.5).sin() * 0.5 + 0.5) as f32;
+                                // Cap nhịp pulse ở 10fps: repaint mỗi vsync suốt đợt fetch tốn CPU vô ích.
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(100));
+                                pal.bg.lerp_to_gamma(pal.border, pulse * 0.8)
+                            } else {
+                                pal.bg
+                            };
+                            ui.painter().rect_filled(rect, 6.0, fill);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                match (&card.state, self.mode) {
+                                    (CardState::Loading, _) => "…",
+                                    (CardState::InfoError(_), _) => "!",
+                                    (_, FormatMode::Audio) => "♪",
+                                    _ => "▶",
+                                },
+                                egui::FontId::proportional(22.0),
+                                pal.muted,
+                            );
+                        }
+                    }
+
+                    ui.add_space(6.0);
+
+                    ui.vertical(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        // Đổi trạng thái (đang lấy → sẵn sàng / lỗi) thì nội dung
+                        // mờ dần hiện ra thay vì nhảy đột ngột.
+                        let state_key = match card.state {
+                            CardState::Loading => 0u8,
+                            CardState::Ready => 1,
+                            CardState::InfoError(_) => 2,
+                        };
+                        let t = appear_progress(
+                            ui,
+                            egui::Id::unique(("card_state", card.uid, state_key)),
+                            0.25,
+                        );
+                        ui.multiply_opacity(t);
+
+                        match &card.state {
+                            CardState::Loading => {
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.label(
+                                        RichText::new("Đang lấy thông tin…")
+                                            .color(pal.muted)
+                                            .size(SIZE_SECONDARY),
+                                    );
+                                });
+                                if removed {
+                                    actions.remove = Some(card.uid);
+                                }
+                            }
+                            CardState::InfoError(err) => {
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.label(
+                                        RichText::new("Không lấy được video")
+                                            .color(pal.error)
+                                            .bold_font(),
+                                    );
+                                });
+                                if removed {
+                                    actions.remove = Some(card.uid);
+                                }
+                                ui.label(RichText::new(err).color(pal.error).size(SIZE_SECONDARY));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&card.url)
+                                            .color(pal.muted)
+                                            .size(SIZE_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(4.0);
+                                if ui.add(pill_button("Thử lại")).clicked() {
+                                    actions.retry_fetch = Some(card.url.clone());
+                                }
+                            }
+                            CardState::Ready => {
+                                let title = if card.title.is_empty() {
+                                    "Không tên"
+                                } else {
+                                    card.title.as_str()
+                                };
+                                let removed = card_header(ui, pal, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .color(pal.fg)
+                                                .bold_font()
+                                                .size(14.0),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                if removed {
+                                    actions.remove = Some(card.uid);
+                                }
+                                let dur = info::format_duration(card.duration);
+                                let meta = if card.uploader.is_empty() && dur.is_empty() {
+                                    card.url.clone()
+                                } else {
+                                    format!(
+                                        "{}{}",
+                                        card.uploader,
+                                        if dur.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · {dur}")
+                                        }
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(meta).color(pal.muted).size(SIZE_SECONDARY),
+                                );
+
+                                if card.offer_playlist && card.job.is_none() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Link này nằm trong một playlist, đang lấy 1 video.",
+                                            )
+                                            .color(pal.chip_selected_fg)
+                                            .size(SIZE_SECONDARY),
+                                        );
+                                        let idle = !self.fetching.load(Ordering::Relaxed);
+                                        if ui
+                                            .add_enabled(idle, pill_button("Lấy cả playlist"))
+                                            .clicked()
+                                        {
+                                            actions.expand_playlist = Some(card.url.clone());
+                                        }
+                                        if ui.add(pill_button("Chỉ video này")).clicked() {
+                                            actions.dismiss_playlist = Some(card.url.clone());
+                                        }
+                                    });
+                                }
+
+                                // Chip chất lượng — ẩn khi job đã bắt đầu vì lúc
+                                // đó đổi chất lượng không còn tác dụng.
+                                if self.mode == FormatMode::Video
+                                    && card.formats.len() > 1
+                                    && card.job.is_none()
+                                {
+                                    ui.add_space(6.0);
+                                    let items: Vec<(String, bool)> = card
+                                        .formats
+                                        .iter()
+                                        .map(|f| {
+                                            let active =
+                                                card.selected.as_deref() == Some(f.id.as_str());
+                                            (format_label(f), active)
+                                        })
+                                        .collect();
+                                    if let Some(picked) = chip_flow(ui, &items, card.uid, pal) {
+                                        actions.select =
+                                            Some((card.uid, card.formats[picked].id.clone()));
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+                                // Checkbox chỉ hiện khi danh sách có nhiều video.
+                                self.render_job_area(ui, card, show_checkbox, pal, jobs, actions);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_job_area(
+        &mut self,
+        ui: &mut egui::Ui,
+        card: &Card,
+        in_list: bool,
+        pal: &Palette,
+        jobs: &HashMap<String, JobView>,
+        actions: &mut CardActions,
+    ) {
+        if self.waiting_ffmpeg.contains_key(&card.url) {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Chờ có ffmpeg rồi tự tải")
+                        .color(pal.accent)
+                        .size(SIZE_SECONDARY),
+                );
+                if ui.add(pill_button("Hủy")).clicked() {
+                    actions.unqueue = Some(card.url.clone());
+                }
+            });
+            return;
+        }
+        let Some(job_id) = card.job.clone() else {
+            // Chưa tải: chỉ có một video thì nút này là hành động chính (cam);
+            // trong danh sách thì màu cam dành cho nút tải các video đã chọn.
+            let label = match self.mode {
+                FormatMode::Video => "⬇  Tải video MP4".to_string(),
+                FormatMode::Audio => {
+                    format!("⬇  Tải âm thanh {}", self.settings.audio_format.short_label())
+                }
+            };
+            let button = if in_list {
+                secondary_button(&label, pal)
+            } else {
+                primary_button(&label, pal)
+            }
+            .min_size(Vec2::new(150.0, 32.0));
+            if ui.add(button).clicked() {
+                actions.start = Some((
+                    card.uid,
+                    card.url.clone(),
+                    card.title.clone(),
+                    card.selected.clone(),
+                ));
+            }
+            return;
+        };
+
+        let Some(job) = jobs.get(&job_id) else {
+            ui.label(
+                RichText::new("Đang chuẩn bị…")
+                    .color(pal.muted)
+                    .size(SIZE_SECONDARY),
+            );
+            return;
+        };
+
+        // Mỗi khi chuyển giai đoạn (đang tải → xong / lỗi / huỷ) thì phần
+        // trạng thái mới mờ dần hiện ra.
+        let phase = match job.status {
+            JobStatus::Queued | JobStatus::Downloading | JobStatus::Merging => 0u8,
+            JobStatus::Done => 1,
+            JobStatus::Error => 2,
+            JobStatus::Cancelled => 3,
+        };
+        let t = appear_progress(ui, egui::Id::unique(("job_phase", &job_id, phase)), 0.25);
+        ui.scope(|ui| {
+            ui.multiply_opacity(t);
+            match job.status {
+                JobStatus::Done => {
+                    egui::Frame::new()
+                        .fill(pal.success_soft)
+                        .stroke(Stroke::new(1.0, pal.success.gamma_multiply(0.35)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("✓").bold_font().color(pal.success));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(job.filename.clone().unwrap_or_default())
+                                            .color(pal.success)
+                                            .size(SIZE_SECONDARY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            // File phụ (vd phụ đề) chuyển lỗi: vẫn Done vì
+                            // video chính đã xong, nhưng phải báo để biết mà tải lại.
+                            if let Some(err) = &job.error {
+                                ui.label(
+                                    RichText::new(err.clone())
+                                        .color(pal.error)
+                                        .size(SIZE_SECONDARY),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.add(pill_button("Mở thư mục")).clicked() {
+                                    if let Some(p) = &job.path {
+                                        actions.reveal = Some(p.clone());
+                                    }
+                                }
+                                if ui.add(pill_button("Lưu thành…")).clicked() {
+                                    if let Some(p) = &job.path {
+                                        actions.save_as = Some((
+                                            p.clone(),
+                                            job.filename.clone().unwrap_or_default(),
+                                        ));
+                                    }
+                                }
+                                // Chỉ cho tải bản khác khi đã ghi vào "Đã tải".
+                                if card.saved
+                                    && ui
+                                        .add(pill_button("Tải bản khác"))
+                                        .on_hover_text(
+                                            "Chọn lại chất lượng hoặc đổi MP4/âm thanh rồi tải",
+                                        )
+                                        .clicked()
+                                {
+                                    actions.reset = Some(card.url.clone());
+                                }
+                            });
+                        });
+                }
+                JobStatus::Error => {
+                    ui.label(
+                        RichText::new(job.error.clone().unwrap_or_default())
+                            .color(pal.error)
+                            .size(SIZE_SECONDARY),
+                    );
+                    if ui.add(pill_button("Thử lại")).clicked() {
+                        actions.start = Some((
+                            card.uid,
+                            card.url.clone(),
+                            card.title.clone(),
+                            card.selected.clone(),
+                        ));
+                    }
+                }
+                JobStatus::Cancelled => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Đã hủy").color(pal.muted).size(SIZE_SECONDARY),
+                        );
+                        if ui.add(pill_button("Tải lại")).clicked() {
+                            actions.start = Some((
+                                card.uid,
+                                card.url.clone(),
+                                card.title.clone(),
+                                card.selected.clone(),
+                            ));
+                        }
+                    });
+                }
+                _ => {
+                    // Thanh tiến trình nằm trên một dòng riêng, dòng trạng thái và
+                    // nút Hủy nằm dưới — tránh thanh chen chung hàng với nút.
+                    //
+                    // yt-dlp báo tiến trình theo từng nấc; làm mượt để thanh chạy
+                    // đều thay vì giật cục mỗi lần cập nhật.
+                    let pct = (job.percent / 100.0).clamp(0.0, 1.0);
+                    let shown = ui.ctx().animate_value_with_time(
+                        egui::Id::unique(("job_pct", &job_id)),
+                        pct,
+                        motion_time(ui, 0.35),
+                    );
+                    let mut bar = egui::ProgressBar::new(shown)
+                        .fill(pal.accent)
+                        .desired_height(16.0)
+                        .show_percentage();
+                    if job.total == 0 {
+                        bar = bar.animate(motion_enabled(ui));
+                    }
+                    ui.add(bar);
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(status_line(job)).color(pal.muted).size(SIZE_SECONDARY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(pill_button("Hủy")).clicked() {
+                                actions.cancel = Some(job_id.clone());
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+}

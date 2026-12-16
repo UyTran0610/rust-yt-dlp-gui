@@ -39,8 +39,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 return Err(format!("tham số không nhận ra: {arg}"));
             }
             _ => {
-                if out.url.is_none() {
-                    out.url = rust_yt_dlp_gui::urls::parse_urls(arg).into_iter().next();
+                if let Some(url) = rust_yt_dlp_gui::urls::parse_urls(arg).into_iter().next() {
+                    if out.url.is_some() {
+                        return Err(format!("chỉ nhận một URL, tham số thừa: {arg}"));
+                    }
+                    out.url = Some(url);
                 }
             }
         }
@@ -122,6 +125,11 @@ mod tests {
     fn unknown_flag_and_missing_template_value_are_errors() {
         assert!(parse_args(&args(&["--downlaod"])).is_err());
         assert!(parse_args(&args(&["--template"])).is_err());
+    }
+
+    #[test]
+    fn second_url_is_an_error_instead_of_silently_ignored() {
+        assert!(parse_args(&args(&["https://a.example/x", "https://b.example/y"])).is_err());
     }
 
     #[test]

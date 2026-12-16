@@ -69,23 +69,51 @@ pub fn find_existing() -> Option<PathBuf> {
 /// Dùng chung cho yt-dlp/ffmpeg/JS runtime: cùng một cách chạy thử và
 /// cùng một giới hạn thời gian.
 pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String> {
+    // Chỉ cần dòng đầu: chặn output để binary hỏng trên PATH không bơm hàng
+    // GB vào RAM trước khi hết hạn 15 giây.
+    const MAX_OUTPUT: usize = 8 * 1024;
     let mut cmd = Command::new(path);
     cmd.arg(arg);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     crate::proc::hide_console_async(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Không chạy được {}", path.display()))?;
     let pid = child.id();
     // Không kill_on_drop: guard dưới đây diệt cả cây khi future bị huỷ, còn
     // kill_on_drop sẽ giết cha trước khi taskkill kịp tìm thấy PID.
     let mut guard = crate::proc::KillTreeOnDrop::new(pid);
-    let out = tokio::select! {
-        res = child.wait_with_output() => {
-            res.with_context(|| format!("Không chạy được {}", path.display()))?
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // stderr chỉ để tiến trình khỏi nghẽn ống; nội dung không dùng.
+    let drain_stderr = tokio::spawn(async move {
+        if let Some(mut pipe) = stderr {
+            let mut chunk = [0u8; 8192];
+            while !matches!(pipe.read(&mut chunk).await, Ok(0) | Err(_)) {}
         }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+    });
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), async move {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout {
+            pipe.take(MAX_OUTPUT as u64 + 1)
+                .read_to_end(&mut buf)
+                .await?;
+        }
+        if buf.len() > MAX_OUTPUT {
+            bail!("{} trả về dữ liệu quá lớn", path.display());
+        }
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("Không chạy được {}", path.display()))?;
+        let _ = drain_stderr.await;
+        Ok::<_, anyhow::Error>((buf, status))
+    })
+    .await;
+    let (buf, status) = match out {
+        Ok(res) => res?,
+        Err(_) => {
             if let Some(pid) = pid {
                 crate::proc::kill_tree_async(pid).await;
             }
@@ -94,10 +122,10 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
         }
     };
     guard.disarm();
-    if !out.status.success() {
+    if !status.success() {
         bail!("{} thoát với lỗi khi đọc phiên bản", path.display());
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&buf);
     Ok(text.lines().next().unwrap_or_default().trim().to_string())
 }
 
@@ -372,16 +400,28 @@ pub async fn download_file(
         resp.content_length().unwrap_or(0)
     };
     if append {
-        // Content-Range: bytes <start>-<end>/<total> cho tổng chính xác kể
-        // cả khi server không gửi Content-Length phần còn lại.
-        if let Some(range) = resp
+        let content_range = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.to_str().ok());
+        // Proxy/CDN trả slice khác điểm đã có: nối vào là hỏng file, chỉ lộ
+        // ra ở bước kiểm SHA-256. Bỏ phần dở rồi tải lại từ đầu.
+        let range_start = content_range
+            .and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split_once('-'))
+            .and_then(|(s, _)| s.parse::<u64>().ok());
+        // Content-Range: bytes <start>-<end>/<total> cho tổng chính xác kể
+        // cả khi server không gửi Content-Length phần còn lại.
+        let range_total = content_range
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok())
-            .filter(|n| *n > 0)
-        {
+            .filter(|n| *n > 0);
+        if range_start.is_some_and(|s| s != start) {
+            drop(resp);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Box::pin(download_file(url, dest, max_bytes, total_timeout, progress)).await;
+        }
+        if let Some(range) = range_total {
             total = range;
         }
     }
@@ -467,10 +507,11 @@ pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Xoá các file dự phòng `<tên>.<pid>.old` sót lại trong thư mục công cụ
-/// (lần thay thế trước bị tắt giữa chừng, hoặc tiến trình cũ còn giữ file).
-/// Best-effort: file đang chạy không xoá được sẽ được lần thay thế sau
-/// thử lại — tên duy nhất theo pid khiến nó không cản lần cài sau.
+/// Xoá rác cài công cụ sót trong `tools\`: file dự phòng `<tên>.<pid>.old`,
+/// file tải dở `<tên>.<pid>.new`, và zip tải dở `<tên>-<pid>.zip`.
+///
+/// Best-effort: file đang chạy không xoá được sẽ được lần sau thử lại — tên
+/// duy nhất theo pid khiến nó không cản lần cài sau.
 pub(crate) fn cleanup_stale_backups() {
     cleanup_stale_backups_in(&paths::tools_dir(), std::time::Duration::from_secs(120));
 }
@@ -479,21 +520,27 @@ fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let pid_suffix = |stem: &str, sep: char| {
+        stem.rsplit_once(sep)
+            .map(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name.strip_suffix(".old") else {
-            continue;
-        };
-        // Tên dự phòng `<tên gốc>.<pid>.old`; tên gốc có thể chứa dấu chấm.
-        let Some((target_name, pid)) = stem.rsplit_once('.') else {
-            continue;
-        };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        let backup = name
+            .strip_suffix(".old")
+            .filter(|stem| pid_suffix(stem, '.'));
+        let partial = name
+            .strip_suffix(".new")
+            .is_some_and(|stem| pid_suffix(stem, '.'));
+        let partial_zip = name
+            .strip_suffix(".zip")
+            .is_some_and(|stem| pid_suffix(stem, '-'));
+        if backup.is_none() && !partial && !partial_zip {
             continue;
         }
-        // Backup vừa tạo có thể là bản dự phòng đang dùng dở của lần cài ở
-        // tiến trình khác (GUI chạy lúc CLI đang cài): chỉ dọn file cũ,
-        // đoạn thay thế chỉ kéo dài vài giây nên mốc 2 phút là đủ rộng.
+        // File vừa tạo có thể đang dùng dở ở tiến trình khác (GUI chạy lúc
+        // CLI đang cài): chỉ dọn file cũ, mốc 2 phút là đủ rộng.
         let fresh = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -501,6 +548,15 @@ fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
         if fresh {
             continue;
         }
+        let Some(stem) = backup else {
+            // `.new`/zip dở của pid khác không thể nối tiếp; giữ lại chỉ tốn
+            // tới cả trăm MB trong thư mục portable.
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        };
+        let Some((target_name, _)) = stem.rsplit_once('.') else {
+            continue;
+        };
         let target = entry.path().with_file_name(target_name);
         if target.exists() {
             let _ = std::fs::remove_file(entry.path());
@@ -712,6 +768,32 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_stale_backups_removes_new_and_zip_partials() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-cleanup-partial-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_file = dir.join("yt-dlp.exe.1234.new");
+        let zip_file = dir.join("ffmpeg-build-5678.zip");
+        let keep_new = dir.join("ffmpeg.exe.9.new");
+        std::fs::write(&new_file, b"partial").unwrap();
+        std::fs::write(&zip_file, b"partial").unwrap();
+        std::fs::write(&keep_new, b"dang-tai").unwrap();
+
+        // File vừa tạo phải được giữ: có thể là bản cài đang chạy ở tiến trình khác.
+        cleanup_stale_backups_in(&dir, std::time::Duration::from_secs(120));
+        assert!(keep_new.exists());
+
+        cleanup_stale_backups_in(&dir, std::time::Duration::ZERO);
+        assert!(!new_file.exists(), "file .new cũ phải bị xoá");
+        assert!(!zip_file.exists(), "zip tải dở cũ phải bị xoá");
+        assert!(!keep_new.exists(), "hết hạn thì file .new cũng bị xoá");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn release_api_url_maps_channel_to_repo() {
         assert_eq!(
             release_api_url(UpdateChannel::Stable),
@@ -869,6 +951,49 @@ mod tests {
         let error = result.expect_err("hết hạn tổng phải lỗi");
         assert!(error.to_string().contains("Quá thời gian"), "{error:#}");
         assert!(dest.exists(), "file dở dang phải được giữ để tải tiếp");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_file_restarts_when_resume_range_start_mismatches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Lần 1: đáp 206 nhưng slice bắt đầu sai điểm client xin.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(request.contains("bytes=3-"), "thiếu Range: {request}");
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/6\r\nConnection: close\r\n\r\ncd",
+                    )
+                    .await;
+            }
+            // Lần 2: client phải bỏ phần dở và xin lại từ đầu, không kèm Range.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(!request.contains("Range:"), "vẫn gửi Range: {request}");
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://{addr}/file");
+        let (dir, dest) = download_fixture("bad-resume-range");
+        tokio::fs::write(&dest, b"abc").await.unwrap();
+
+        let written = download_file(&url, &dest, 100, std::time::Duration::ZERO, None)
+            .await
+            .unwrap();
+        assert_eq!(written, 6);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"abcdef");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
