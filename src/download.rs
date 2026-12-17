@@ -1288,7 +1288,9 @@ enum Produced {
     Empty,
 }
 
-const SUBTITLE_EXTENSIONS: [&str; 7] = ["srt", "vtt", "ass", "ssa", "lrc", "json3", "srv3"];
+const SUBTITLE_EXTENSIONS: [&str; 10] = [
+    "srt", "vtt", "ass", "ssa", "lrc", "json3", "srv1", "srv2", "srv3", "ttml",
+];
 
 /// Mẫu tên file của người dùng có thể chứa thư mục con (ví dụ
 /// `%(uploader)s/%(title)s.%(ext)s`) nên phải quét đệ quy — nếu không,
@@ -1982,6 +1984,25 @@ mod tests {
             other => panic!("kỳ vọng file kết quả, có {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn produced_ttml_subtitle_alone_is_not_media() {
+        // yt-dlp cũng ghi phụ đề `.ttml`/`.srv1`/`.srv2`: nếu tính là media,
+        // lượt tải thiếu ffmpeg (chỉ còn mảnh + phụ đề) sẽ báo Done sai.
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-ttml-subs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video.f1600692025428656v.mp4"), b"x").unwrap();
+        for ext in ["ttml", "srv1", "srv2"] {
+            assert!(is_subtitle(&dir.join(format!("subs.en.{ext}"))), "{ext}");
+        }
+        std::fs::write(dir.join("subs.en.ttml"), b"s").unwrap();
+        assert!(matches!(
+            find_produced_files(&dir, FormatMode::Video, false).await,
+            Produced::OnlyFragments
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

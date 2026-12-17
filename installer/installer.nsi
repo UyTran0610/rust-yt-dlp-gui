@@ -68,7 +68,14 @@ Section "Cài đặt" SecMain
 SectionEnd
 
 Section "Gỡ cài đặt" SecUninstall
+  ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
+  ; Xoá exe lỗi nghĩa là app đang chạy: dừng ngay, không xoá tools/tmp
+  ; dưới app đang tải và không gỡ phím tắt/registry dở dang.
+  IfErrors 0 exeDeleted
+  MessageBox MB_OK|MB_ICONSTOP "Ứng dụng đang chạy. Hãy đóng ứng dụng rồi gỡ cài đặt lại."
+  Abort
+exeDeleted:
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"

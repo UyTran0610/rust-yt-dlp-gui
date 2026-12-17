@@ -198,6 +198,22 @@ fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Option<reqwest::
         .ok()
 }
 
+/// Đích chuyển hướng của một bước tải thumbnail: nối `Location` (kể cả
+/// tương đối) vào URL hiện tại rồi áp chính sách allow/deny (chỉ http/https,
+/// host không thuộc mạng riêng/local). Kiểm tra DNS vẫn chạy ở đầu mỗi vòng
+/// lặp trong `cache_thumbnail`; hàm thuần này là chốt chặn để một đợt
+/// refactor không vô tình nối thẳng tới đích chưa xét.
+fn redirect_target_allowed(current: &str, location: &str) -> Option<String> {
+    let next = reqwest::Url::parse(current).ok()?.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return None;
+    }
+    if !thumbnail_host_allowed(next.host_str()?) {
+        return None;
+    }
+    Some(next.to_string())
+}
+
 /// Thu nhỏ thumbnail về bề rộng hiển thị (gấp đôi 120px cho màn DPI cao) trước khi cache:
 /// bản đã giải mã trong egui giữ nguyên kích thước ảnh gốc, ảnh 1280px tốn RAM gấp ~28 lần ảnh 240px.
 fn downscale_thumb_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -300,13 +316,10 @@ pub(crate) async fn cache_thumbnail(
         else {
             return false;
         };
-        let Ok(base) = reqwest::Url::parse(&current_url) else {
+        let Some(next) = redirect_target_allowed(&current_url, &location) else {
             return false;
         };
-        let Ok(next) = base.join(&location) else {
-            return false;
-        };
-        current_url = next.to_string();
+        current_url = next;
     };
     if !resp.status().is_success() {
         return false;
@@ -495,6 +508,43 @@ mod tests {
             thumbnail_url_allowed("http://[2606:2800:220:1:248:1893:25c8:1946]/x.jpg")
                 .await
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn redirect_target_rejects_private_and_non_http_hops() {
+        // Chuyển hướng tới mạng riêng/local hoặc scheme lạ phải bị chặn ngay
+        // ở bước nối Location — không chờ vòng lặp sau mới xét.
+        for (current, location) in [
+            ("https://cdn.example.com/a.jpg", "file:///etc/passwd"),
+            ("https://cdn.example.com/a.jpg", "http://127.0.0.1/x.jpg"),
+            (
+                "https://cdn.example.com/a.jpg",
+                "http://169.254.169.254/latest/meta-data/",
+            ),
+            ("https://cdn.example.com/a.jpg", "//192.168.1.1/x.jpg"),
+            ("https://cdn.example.com/a.jpg", "http://localhost/x.jpg"),
+            ("https://cdn.example.com/a.jpg", "http://printer.local/x.jpg"),
+        ] {
+            assert!(
+                redirect_target_allowed(current, location).is_none(),
+                "{current} -> {location}"
+            );
+        }
+        // Chuyển hướng tương đối nối vào URL hiện tại và được phép.
+        assert_eq!(
+            redirect_target_allowed("https://cdn.example.com/a/b.jpg", "/thumb.jpg").as_deref(),
+            Some("https://cdn.example.com/thumb.jpg")
+        );
+        assert_eq!(
+            redirect_target_allowed("https://cdn.example.com/a/b.jpg", "c.jpg").as_deref(),
+            Some("https://cdn.example.com/a/c.jpg")
+        );
+        // Đích công khai tuyệt đối được phép (DNS của đích vẫn xét ở vòng lặp tải).
+        assert_eq!(
+            redirect_target_allowed("https://8.8.8.8/a.jpg", "https://i.ytimg.com/x.jpg")
+                .as_deref(),
+            Some("https://i.ytimg.com/x.jpg")
         );
     }
 }

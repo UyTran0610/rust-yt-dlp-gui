@@ -273,6 +273,15 @@ impl Palette {
     }
 }
 
+/// Trạng thái lượt ghi `settings.json` ở blocking pool: tối đa một lượt ghi
+/// chạy tại một thời điểm, các bản chụp mới hơn chờ trong `pending` (chỉ giữ
+/// bản mới nhất) để lượt ghi không bao giờ đè ngược thứ tự.
+#[derive(Default)]
+struct SettingsSaveState {
+    inflight: bool,
+    pending: Option<Settings>,
+}
+
 /// Thông báo nhỏ hiển thị dưới thanh điều khiển (dùng chung giữa UI và task nền).
 ///
 /// Mỗi lần đặt thông báo có một số thứ tự riêng để hiệu ứng hiện ra chạy lại,
@@ -445,6 +454,9 @@ pub struct App {
     settings: Settings,
     /// Đọc settings lỗi → không ghi đè file thật cho tới lần mở lại sau.
     settings_readonly: bool,
+    /// Lượt ghi cài đặt ở blocking pool (xem `SettingsSaveState`): `sync_all`
+    /// trên đĩa chậm/USB không khựng luồng UI; thoát app chờ lượt ghi xong.
+    settings_save: Arc<Mutex<SettingsSaveState>>,
     output_dir: PathBuf,
     url_input: String,
     mode: FormatMode,
@@ -708,6 +720,7 @@ impl App {
             client,
             settings,
             settings_readonly,
+            settings_save: Arc::new(Mutex::new(SettingsSaveState::default())),
             output_dir,
             url_input: String::new(),
             mode: FormatMode::Video,
@@ -1600,14 +1613,76 @@ impl App {
             .unwrap_or(true)
     }
 
-    /// Lưu cài đặt; lỗi phải báo cho người dùng thay vì nuốt im lặng
-    /// (thay đổi vẫn áp dụng trong phiên này, nhưng sẽ mất khi mở lại app).
+    /// Lưu cài đặt ở blocking pool; lỗi phải báo cho người dùng thay vì nuốt
+    /// im lặng (thay đổi vẫn áp dụng trong phiên này, nhưng sẽ mất khi mở lại
+    /// app). Đổi liên tiếp khi một lượt ghi đang chạy chỉ giữ bản chụp mới
+    /// nhất — một worker duy nhất ghi tuần tự nên không đè ngược thứ tự.
     fn save_settings(&self) {
         if self.settings_readonly {
             return;
         }
-        if let Err(e) = self.settings.save() {
-            self.notice.set(format!("Không lưu được cài đặt: {e}"), true);
+        let snapshot = self.settings.clone();
+        let state = Arc::clone(&self.settings_save);
+        let first = {
+            let Ok(mut state) = state.lock() else {
+                // Khoá hỏng (panic ở nơi khác): lưu đồng bộ như trước thay vì mất cài đặt.
+                if let Err(e) = snapshot.save() {
+                    self.notice.set(format!("Không lưu được cài đặt: {e}"), true);
+                }
+                return;
+            };
+            if state.inflight {
+                state.pending = Some(snapshot);
+                None
+            } else {
+                state.inflight = true;
+                Some(snapshot)
+            }
+        };
+        let Some(first) = first else {
+            return;
+        };
+        let notice = self.notice.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let mut current = first;
+            let mut last_error: Option<String>;
+            loop {
+                match current.save() {
+                    Ok(()) => last_error = None,
+                    Err(e) => last_error = Some(format!("Không lưu được cài đặt: {e}")),
+                }
+                // Bản chụp mới hơn đang chờ → ghi tiếp ngay; không có nữa thì
+                // hạ cờ chặng trong cùng khoá để lượt lưu sau khởi chạy worker mới.
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.pending.take() {
+                    Some(next) => current = next,
+                    None => {
+                        state.inflight = false;
+                        break;
+                    }
+                }
+            }
+            if let Some(text) = last_error {
+                notice.set(text, true);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Chờ lượt ghi cài đặt nền xong (đường thoát app): đóng app ngay sau khi
+    /// đổi cài đặt không được mất thay đổi vì worker chưa kịp ghi.
+    fn flush_settings_save(&self) {
+        loop {
+            let drained = self
+                .settings_save
+                .lock()
+                .map(|s| !s.inflight && s.pending.is_none())
+                .unwrap_or(true);
+            if drained {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -3384,6 +3459,7 @@ impl eframe::App for App {
         // Kênh đã cài/mốc kiểm tra từ task nền phải vào settings trước khi lưu.
         self.sync_tool_state_to_settings();
         self.save_settings();
+        self.flush_settings_save();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
