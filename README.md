@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/icon.ico" width="24" height="24" alt="Icon Rust yt-dlp GUI">
+  <img src="assets/icon.ico" width="26" height="26" alt="Icon Rust yt-dlp GUI">
   Rust yt-dlp GUI
 </h1>
 
@@ -7,6 +7,8 @@
   <img src="https://img.shields.io/badge/rust-1.95%2B-orange" alt="Rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
 </p>
+
+<p align="center"><b>Tiếng Việt</b> · <a href="README.EN.md">English</a></p>
 
 <p align="center">
 Ứng dụng trên máy tính giúp bạn tải video và âm thanh từ hơn 1000 trang web: YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Vimeo, Twitch và nhiều trang khác (mọi trang mà yt-dlp hỗ trợ).
@@ -338,7 +340,8 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 
 ```
 src/
-  lib.rs        khai báo module dùng chung cho ứng dụng GUI và công cụ dòng lệnh
+  lib.rs        khai báo toàn bộ module; các module lõi không phụ thuộc giao diện (download, info, selftest...)
+                dùng chung cho ứng dụng GUI và công cụ dòng lệnh; app và clipboard phụ thuộc egui, window phụ thuộc eframe
   main.rs       điểm vào của ứng dụng GUI (egui và tokio runtime)
   bin/
     ytdlp-check.rs   công cụ dòng lệnh: kiểm tra yt-dlp/ffmpeg, đọc metadata, tải thử
@@ -347,19 +350,20 @@ src/
     cards.rs          vẽ danh sách thẻ video và vùng tiến trình
     history_panel.rs  panel "Đã tải"
     settings_ui.rs    panel Cài đặt và các mục công cụ
-  download.rs   quản lý phiên tải: dựng tham số yt-dlp, đọc tiến trình, hàng chờ, hủy, đổi tên file
+  download.rs   quản lý phiên tải: dựng tham số yt-dlp, đọc tiến trình, hàng chờ, hủy, chuyển file kết quả
   info.rs       lấy metadata (tiêu đề, thumbnail, danh sách chất lượng), dò playlist/kênh, dịch thông báo lỗi
   ytdlp.rs      tìm, tải và cập nhật binary yt-dlp từ GitHub Releases (kênh stable/nightly)
   ffmpeg.rs     phát hiện, tải và cập nhật ffmpeg
   jsruntime.rs  phát hiện JavaScript runtime (Deno/Node/QuickJS/Bun) và cài Deno cho yt-dlp
-  clipboard.rs  đọc/ghi clipboard và thao tác vùng bôi đen trong ô nhập
-  window.rs     căn giữa cửa sổ và đồng bộ màu thanh tiêu đề sáng/tối (Windows)
+  clipboard.rs  clipboard hệ thống (arboard) và thao tác con trỏ/vùng chọn trong ô nhập (phụ thuộc egui)
+  window.rs     căn giữa cửa sổ và đồng bộ màu thanh tiêu đề sáng/tối (Windows; phụ thuộc eframe)
   paths.rs      thư mục dữ liệu, tên file an toàn, mở trình quản lý file
   proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
   settings.rs   lưu và đọc cấu hình người dùng (settings.json)
-  selftest.rs   logic tự kiểm tra phần lõi, dùng cho công cụ dòng lệnh
-  history.rs    danh sách file đã tải xong (history.json)
-  tools.rs      trạng thái và cài đặt yt-dlp/ffmpeg/JS runtime dùng chung GUI/CLI
+  selftest.rs   logic tự kiểm tra phần lõi (metadata, tải thử) không cần giao diện, dùng cho công cụ dòng lệnh
+  history.rs    danh sách file đã tải xong (history.json), hiển thị ở panel bên trái
+  tools.rs      trạng thái, cài đặt và cập nhật yt-dlp/ffmpeg/JS runtime, không phụ thuộc giao diện, dùng chung GUI/CLI
+  thumb.rs      tải và lưu đệm thumbnail (URL bên ngoài; chặn địa chỉ nội bộ); một phần phụ thuộc egui
   urls.rs       phân tích URL dán/nhập file, nhận diện playlist và phạm vi chọn
 assets/
   fonts/        Inter (Regular, Bold) và DejaVu Sans (Regular, Bold, Mono), nhúng sẵn
