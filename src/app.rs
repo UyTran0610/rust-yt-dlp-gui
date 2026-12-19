@@ -14,6 +14,7 @@ use egui::{Color32, Rect, RichText, Stroke, Vec2, pos2};
 use tokio::task::JoinSet;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
+use crate::i18n::Lang;
 use crate::history::{self, DownloadedItem, History};
 use crate::tools::{
     can_install_ffmpeg, custom_tool_path_missing, ffmpeg_ready, finish_ytdlp_install,
@@ -390,6 +391,7 @@ struct JobView {
     filename: Option<String>,
     path: Option<PathBuf>,
     phase_label: &'static str,
+    lang: Lang,
 }
 
 /// Ảnh chụp thẻ + job dùng chung trong một khung hình (`logic` → `ui`).
@@ -410,8 +412,9 @@ impl From<&crate::download::Job> for JobView {
             phase_label: if j.status == JobStatus::Downloading {
                 j.stream_label()
             } else {
-                j.status.label()
+                j.status.label(j.options.language)
             },
+            lang: j.options.language,
         }
     }
 }
@@ -568,10 +571,9 @@ impl App {
         if let Err(e) = paths::ensure_dirs() {
             let _ = rfd::MessageDialog::new()
                 .set_title(paths::APP_TITLE)
-                .set_description(format!(
-                    "Không tạo được thư mục dữ liệu tạm ({}): {e}",
-                    paths::app_data_dir().display()
-                ))
+                .set_description(
+                    Lang::En.temp_dir_failed(paths::app_data_dir().display(), e),
+                )
                 .show();
             std::process::exit(1);
         }
@@ -582,10 +584,7 @@ impl App {
             Err(_) => {
                 let _ = rfd::MessageDialog::new()
                     .set_title(paths::APP_TITLE)
-                    .set_description(
-                        "Ứng dụng có vẻ đang chạy (hoặc thư mục tạm không dùng được). \
-                         Hãy dùng cửa sổ đang mở thay vì mở thêm bản nữa.",
-                    )
+                    .set_description(Lang::En.strings().app_already_running_notice)
                     .show();
                 std::process::exit(0);
             }
@@ -671,10 +670,7 @@ impl App {
             }
             Ok((s, None)) => (s, false),
             Err(e) => {
-                notice.set(
-                    format!("Không đọc được cài đặt, sẽ không ghi đè: {e}"),
-                    true,
-                );
+                notice.set(Lang::En.settings_unreadable_no_overwrite(e), true);
                 (Settings::default(), true)
             }
         };
@@ -711,7 +707,7 @@ impl App {
 
         let history_path = History::file();
         let history = History::load_from(&history_path).unwrap_or_else(|e| {
-            notice.set(format!("Không đọc được danh sách đã tải: {e}"), true);
+            notice.set(settings.language.history_unreadable(e), true);
             History::default()
         });
 
@@ -876,6 +872,7 @@ impl App {
                 }
                 g
             };
+            let lang = self.settings.language;
             self.rt.spawn(async move {
                 // Đường dẫn riêng: không tự chạy thử lúc mở app (settings.json
                 // bị chép từ nơi lạ không được thành mã chạy ngay) — chờ người
@@ -898,7 +895,7 @@ impl App {
                     (None, None)
                 } else {
                     match ffmpeg.as_ref() {
-                        Some(p) => match ffmpeg::version(p).await {
+                        Some(p) => match ffmpeg::version(p, lang).await {
                             Ok(v) => (Some(v), None),
                             Err(e) => (None, Some(e.to_string())),
                         },
@@ -936,7 +933,7 @@ impl App {
                 // Lần đầu mở app: tự cài như yt-dlp, người dùng không cần biết
                 // ffmpeg là gì.
                 if missing && auto_install && try_begin_install(&tools, Tool::Ffmpeg) {
-                    run_ffmpeg_install(&tools, &manager).await;
+                    run_ffmpeg_install(&tools, &manager, lang).await;
                 }
             });
         }
@@ -956,6 +953,7 @@ impl App {
             }
             g
         };
+        let lang = self.settings.language;
         self.rt.spawn(async move {
             let has_custom = custom_ytdlp.is_some();
             // Đường dẫn riêng: không tự chạy thử lúc mở app (xem nhánh ffmpeg).
@@ -976,7 +974,7 @@ impl App {
                     let (version, version_err) = if has_custom {
                         (None, None)
                     } else {
-                        match ytdlp::version(&path).await {
+                        match ytdlp::version(&path, lang).await {
                             Ok(v) => (Some(v), None),
                             Err(e) => (None, Some(e.to_string())),
                         }
@@ -1022,7 +1020,7 @@ impl App {
                     // Tự kiểm tra và cài bản mới mỗi lần mở app — chỉ cho bản app quản lý,
                     // không ghi đè đường dẫn tuỳ chỉnh hay bản trên PATH của người dùng.
                     if !has_custom && is_managed && check_due {
-                      if let Ok(latest) = ytdlp::latest_version(channel).await {
+                      if let Ok(latest) = ytdlp::latest_version(channel, lang).await {
                         // Kênh/đường dẫn đổi trong lúc chờ: đợt mới đã xử lý,
                         // không cài bản của kênh cũ đè lên tools\yt-dlp.exe.
                         if tools.lock().map(|t| t.ytdlp_gen != gen).unwrap_or(false) {
@@ -1041,7 +1039,7 @@ impl App {
                             channel,
                         ) {
                           if try_begin_install(&tools, Tool::Ytdlp) {
-                            match install_with_progress(&tools, Tool::Ytdlp, channel).await {
+                            match install_with_progress(&tools, Tool::Ytdlp, channel, lang).await {
                                 Ok(version) => {
                                     finish_ytdlp_install(&tools, Ok(version), channel)
                                 }
@@ -1076,7 +1074,7 @@ impl App {
                             }
                         }
                     } else if try_begin_install(&tools, Tool::Ytdlp) {
-                        let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
+                        let result = install_with_progress(&tools, Tool::Ytdlp, channel, lang).await;
                         finish_ytdlp_install(&tools, result, channel);
                     }
                 }
@@ -1099,6 +1097,7 @@ impl App {
         let tools = Arc::clone(&self.tools);
         let rt = Arc::clone(&self.rt);
         let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
         self.rt.spawn(async move {
             let found = rt
                 .spawn_blocking(move || jsruntime::resolve(choice))
@@ -1130,7 +1129,7 @@ impl App {
             // dò (tránh probe cũ đè lựa chọn mới hơn).
             if let Some(runtime) = found {
                 let path = runtime.path.clone();
-                match jsruntime::version(&path).await {
+                match jsruntime::version(&path, lang).await {
                     Ok(version) => {
                         if let Ok(mut t) = tools.lock() {
                             if t.js_path.as_deref() == Some(path.as_path())
@@ -1163,8 +1162,9 @@ impl App {
         if !try_begin_install(&tools, Tool::Ytdlp) {
             return;
         }
+        let lang = self.settings.language;
         self.rt.spawn(async move {
-            let result = install_with_progress(&tools, Tool::Ytdlp, channel).await;
+            let result = install_with_progress(&tools, Tool::Ytdlp, channel, lang).await;
             finish_ytdlp_install(&tools, result, channel);
             sync_manager_tools(&tools, &manager);
         });
@@ -1175,8 +1175,9 @@ impl App {
         if !try_begin_install(&tools, Tool::Js) {
             return;
         }
+        let lang = self.settings.language;
         self.rt.spawn(async move {
-            let result = install_with_progress(&tools, Tool::Js, UpdateChannel::Stable).await;
+            let result = install_with_progress(&tools, Tool::Js, UpdateChannel::Stable, lang).await;
             if let Ok(mut t) = tools.lock() {
                 match result {
                     Ok(version) => {
@@ -1200,8 +1201,9 @@ impl App {
         if !try_begin_install(&tools, Tool::Ffmpeg) {
             return;
         }
+        let lang = self.settings.language;
         self.rt.spawn(async move {
-            run_ffmpeg_install(&tools, &manager).await;
+            run_ffmpeg_install(&tools, &manager, lang).await;
         });
     }
 
@@ -1231,10 +1233,11 @@ impl App {
         let tools = Arc::clone(&self.tools);
         let manager = Arc::clone(&self.manager);
         let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
         self.rt.spawn(async move {
             let result = match tool {
-                Tool::Ytdlp => ytdlp::version(&path).await,
-                Tool::Ffmpeg => ffmpeg::version(&path).await,
+                Tool::Ytdlp => ytdlp::version(&path, lang).await,
+                Tool::Ffmpeg => ffmpeg::version(&path, lang).await,
                 Tool::Js => return,
             };
             {
@@ -1276,8 +1279,9 @@ impl App {
         if let Ok(mut t) = tools.lock() {
             *tool_parts(&mut t, tool).update = UpdateCheck::Checking;
         }
+        let lang = self.settings.language;
         self.rt.spawn(async move {
-            let latest = tool.latest_version(channel).await;
+            let latest = tool.latest_version(channel, lang).await;
             if let Ok(mut t) = tools.lock() {
                 let current = tool_parts(&mut t, tool).version.clone();
                 let result = match latest {
@@ -1390,9 +1394,10 @@ impl App {
             job_ids.insert(job_id);
             items.push(item);
         }
+        let lang = self.settings.language;
         let message = match items.as_slice() {
-            [item] => format!("Đã tải xong \"{}\". Đã thêm vào mục Đã tải", item.title),
-            _ => format!("Đã tải xong {} file. Đã thêm vào mục Đã tải", items.len()),
+            [item] => lang.downloaded_one(&item.title),
+            _ => lang.downloaded_many(items.len()),
         };
         self.history_save_pending = Some((job_ids, message));
         if force {
@@ -1409,7 +1414,7 @@ impl App {
                 let result =
                     tokio::task::spawn_blocking(move || write_history_items(&path, items))
                         .await
-                        .unwrap_or_else(|_| Err("Không lưu được danh sách đã tải".to_string()));
+                        .unwrap_or_else(|_| Err(lang.strings().history_save_failed_plain.to_string()));
                 let _ = tx.send(result);
                 ctx.request_repaint();
             });
@@ -1482,7 +1487,7 @@ impl App {
             Err(e) => {
                 self.last_finished_failure = Some(std::time::Instant::now());
                 self.finished_pending_since = None;
-                let text = format!("Không lưu được danh sách đã tải: {e}");
+                let text = self.settings.language.history_save_failed(e);
                 // Khung sau thử lưu lại (thẻ Done vẫn còn): đừng nhấp nháy
                 // thông báo lặp mỗi lần thử.
                 let unchanged = self
@@ -1627,7 +1632,8 @@ impl App {
             let Ok(mut state) = state.lock() else {
                 // Khoá hỏng (panic ở nơi khác): lưu đồng bộ như trước thay vì mất cài đặt.
                 if let Err(e) = snapshot.save() {
-                    self.notice.set(format!("Không lưu được cài đặt: {e}"), true);
+                    self.notice
+                        .set(self.settings.language.settings_save_failed(e), true);
                 }
                 return;
             };
@@ -1644,13 +1650,14 @@ impl App {
         };
         let notice = self.notice.clone();
         let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
         self.rt.spawn_blocking(move || {
             let mut current = first;
             let mut last_error: Option<String>;
             loop {
                 match current.save() {
                     Ok(()) => last_error = None,
-                    Err(e) => last_error = Some(format!("Không lưu được cài đặt: {e}")),
+                    Err(e) => last_error = Some(lang.settings_save_failed(e)),
                 }
                 // Bản chụp mới hơn đang chờ → ghi tiếp ngay; không có nữa thì
                 // hạ cờ chặng trong cùng khoá để lượt lưu sau khởi chạy worker mới.
@@ -1725,7 +1732,7 @@ impl App {
             }
             Err(e) => {
                 self.notice
-                    .set(format!("Không lưu được danh sách đã tải: {e}"), true);
+                    .set(self.settings.language.history_save_failed(e), true);
             }
         }
     }
@@ -1762,6 +1769,7 @@ impl App {
         let name = name.to_string();
         let notice = self.notice.clone();
         let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
         self.rt.spawn(async move {
             let dest = tokio::task::spawn_blocking(move || {
                 rfd::FileDialog::new()
@@ -1779,11 +1787,11 @@ impl App {
             let src2 = src.clone();
             let dest2 = dest.clone();
             let copied =
-                tokio::task::spawn_blocking(move || crate::download::copy_to(&src2, &dest2)).await;
+                tokio::task::spawn_blocking(move || crate::download::copy_to(&src2, &dest2, lang)).await;
             match copied {
-                Ok(Ok(())) => notice.set(format!("Đã lưu: {}", dest.display()), false),
+                Ok(Ok(())) => notice.set(lang.saved_to(dest.display()), false),
                 Ok(Err(e)) => notice.set(e.to_string(), true),
-                Err(_) => notice.set("Không lưu được file", true),
+                Err(_) => notice.set(lang.strings().save_file_failed_plain, true),
             }
             ctx.request_repaint();
         });
@@ -1813,11 +1821,12 @@ impl App {
         let dialogs = Arc::clone(&self.dialogs);
         let rt = Arc::clone(&self.rt);
         let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
         self.rt.spawn(async move {
             let path = rt
-                .spawn_blocking(|| {
+                .spawn_blocking(move || {
                     rfd::FileDialog::new()
-                        .add_filter("Danh sách URL", &["txt"])
+                        .add_filter(lang.strings().url_list_filter, &["txt"])
                         .pick_file()
                 })
                 .await
@@ -1831,15 +1840,15 @@ impl App {
                             .unwrap_or(0)
                             > MAX_IMPORT_FILE_BYTES
                         {
-                            return Err("File danh sách quá lớn (tối đa 2 MB)".to_string());
+                            return Err(lang.strings().url_list_too_big.to_string());
                         }
                         let bytes = std::fs::read(&path).map_err(|_| {
-                            "Không đọc được file danh sách URL".to_string()
+                            lang.strings().url_list_unreadable.to_string()
                         })?;
                         Ok(parse_urls(&decode_import_text(&bytes)))
                     })
                     .await
-                    .unwrap_or_else(|_| Err("Không đọc được file danh sách URL".to_string())),
+                    .unwrap_or_else(|_| Err(lang.strings().url_list_unreadable.to_string())),
                 ),
                 None => None,
             };
@@ -1856,7 +1865,8 @@ impl App {
     /// Gộp URL nhập từ file vào ô nhập (gọi trên luồng UI).
     fn merge_imported_urls(&mut self, incoming: Vec<String>) {
         if incoming.is_empty() {
-            self.notice.set("File không chứa URL nào hợp lệ", true);
+            self.notice
+            .set(self.settings.language.strings().no_valid_url_in_file, true);
             return;
         }
         let mut merged = parse_urls(&self.url_input);
@@ -1870,7 +1880,8 @@ impl App {
         }
         self.url_input = merged.join("\n");
         self.pending_fetch = true;
-        self.notice.set(format!("Đã nhập {added} URL từ file"), false);
+        self.notice
+            .set(self.settings.language.imported_urls(added), false);
     }
 
     /// Tiêu thụ kết quả hộp thoại nền đã về: thư mục lưu mới và URL nhập.
@@ -2053,11 +2064,11 @@ impl App {
 
     fn fetch_urls(&mut self, urls: Vec<String>) {
         if urls.is_empty() {
-            self.notice.set("Chưa nhập URL nào hợp lệ", true);
+            self.notice.set(self.settings.language.strings().no_valid_url, true);
             return;
         }
         if self.fetching.load(Ordering::Relaxed) {
-            self.notice.set("Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp", false);
+            self.notice.set(self.settings.language.strings().fetching_wait_continue, false);
             return;
         }
         // Ghi history các lượt vừa xong trước khi fetch_urls có thể purge
@@ -2073,9 +2084,9 @@ impl App {
                 .unwrap_or(false);
             self.notice.set(
                 if downloading {
-                    "Đang chuẩn bị yt-dlp. Vui lòng đợi vài giây rồi thử lại"
+                    self.settings.language.strings().preparing_ytdlp_wait
                 } else {
-                    "yt-dlp chưa sẵn sàng. Mở Cài đặt và bấm \"Tải yt-dlp\""
+                    self.settings.language.strings().ytdlp_not_ready_install
                 },
                 true,
             );
@@ -2084,7 +2095,7 @@ impl App {
 
         if self.ytdlp_custom_unprobed() {
             self.notice.set(
-                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                self.settings.language.strings().custom_ytdlp_unchecked,
                 true,
             );
             return;
@@ -2105,7 +2116,7 @@ impl App {
                 .collect()
         };
         if pending.is_empty() {
-            self.notice.set("Những URL này đã có trong danh sách", false);
+            self.notice.set(self.settings.language.strings().urls_already_in_list, false);
             return;
         }
         let mut skipped_urls = pending.len().saturating_sub(MAX_PENDING_URLS);
@@ -2138,10 +2149,7 @@ impl App {
         self.purge_cards(dropped_saved);
         if pending.is_empty() {
             // Mọi thẻ hiện có đều đang chạy và đã chạm trần: không tạo thêm.
-            self.notice.set(
-                "Danh sách đã đầy và các thẻ đang tải vẫn chưa xong. Đợi tải xong rồi lấy tiếp",
-                false,
-            );
+            self.notice.set(self.settings.language.strings().list_full_cards_loading, false);
             return;
         }
         self.spawn_fetch(ytdlp, pending, playlist_mode, skipped_urls);
@@ -2150,16 +2158,16 @@ impl App {
     /// Người dùng đồng ý lấy cả playlist của một link đang chỉ lấy một video.
     fn expand_playlist(&mut self, url: &str) {
         if self.fetching.load(Ordering::Relaxed) {
-            self.notice.set("Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp", false);
+            self.notice.set(self.settings.language.strings().fetching_wait_continue, false);
             return;
         }
         let Some(ytdlp) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) else {
-            self.notice.set("yt-dlp chưa sẵn sàng. Thử lại sau giây lát", true);
+            self.notice.set(self.settings.language.strings().ytdlp_not_ready_retry, true);
             return;
         };
         if self.ytdlp_custom_unprobed() {
             self.notice.set(
-                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                self.settings.language.strings().custom_ytdlp_unchecked,
                 true,
             );
             return;
@@ -2200,6 +2208,7 @@ impl App {
         let notice = self.notice.clone();
         let egui_ctx = self.egui_ctx.clone();
         let fetch_opts = self.fetch_options();
+        let lang = self.settings.language;
 
         rt.spawn(async move {
             // 1. Dò từng URL: là video đơn hay playlist/kênh/album.
@@ -2208,7 +2217,7 @@ impl App {
             // Ngân sách entry dùng chung cả đợt: playlist nào về cũng bị cắt
             // ngay trong `resolve_targets`, không giữ hàng nghìn entry chờ splice.
             let entry_budget = Arc::new(AtomicUsize::new(MAX_INFO_PROBES));
-            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, &fetch_cancel, &entry_budget).await;
+            let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, lang, &fetch_cancel, &entry_budget).await;
             if fetch_cancel.load(Ordering::Relaxed) {
                 fetching.store(false, Ordering::Relaxed);
                 return;
@@ -2237,6 +2246,7 @@ impl App {
                         &mut existing,
                         url,
                         &list.entries,
+                        lang,
                         *dropped,
                         &mut budget,
                     );
@@ -2302,14 +2312,7 @@ impl App {
             let (targets, skipped) = split_probe_targets(targets, MAX_INFO_PROBES);
             let skipped_count = skipped.len();
             for url in &skipped {
-                set_card_error(
-                    &cards,
-                    url,
-                    &format!(
-                        "Đợt này chỉ lấy thông tin {MAX_INFO_PROBES} video đầu. \
-                         Hãy thu hẹp danh sách rồi lấy lại phần còn lại"
-                    ),
-                );
+                set_card_error(&cards, url, &lang.batch_limit_card_error(MAX_INFO_PROBES));
             }
             let expected: HashSet<String> =
                 pending.iter().chain(targets.iter()).cloned().collect();
@@ -2322,7 +2325,7 @@ impl App {
                 let mut opts = fetch_opts.clone();
                 opts.single = true;
                 async move {
-                    match info::fetch(&ytdlp, &url, &opts).await {
+                    match info::fetch(&ytdlp, &url, &opts, lang).await {
                         Ok(mi) => {
                             apply_info(&cards, &url, &mi, false, None);
                             Some(mi.thumbnail)
@@ -2386,30 +2389,25 @@ impl App {
                 Err(_) => Vec::new(),
             };
             for url in stuck {
-                set_card_error(&cards, &url, "Không lấy được thông tin video");
+                set_card_error(&cards, &url, lang.strings().fetch_info_failed_short);
                 failed += 1;
             }
 
             // 5. Xong: cho phép bấm "Lấy thông tin" lại.
             fetching.store(false, Ordering::Relaxed);
             let mut skipped_note = if skipped_urls > 0 {
-                format!(", bỏ qua {skipped_urls} URL vượt giới hạn {MAX_PENDING_URLS}")
+                lang.skipped_urls_note(skipped_urls, MAX_PENDING_URLS)
             } else {
                 String::new()
             };
             if truncated_count > 0 {
-                skipped_note.push_str(&format!(
-                    ", bỏ qua {truncated_count} video vượt giới hạn {MAX_INFO_PROBES} thẻ mỗi đợt"
-                ));
+                skipped_note.push_str(&lang.skipped_videos_note(truncated_count, MAX_INFO_PROBES));
             }
             if failed == 0 {
-                notice.set(
-                    format!("Đã lấy thông tin {ok_count} video{skipped_note}"),
-                    false,
-                );
+                notice.set(lang.fetched_ok(ok_count, &skipped_note), false);
             } else {
                 notice.set(
-                    format!("Đã lấy thông tin {ok_count} video, {failed} video lỗi{skipped_note}"),
+                    lang.fetched_mixed(ok_count, failed, &skipped_note),
                     failed > 0 && ok_count == 0,
                 );
             }
@@ -2500,7 +2498,7 @@ impl App {
         }
         if self.ytdlp_custom_unprobed() {
             self.notice.set(
-                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                self.settings.language.strings().custom_ytdlp_unchecked,
                 true,
             );
             return;
@@ -2576,10 +2574,7 @@ impl App {
             return false;
         };
         let Some((start, end)) = parse_range(&self.range_input, cards.len()) else {
-            self.notice.set(
-                "Phạm vi không hợp lệ. Ví dụ: 2-5 (đánh số từ 1)",
-                true,
-            );
+            self.notice.set(self.settings.language.strings().invalid_range, true);
             return false;
         };
         for (idx, card) in cards.iter_mut().enumerate() {
@@ -2597,7 +2592,7 @@ impl App {
         // yt-dlp riêng chưa được kiểm tra, kể cả qua đường làm mới codec.
         if self.ytdlp_custom_unprobed() {
             self.notice.set(
-                "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
+                self.settings.language.strings().custom_ytdlp_unchecked,
                 true,
             );
             return;
@@ -2623,6 +2618,7 @@ impl App {
             self.notice.clone(),
             ytdlp.clone(),
             opts.clone(),
+            self.settings.language,
         ) {
             self.pending_codec_refresh = Some((ytdlp, opts));
         }
@@ -2640,6 +2636,7 @@ impl App {
         notice: Notice,
         ytdlp: PathBuf,
         opts: info::FetchOptions,
+        lang: Lang,
     ) -> bool {
         // Lọc thẻ ngay lúc chạy: lúc chờ đợt cũ xong danh sách đã có thể
         // thay đổi (xoá thẻ, bắt đầu tải...) so với lúc bấm đổi codec.
@@ -2677,13 +2674,7 @@ impl App {
         // Cùng trần với đợt fetch thường: tránh refetch hàng nghìn thẻ khi đổi codec.
         let (urls, skipped) = split_probe_targets(urls, MAX_INFO_PROBES);
         if !skipped.is_empty() {
-            notice.set(
-                format!(
-                    "Chỉ làm mới định dạng {MAX_INFO_PROBES} thẻ đầu, bỏ qua {} thẻ vượt giới hạn",
-                    skipped.len()
-                ),
-                false,
-            );
+            notice.set(lang.refresh_formats_capped(MAX_INFO_PROBES, skipped.len()), false);
         }
         if fetching
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -2704,7 +2695,7 @@ impl App {
                 async move {
                     // Lỗi: giữ thẻ cũ nguyên trạng. Đánh dấu lỗi ở đây sẽ
                     // xoá thông tin tốt sẵn có chỉ vì refresh trượt.
-                    match info::fetch(&ytdlp, &url, &opts).await {
+                    match info::fetch(&ytdlp, &url, &opts, lang).await {
                         Ok(mi) => {
                             apply_info(&cards, &url, &mi, true, Some(&manager));
                             true
@@ -2717,10 +2708,7 @@ impl App {
             fetching.store(false, Ordering::Relaxed);
             let failed = results.iter().filter(|ok| !**ok).count();
             if failed > 0 {
-                notice.set(
-                    format!("Không làm mới được định dạng cho {failed} thẻ theo codec mới"),
-                    true,
-                );
+                notice.set(lang.refresh_formats_failed(failed), true);
             }
         });
         true
@@ -2759,6 +2747,8 @@ impl App {
     }
 
     fn top_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let pal = self.palette();
         egui::Panel::top("top")
             // Đường kẻ dưới header dùng màu viền tường minh thay vì đen đậm.
@@ -2779,8 +2769,8 @@ impl App {
                     // cũng tự đồng bộ theo.
                     let shown = self.history_visible(ui.ctx());
                     let count = self.history.items.len();
-                    if history_toggle_button(ui, shown, count, &pal)
-                        .on_hover_text("Hiện/ẩn các file đã tải")
+                    if history_toggle_button(ui, shown, count, &pal, lang)
+                        .on_hover_text(s.show_hide_downloaded)
                         .clicked()
                     {
                         self.toggle_history(ui.ctx());
@@ -2792,11 +2782,11 @@ impl App {
                         .vline(sep.center().x, sep.y_range(), Stroke::new(1.0, pal.border));
 
                     // Khối hai dòng: đo trước kích thước để egui canh giữa được cả khối.
-                    let title = RichText::new("Tải video & audio")
+                    let title = RichText::new(s.app_title)
                         .size(18.0)
                         .bold_font()
                         .color(pal.fg);
-                    let subtitle = RichText::new("Hỗ trợ 1000+ nguồn")
+                    let subtitle = RichText::new(s.app_subtitle)
                         .size(SIZE_SECONDARY)
                         .color(pal.muted);
                     let measure = |text: &RichText| {
@@ -2833,15 +2823,14 @@ impl App {
                                     (label, pal.success)
                                 }
                                 ToolStatus::Working(done, total) => (
-                                    format!(
-                                        "yt-dlp: tải {}/{}",
+                                    lang.ytdlp_downloading_label(
                                         format_bytes(*done as f64),
-                                        format_bytes(*total as f64)
+                                        format_bytes(*total as f64),
                                     ),
                                     pal.accent,
                                 ),
                                 ToolStatus::Missing => {
-                                    ("yt-dlp: chưa có".to_string(), pal.error)
+                                    (s.ytdlp_missing_label.to_string(), pal.error)
                                 }
                                 ToolStatus::Failed(e) => (format!("yt-dlp: {e}"), pal.error),
                                 ToolStatus::Unknown => ("yt-dlp: …".to_string(), pal.muted),
@@ -2857,11 +2846,20 @@ impl App {
                         );
                         // Nền không đổi khi mở panel; trạng thái mở chỉ thể
                         // hiện bằng viền cam, chữ giữ nguyên như nút "Đã tải".
-                        let gear = egui::Button::new(RichText::new("⚙  Cài đặt").color(pal.fg))
+                        let gear = egui::Button::new(RichText::new(s.settings_button).color(pal.fg))
                         .fill(pal.card_bg)
                         .stroke(Stroke::new(1.0, pal.border.lerp_to_gamma(pal.accent, open_t)));
                         if ui.add(gear).clicked() {
                             self.show_settings = !self.show_settings;
+                        }
+                        let lang_btn =
+                            egui::Button::new(RichText::new(lang.code()).color(pal.fg))
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0, pal.border));
+                        if ui.add(lang_btn).on_hover_text(s.switch_language).clicked() {
+                            self.settings.language = lang.toggle();
+                            self.save_settings();
+                            self.apply_download_options();
                         }
                         ui.label(RichText::new(label).size(SIZE_SECONDARY).color(color));
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
@@ -2878,6 +2876,7 @@ impl App {
         cards: &[Arc<Card>],
         jobs: &HashMap<String, JobView>,
     ) {
+        let lang = self.settings.language;
         let pal = self.palette();
         let (mut waiting, mut active, mut failed) = (0usize, 0usize, 0usize);
         let total = {
@@ -2906,13 +2905,11 @@ impl App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let summary = format!(
-                        "{total} trong danh sách · {active} đang tải · {waiting} chờ{}",
-                        if failed > 0 {
-                            format!(" · {failed} lỗi")
-                        } else {
-                            String::new()
-                        }
+                    let summary = lang.list_status(
+                        total,
+                        active,
+                        waiting,
+                        if failed > 0 { Some(failed) } else { None },
                     );
                     ui.label(
                         RichText::new(summary)
@@ -2922,20 +2919,16 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let resp = ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "Lưu tại: {}",
-                                    paths::shorten_path(&self.output_dir)
-                                ))
+                                RichText::new(
+                                    lang.save_location(paths::shorten_path(&self.output_dir)),
+                                )
                                 .size(SIZE_SECONDARY)
                                 .color(pal.muted),
                             )
                             .sense(egui::Sense::click()),
                         );
                         if resp
-                            .on_hover_text(format!(
-                                "{}\n(bấm để mở thư mục)",
-                                self.output_dir.display()
-                            ))
+                            .on_hover_text(lang.save_location_hover(self.output_dir.display()))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -2986,6 +2979,8 @@ impl App {
     }
 
     fn input_area(&mut self, ui: &mut egui::Ui, pal: &Palette, has_ready: bool) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         // Ctrl+Enter chạy lấy thông tin. Phải bắt trước khi vẽ ô nhập để
         // event không bị TextEdit nuốt (ô nhập nhiều dòng nên Enter chỉ xuống dòng).
         let ctrl_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
@@ -3013,10 +3008,11 @@ impl App {
             ui,
             &mut self.url_input,
             Some(
-                RichText::new("Dán URL, từ khoá tìm kiếm (ytsearch5:…). Mỗi dòng một mục")
+                RichText::new(s.url_placeholder)
                     .color(pal.placeholder),
             ),
             pal,
+            lang,
         );
         let edit_state_id = edit_resp.id;
 
@@ -3060,9 +3056,10 @@ impl App {
             segmented_toggle(
                 ui,
                 &mut self.mode,
-                self.settings.audio_format.short_label(),
+                self.settings.audio_format.short_label(lang),
                 Vec2::new(124.0, row_h),
                 pal,
+                lang,
             );
 
             let fetching = self.fetching.load(Ordering::Relaxed);
@@ -3073,13 +3070,13 @@ impl App {
             };
             // Nhãn "Đang lấy…" để không nhầm với đang tải video.
             let button = if fetching {
-                egui::Button::new(RichText::new("Đang lấy…").color(Color32::WHITE).bold_font())
+                egui::Button::new(RichText::new(s.fetching).color(Color32::WHITE).bold_font())
                     .fill(pal.muted)
                     .stroke(Stroke::new(1.0, pal.muted))
             } else if has_ready {
-                secondary_button("Lấy thông tin", pal)
+                secondary_button(s.fetch_info, pal)
             } else {
-                primary_button("Lấy thông tin", pal)
+                primary_button(s.fetch_info, pal)
             };
             let fetch_w = (ui.available_width() - spinner_w).max(140.0);
             let resp = ui
@@ -3095,9 +3092,7 @@ impl App {
         });
 
         ui.label(
-            RichText::new(
-                "Hỗ trợ kênh, playlist, album và tìm kiếm (ytsearch5:…) · Ctrl+Enter để lấy thông tin",
-            )
+            RichText::new(s.fetch_info_hint)
             .size(SIZE_SECONDARY)
             .color(pal.muted),
         );
@@ -3126,7 +3121,7 @@ impl App {
                             );
                             ui.label(RichText::new(text).color(fg).size(SIZE_SECONDARY));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if close_button(ui, 22.0, pal).on_hover_text("Ẩn thông báo").clicked() {
+                                if close_button(ui, 22.0, pal).on_hover_text(s.hide_notice).clicked() {
                                     self.notice.clear();
                                 }
                             });
@@ -3153,6 +3148,8 @@ impl App {
     /// Banner cài ffmpeg: tiến trình khi đang cài lần đầu, hoặc nút cài ngay
     /// khi có lượt tải đang phải chờ.
     fn ffmpeg_banner(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let Some((installed, status)) = self
             .tools
             .lock()
@@ -3168,13 +3165,13 @@ impl App {
         }
         let can_install = can_install_ffmpeg(&self.settings.ffmpeg_path);
         let queued = if waiting > 0 {
-            format!(" {waiting} mục sẽ tự tải khi cài xong.")
+            lang.ffmpeg_queue_suffix(waiting)
         } else {
             String::new()
         };
         let (title, detail) = match &status {
             ToolStatus::Working(done, total) => (
-                "Đang cài ffmpeg (bộ ghép hình và tiếng)…".to_string(),
+                s.installing_ffmpeg_banner.to_string(),
                 if *total > 0 {
                     format!(
                         "{} / {}.{queued}",
@@ -3182,23 +3179,20 @@ impl App {
                         format_bytes(*total as f64)
                     )
                 } else {
-                    format!("Chỉ cần cài một lần.{queued}")
+                    lang.ffmpeg_once_suffix(&queued)
                 },
             ),
             ToolStatus::Failed(e) => (
-                "Chưa cài được ffmpeg".to_string(),
+                s.ffmpeg_install_failed_short.to_string(),
                 format!("{e}.{queued}"),
             ),
             _ if can_install => (
-                "Cần cài thêm ffmpeg để tải".to_string(),
-                format!(
-                    "Bộ ghép hình và tiếng, khoảng {} MB, chỉ cài một lần.{queued}",
-                    ffmpeg::WINDOWS_BUILD_SIZE_MB
-                ),
+                s.need_ffmpeg_to_download.to_string(),
+                lang.ffmpeg_banner_size(ffmpeg::WINDOWS_BUILD_SIZE_MB, &queued),
             ),
             _ => (
-                "Cần ffmpeg để tải".to_string(),
-                format!("Cài ffmpeg rồi trỏ đường dẫn trong Cài đặt.{queued}"),
+                s.need_ffmpeg_short.to_string(),
+                lang.ffmpeg_manual_hint(&queued),
             ),
         };
 
@@ -3230,17 +3224,17 @@ impl App {
                     if !installing {
                         if can_install {
                             let label = if matches!(status, ToolStatus::Failed(_)) {
-                                "Thử cài lại"
+                                s.retry_install
                             } else {
-                                "Cài ffmpeg ngay"
+                                s.install_ffmpeg_now
                             };
                             install = ui.add(primary_button(label, pal)).clicked();
-                        } else if ui.add(secondary_button("Mở Cài đặt", pal)).clicked() {
+                        } else if ui.add(secondary_button(s.open_settings, pal)).clicked() {
                             self.show_settings = true;
                         }
                     }
                     if waiting > 0 {
-                        cancel = ui.add(secondary_button("Thôi không tải", pal)).clicked();
+                        cancel = ui.add(secondary_button(s.continue_without, pal)).clicked();
                     }
                 });
             });
@@ -3253,6 +3247,7 @@ impl App {
     }
 
     fn url_context_menu(&mut self, ui: &mut egui::Ui, edit_state_id: egui::Id, edit_rect: egui::Rect) {
+        let s = self.settings.language.strings();
         // Chuột phải: egui không báo sự kiện này cho TextEdit nên phải tự bắt.
         let pointer_pos = ui.ctx().pointer_hover_pos();
         let right_click =
@@ -3283,14 +3278,14 @@ impl App {
         .open_bool(&mut menu_open)
         .show(|ui| {
             ui.set_min_width(170.0);
-            if ui.button("Dán").clicked() {
+            if ui.button(s.paste).clicked() {
                 if let Some(text) = clipboard::get_text() {
                     clipboard::paste(&mut self.url_input, &edit_state_id, ui.ctx(), &text);
                     self.pending_fetch = true;
                 }
                 ui.close();
             }
-            if ui.button("Chép").clicked() {
+            if ui.button(s.copy_word).clicked() {
                 let selected = clipboard::selected_text(&self.url_input, &edit_state_id, ui.ctx());
                 let content = if selected.is_empty() {
                     self.url_input.clone()
@@ -3300,7 +3295,7 @@ impl App {
                 ui.ctx().copy_text(content);
                 ui.close();
             }
-            if ui.button("Cắt").clicked() {
+            if ui.button(s.cut).clicked() {
                 let selected = clipboard::selected_text(&self.url_input, &edit_state_id, ui.ctx());
                 if !selected.is_empty() {
                     ui.ctx().copy_text(selected);
@@ -3308,11 +3303,11 @@ impl App {
                 }
                 ui.close();
             }
-            if ui.button("Chọn tất cả").clicked() {
+            if ui.button(s.select_all).clicked() {
                 clipboard::select_all(&self.url_input, &edit_state_id, ui.ctx());
                 ui.close();
             }
-            if ui.button("Xoá hết").clicked() {
+            if ui.button(s.clear_all).clicked() {
                 self.url_input.clear();
                 self.last_url_input.clear();
                 ui.close();
@@ -3392,6 +3387,7 @@ impl eframe::App for App {
                     self.notice.clone(),
                     ytdlp.clone(),
                     opts.clone(),
+                    self.settings.language,
                 ) {
                     self.pending_codec_refresh = Some((ytdlp, opts));
                 }
@@ -3463,6 +3459,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         // Ảnh chụp do `logic` chụp đầu khung; khung không qua logic (hiếm)
         // thì chụp tại đây.
         let (cards_snapshot, jobs_snapshot) = match self.frame_snapshot.take() {
@@ -3546,21 +3544,18 @@ impl eframe::App for App {
         if self.history_confirm {
             let mut window_open = true;
             let mut close = false;
-            egui::Window::new("Xoá lịch sử tải")
+            egui::Window::new(s.delete_history_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .open(&mut window_open)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "Xoá {} mục khỏi danh sách Đã tải? File trên máy vẫn được giữ.",
-                        self.history.items.len()
-                    ));
+                    ui.label(lang.delete_history_confirm(self.history.items.len()));
                     ui.horizontal(|ui| {
-                        if ui.button("Huỷ").clicked() {
+                        if ui.button(s.cancel).clicked() {
                             close = true;
                         }
-                        if ui.button("Xoá").clicked() {
+                        if ui.button(s.delete).clicked() {
                             let thumbs: Vec<String> = self
                                 .history
                                 .items
@@ -3592,20 +3587,18 @@ impl eframe::App for App {
                 .count();
             let mut window_open = true;
             let mut close = false;
-            egui::Window::new("Xoá danh sách")
+            egui::Window::new(s.clear_list)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .open(&mut window_open)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "Xoá {remove_count} thẻ khỏi danh sách? Thẻ đang tải vẫn được giữ."
-                    ));
+                    ui.label(lang.delete_list_confirm(remove_count));
                     ui.horizontal(|ui| {
-                        if ui.button("Huỷ").clicked() {
+                        if ui.button(s.cancel).clicked() {
                             close = true;
                         }
-                        if ui.button("Xoá").clicked() {
+                        if ui.button(s.delete).clicked() {
                             self.clear_idle_cards();
                             close = true;
                         }
@@ -3768,12 +3761,12 @@ fn close_button(ui: &mut egui::Ui, size: f32, pal: &Palette) -> egui::Response {
 
 /// Hàng đầu của thẻ: nội dung bên trái, nút ✕ ở góc phải trên — mọi trạng thái
 /// của thẻ dùng chung một cách bỏ khỏi danh sách. Trả về `true` khi bấm ✕.
-fn card_header(ui: &mut egui::Ui, pal: &Palette, add_title: impl FnOnce(&mut egui::Ui)) -> bool {
+fn card_header(ui: &mut egui::Ui, pal: &Palette, lang: Lang, add_title: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut removed = false;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             removed = close_button(ui, 22.0, pal)
-                .on_hover_text("Bỏ khỏi danh sách")
+                .on_hover_text(lang.strings().remove_from_list)
                 .clicked();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), add_title);
         });
@@ -3847,7 +3840,9 @@ fn composite_input_box(
     text: &mut String,
     hint: Option<RichText>,
     pal: &Palette,
+    lang: Lang,
 ) -> CompositeInput {
+    let s = lang.strings();
     let pad_x = INPUT_BOX_PAD_X;
     let pad_top = INPUT_BOX_PAD_TOP;
     let box_w = ui.available_width();
@@ -3934,26 +3929,26 @@ fn composite_input_box(
     // không đủ chỗ cho cả ba nhãn đầy đủ: rút gọn nhãn, tooltip vẫn đủ nghĩa.
     let compact = text_w < 285.0;
     let (paste_label, import_label, clear_label) = if compact {
-        ("Dán", "File .txt", "Xoá")
+        (s.paste, s.file_txt_label, s.delete)
     } else {
-        ("Dán link", "Nhập file .txt", "✕  Xoá hết")
+        (s.paste_link, s.import_txt_file, s.clear_all_x)
     };
     let mut action = None;
     if footer_button(&mut footer_ui, paste_label, true, pal.accent_soft, None, pal)
-        .on_hover_text("Dán từ bộ nhớ tạm và tự lấy thông tin")
+        .on_hover_text(s.paste_hover)
         .clicked()
     {
         action = Some(CompositeAction::Paste);
     }
     if footer_button(&mut footer_ui, import_label, true, pal.accent_soft, None, pal)
-        .on_hover_text("Thêm danh sách link từ file .txt (mỗi dòng một link)")
+        .on_hover_text(s.import_hover)
         .clicked()
     {
         action = Some(CompositeAction::ImportFile);
     }
     footer_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if footer_button(ui, clear_label, !text.is_empty(), pal.error_soft, Some(pal.error), pal)
-            .on_hover_text("Xoá toàn bộ nội dung ô nhập")
+            .on_hover_text(s.input_clear_hover)
             .clicked()
         {
             action = Some(CompositeAction::Clear);
@@ -4084,6 +4079,7 @@ fn history_toggle_button(
     shown: bool,
     count: usize,
     pal: &Palette,
+    lang: Lang,
 ) -> egui::Response {
     let open_t = ui.ctx().animate_bool_with_time(
         egui::Id::unique("history_button_anim"),
@@ -4098,7 +4094,7 @@ fn history_toggle_button(
         .unwrap_or_else(|| egui::FontId::proportional(14.0));
     let label_galley = ui
         .painter()
-        .layout_no_wrap("Đã tải".to_owned(), font, Color32::PLACEHOLDER);
+        .layout_no_wrap(lang.strings().downloaded.to_owned(), font, Color32::PLACEHOLDER);
     // Số đo badge luôn dùng font đậm để bề rộng không nhảy khi đổi trạng
     // thái; chữ vẽ thì theo trạng thái (đậm khi panel đang ẩn — dùng lại
     // đúng galley đã đo, không layout lần hai; không có file thì không đo).
@@ -4229,6 +4225,7 @@ fn segmented_toggle(
     audio_label: &str,
     size: Vec2,
     pal: &Palette,
+    lang: Lang,
 ) -> bool {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let radius = 8u8;
@@ -4242,11 +4239,11 @@ fn segmented_toggle(
     );
 
     let options = [
-        (FormatMode::Video, "MP4", "Tải video".to_string()),
+        (FormatMode::Video, "MP4", lang.strings().download_video_short.to_string()),
         (
             FormatMode::Audio,
             audio_label,
-            format!("Chỉ tải âm thanh ({audio_label})"),
+            lang.only_audio_download(audio_label),
         ),
     ];
     let half = rect.width() / 2.0;
@@ -4472,6 +4469,7 @@ fn path_field(
     dialogs: &Arc<Mutex<DialogSlots>>,
     rt: &Arc<tokio::runtime::Runtime>,
     egui_ctx: &egui::Context,
+    lang: Lang,
 ) -> PathEdit {
     let mut text = value.clone().unwrap_or_default();
     let mut edit = PathEdit {
@@ -4492,7 +4490,7 @@ fn path_field(
     let resp = text_field(ui, &mut text, hint, pal);
     edit.changed |= resp.changed();
     edit.committed |= resp.lost_focus();
-    if ui.add(pill_button("Chọn file…")).clicked() {
+    if ui.add(pill_button(lang.strings().choose_file)).clicked() {
         let start = match dialogs.lock() {
             Ok(mut slot) if !slot.path_busy => {
                 slot.path_busy = true;
@@ -4652,23 +4650,23 @@ fn status_line(job: &JobView) -> String {
     if job.speed > 0.0 {
         parts.push(format!("{}/s", format_bytes(job.speed)));
     }
-    let eta = format_eta(job.eta);
+    let eta = format_eta(job.eta, job.lang);
     if !eta.is_empty() {
         parts.push(eta);
     }
     parts.join(" · ")
 }
 
-fn format_eta(seconds: u64) -> String {
+fn format_eta(seconds: u64, lang: Lang) -> String {
     if seconds == 0 {
         return String::new();
     }
     if seconds < 60 {
-        format!("còn {seconds}s")
+        lang.eta_seconds(seconds)
     } else if seconds < 3600 {
-        format!("còn {} phút", seconds / 60)
+        lang.eta_minutes(seconds / 60)
     } else {
-        format!("còn {} giờ {} phút", seconds / 3600, (seconds % 3600) / 60)
+        lang.eta_hours(seconds / 3600, (seconds % 3600) / 60)
     }
 }
 
@@ -4802,6 +4800,7 @@ async fn resolve_targets(
     urls: &[String],
     opts: info::FetchOptions,
     mode: PlaylistMode,
+    lang: Lang,
     cancel: &AtomicBool,
     entry_budget: &Arc<AtomicUsize>,
 ) -> Vec<(String, Result<info::Probe, String>, usize)> {
@@ -4813,7 +4812,7 @@ async fn resolve_targets(
         opts.single = wants_single_video(&url, mode);
         async move {
             let mut dropped = 0usize;
-            let result = info::probe(&ytdlp, &url, &opts)
+            let result = info::probe(&ytdlp, &url, &opts, lang)
                 .await
                 .map(|mut probe| {
                     // Cắt entry ngay khi về theo ngân sách chung của đợt:
@@ -4906,6 +4905,7 @@ fn splice_playlist_entries(
     existing: &mut HashSet<String>,
     url: &str,
     entries: &[info::PlaylistEntry],
+    lang: Lang,
     dropped: usize,
     budget: &mut usize,
 ) -> usize {
@@ -4916,9 +4916,9 @@ fn splice_playlist_entries(
         // Rỗng thật hoặc bị ngân sách chung cắt sạch: báo lý do ngay, không
         // để thẻ kẹt "Đang lấy thông tin…" tới lượt dọn thẻ cuối đợt.
         Arc::make_mut(&mut cards[pos]).state = CardState::InfoError(if dropped > 0 {
-            format!("Danh sách vượt giới hạn {MAX_INFO_PROBES} video mỗi đợt")
+            lang.list_too_many_videos(MAX_INFO_PROBES)
         } else {
-            "Danh sách này không có video nào".into()
+            lang.strings().list_no_videos.into()
         });
         return 0;
     }
@@ -4943,7 +4943,7 @@ fn splice_playlist_entries(
         // giữ thẻ playlist kèm lý do thay vì để nó biến mất không dấu vết.
         existing.insert(url.to_string());
         Arc::make_mut(&mut cards[pos]).state = CardState::InfoError(
-            "Không thêm được video nào từ danh sách này (đã có sẵn hoặc vượt giới hạn)".into(),
+            lang.strings().added_none_from_list.into(),
         );
         return truncated;
     }
@@ -5084,10 +5084,11 @@ mod tests {
     
     #[test]
     fn format_eta_is_human_readable() {
-        assert_eq!(format_eta(0), "");
-        assert_eq!(format_eta(45), "còn 45s");
-        assert_eq!(format_eta(120), "còn 2 phút");
-        assert_eq!(format_eta(3660), "còn 1 giờ 1 phút");
+        assert_eq!(format_eta(0, Lang::Vi), "");
+        assert_eq!(format_eta(45, Lang::Vi), "còn 45s");
+        assert_eq!(format_eta(120, Lang::Vi), "còn 2 phút");
+        assert_eq!(format_eta(3660, Lang::Vi), "còn 1 giờ 1 phút");
+        assert_eq!(format_eta(120, Lang::En), "2 min left");
     }
 
     #[test]
@@ -5209,7 +5210,7 @@ mod tests {
         focused: &mut bool,
     ) {
         let pal = Palette::light();
-        let comp = composite_input_box(ui, text, None, &pal);
+        let comp = composite_input_box(ui, text, None, &pal, Lang::Vi);
         *rect = comp.rect;
         *focused = comp.response.has_focus();
     }
@@ -5237,7 +5238,7 @@ mod tests {
             };
             let mut rect = egui::Rect::NOTHING;
             let mut out = ctx.run_ui(input, |ui| {
-                rect = composite_input_box(ui, text, None, pal).rect;
+                rect = composite_input_box(ui, text, None, pal, Lang::Vi).rect;
             });
             out.textures_delta.clear();
             (out.shapes, rect)
@@ -5584,6 +5585,7 @@ mod tests {
             &mut existing,
             "playlist",
             &entries,
+            Lang::Vi,
             0,
             &mut budget,
         );
@@ -5606,6 +5608,7 @@ mod tests {
                 &mut existing,
                 "khong-co",
                 &entries,
+                Lang::Vi,
                 0,
                 &mut budget
             ),
@@ -5615,7 +5618,7 @@ mod tests {
         assert!(matches!(cards[0].state, CardState::Loading));
 
         assert_eq!(
-            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], 0, &mut budget),
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 0, &mut budget),
             0
         );
         assert_eq!(cards.len(), 1);
@@ -5630,7 +5633,7 @@ mod tests {
         let mut cards = vec![splice_test_card("playlist", "Playlist")];
         let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
         let mut budget = 5usize;
-        splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], 7, &mut budget);
+        splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 7, &mut budget);
         assert!(matches!(
             &cards[0].state,
             CardState::InfoError(msg) if msg.contains("vượt giới hạn")
@@ -5651,6 +5654,7 @@ mod tests {
             &mut existing,
             "playlist",
             &entries,
+            Lang::Vi,
             0,
             &mut budget,
         );

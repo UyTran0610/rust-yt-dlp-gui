@@ -5,6 +5,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::i18n::Lang;
 use crate::paths;
 
 /// Giới hạn số mục giữ lại: file và panel không phình mãi theo năm tháng.
@@ -131,17 +132,23 @@ impl History {
     }
 }
 
-pub fn age_label(now: u64, then: u64) -> String {
+pub fn age_label(now: u64, then: u64, lang: Lang) -> String {
     // Mục lịch sử cũ chưa có `finished_at`: đừng hiện "700000 ngày trước".
     if then == 0 {
         return String::new();
     }
     let seconds = now.saturating_sub(then);
-    match seconds {
-        0..=59 => "vừa xong".to_string(),
-        60..=3599 => format!("{} phút trước", seconds / 60),
-        3600..=86_399 => format!("{} giờ trước", seconds / 3600),
-        _ => format!("{} ngày trước", seconds / 86_400),
+    match (lang, seconds) {
+        (_, 0..=59) => match lang {
+            Lang::Vi => "vừa xong".to_string(),
+            Lang::En => "just now".to_string(),
+        },
+        (Lang::Vi, 60..=3599) => format!("{} phút trước", seconds / 60),
+        (Lang::En, 60..=3599) => format!("{} min ago", seconds / 60),
+        (Lang::Vi, 3600..=86_399) => format!("{} giờ trước", seconds / 3600),
+        (Lang::En, 3600..=86_399) => format!("{} h ago", seconds / 3600),
+        (Lang::Vi, _) => format!("{} ngày trước", seconds / 86_400),
+        (Lang::En, _) => format!("{} d ago", seconds / 86_400),
     }
 }
 
@@ -275,10 +282,11 @@ mod tests {
         assert!(accented.matches("ca phe"));
         assert!(accented.matches("cà phê"));
         assert_eq!(it.format_label(), "MP3");
-        assert_eq!(age_label(100, 90), "vừa xong");
-        assert_eq!(age_label(1000, 100), "15 phút trước");
-        assert_eq!(age_label(7300, 100), "2 giờ trước");
-        assert_eq!(age_label(200_000, 100), "2 ngày trước");
-        assert_eq!(age_label(200_000, 0), "");
+        assert_eq!(age_label(100, 90, Lang::Vi), "vừa xong");
+        assert_eq!(age_label(1000, 100, Lang::Vi), "15 phút trước");
+        assert_eq!(age_label(7300, 100, Lang::Vi), "2 giờ trước");
+        assert_eq!(age_label(200_000, 100, Lang::Vi), "2 ngày trước");
+        assert_eq!(age_label(200_000, 0, Lang::Vi), "");
+        assert_eq!(age_label(1000, 100, Lang::En), "15 min ago");
     }
 }

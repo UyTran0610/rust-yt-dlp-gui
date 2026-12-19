@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::i18n::Lang;
 use crate::info::friendly_error;
 use crate::jsruntime::{self, JsRuntimeKind};
 use crate::paths;
@@ -58,14 +59,20 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            JobStatus::Queued => "Đang chờ",
-            JobStatus::Downloading => "Đang tải",
-            JobStatus::Merging => "Đang xử lý",
-            JobStatus::Done => "Hoàn tất",
-            JobStatus::Error => "Lỗi",
-            JobStatus::Cancelled => "Đã hủy",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (JobStatus::Queued, Lang::Vi) => "Đang chờ",
+            (JobStatus::Queued, Lang::En) => "Queued",
+            (JobStatus::Downloading, Lang::Vi) => "Đang tải",
+            (JobStatus::Downloading, Lang::En) => "Downloading",
+            (JobStatus::Merging, Lang::Vi) => "Đang xử lý",
+            (JobStatus::Merging, Lang::En) => "Processing",
+            (JobStatus::Done, Lang::Vi) => "Hoàn tất",
+            (JobStatus::Done, Lang::En) => "Done",
+            (JobStatus::Error, Lang::Vi) => "Lỗi",
+            (JobStatus::Error, Lang::En) => "Error",
+            (JobStatus::Cancelled, Lang::Vi) => "Đã hủy",
+            (JobStatus::Cancelled, Lang::En) => "Cancelled",
         }
     }
 }
@@ -113,13 +120,24 @@ impl Job {
     /// Video tải gồm hai luồng nối tiếp (video rồi âm thanh) nên cần nói rõ
     /// đang ở luồng nào, tránh nhảy thanh tiến trình về 0% giữa chừng.
     pub fn stream_label(&self) -> &'static str {
+        // Ngôn ngữ chụp lúc xếp hàng (options), không theo UI hiện tại.
+        let lang = self.options.language;
         match self.mode {
-            FormatMode::Audio => "Đang tải âm thanh",
+            FormatMode::Audio => match lang {
+                Lang::Vi => "Đang tải âm thanh",
+                Lang::En => "Downloading audio",
+            },
             FormatMode::Video => {
                 if self.stream_index == 0 {
-                    "Đang tải video"
+                    match lang {
+                        Lang::Vi => "Đang tải video",
+                        Lang::En => "Downloading video",
+                    }
                 } else {
-                    "Đang tải âm thanh"
+                    match lang {
+                        Lang::Vi => "Đang tải âm thanh",
+                        Lang::En => "Downloading audio",
+                    }
                 }
             }
         }
@@ -356,17 +374,27 @@ pub fn normalize_rate_limit(value: Option<String>) -> Option<String> {
 fn empty_result_message(options: &Settings) -> String {
     let archive = options.download_archive;
     let filtered = Settings::trimmed(&options.match_filters).is_some();
-    match (archive, filtered) {
-        (true, true) => "Video bị bỏ qua vì đã tải trước đây hoặc không khớp bộ lọc. \
+    match (options.language, archive, filtered) {
+        (Lang::Vi, true, true) => "Video bị bỏ qua vì đã tải trước đây hoặc không khớp bộ lọc. \
             Tắt \"Bỏ qua video đã tải trước đây\" hoặc sửa Bộ lọc video trong Cài đặt để tải lại"
             .into(),
-        (true, false) => "Video đã có trong danh sách đã tải trước đây nên bị bỏ qua. \
+        (Lang::En, true, true) => "The video was skipped because it was downloaded before or doesn't match the filter. \
+            Turn off \"Skip previously downloaded videos\" or fix the video filter in Settings to retry"
+            .into(),
+        (Lang::Vi, true, false) => "Video đã có trong danh sách đã tải trước đây nên bị bỏ qua. \
             Tắt \"Bỏ qua video đã tải trước đây\" trong Cài đặt để tải lại"
             .into(),
-        (false, true) => "Video không khớp bộ lọc nên bị bỏ qua. \
+        (Lang::En, true, false) => "The video is already in your downloaded list, so it was skipped. \
+            Turn off \"Skip previously downloaded videos\" in Settings to retry"
+            .into(),
+        (Lang::Vi, false, true) => "Video không khớp bộ lọc nên bị bỏ qua. \
             Sửa hoặc xoá Bộ lọc video trong Cài đặt để tải lại"
             .into(),
-        (false, false) => "Tải xong nhưng không tìm thấy file kết quả".into(),
+        (Lang::En, false, true) => "The video doesn't match the filter, so it was skipped. \
+            Fix or clear the video filter in Settings to retry"
+            .into(),
+        (Lang::Vi, false, false) => "Tải xong nhưng không tìm thấy file kết quả".into(),
+        (Lang::En, false, false) => "Download finished but no result file was found".into(),
     }
 }
 
@@ -825,6 +853,7 @@ async fn run_job(
     format_id: Option<String>,
     options: Settings,
 ) {
+    let lang = options.language;
     // Đã huỷ trước khi kịp chạy (huỷ lúc còn trong hàng chờ của scheduler):
     // dừng ngay, không tạo thư mục tạm hay tiến trình con.
     if ctx.is_cancelled(&id) {
@@ -835,7 +864,7 @@ async fn run_job(
     if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
-            j.error = Some(format!("Không tạo được thư mục tải về: {e}"));
+            j.error = Some(lang.download_dir_create_failed(e));
         });
         return;
     }
@@ -896,7 +925,7 @@ async fn run_job(
         Err(e) => {
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
-                j.error = Some(format!("Không chạy được yt-dlp: {e}"));
+                j.error = Some(lang.run_ytdlp_failed(e));
             });
             return;
         }
@@ -1049,14 +1078,14 @@ async fn run_job(
     if !exit_ok {
         let stderr_text = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
         let message = if stderr_text.trim().is_empty() {
-            "Tải thất bại".to_string()
+            lang.strings().download_failed.to_string()
         } else if stderr_text.to_lowercase().contains("ffmpeg")
             && (stderr_text.to_lowercase().contains("not found")
                 || stderr_text.to_lowercase().contains("not installed"))
         {
-            "Cần ffmpeg để ghép video hoặc chuyển MP3. Hãy cài ffmpeg trong phần Cài đặt".to_string()
+            lang.strings().ffmpeg_needed_merge_mp3.to_string()
         } else {
-            friendly_error(&stderr_text)
+            friendly_error(&stderr_text, lang)
         };
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
@@ -1071,10 +1100,7 @@ async fn run_job(
         Produced::OnlyFragments => {
             ctx.patch(&id, |j| {
                 j.status = JobStatus::Error;
-                j.error = Some(
-                    "Video và âm thanh chưa được ghép vì thiếu ffmpeg. Hãy cài ffmpeg trong phần Cài đặt."
-                        .to_string(),
-                );
+                j.error = Some(lang.strings().ffmpeg_missing_merge.to_string());
             });
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
             return;
@@ -1099,20 +1125,17 @@ async fn run_job(
     if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
         // File đã tải xong không được xoá vì lỗi thư mục lưu: đưa vào
         // tmp\recovered (cleanup bỏ qua) và chỉ rõ đường dẫn trong lỗi.
-        let kept = stash_recovered(&media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>())
+        let kept = stash_recovered(&media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(), lang)
             .await
             .unwrap_or_else(|| tmp_dir.clone());
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
-            j.error = Some(format!(
-                "Không tạo được thư mục lưu: {e}. File đã tải được giữ tại {}",
-                kept.display()
-            ));
+            j.error = Some(lang.output_dir_create_failed_kept(e, kept.display()));
         });
         return;
     }
     let (moved_media, media_error) =
-        match move_produced_files(&media, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
+        match move_produced_files(&media, &tmp_dir, &output_dir, &title, lang, || ctx.is_cancelled(&id))
             .await
         {
             MoveProduced::Cancelled(moved) => {
@@ -1133,20 +1156,20 @@ async fn run_job(
         // Chuyển file vào recovered để phiên sau không xoá mất, và ghi đường
         // dẫn vào lỗi — trước đây chỉ giữ ở tmp\<pid> rồi bị dọn lúc mở lại.
         let remaining = existing_files(&media).await;
-        let kept = stash_recovered(&remaining)
+        let kept = stash_recovered(&remaining, lang)
             .await
             .unwrap_or_else(|| tmp_dir.clone());
         let base =
-            media_error.unwrap_or_else(|| "Tải xong nhưng không tìm thấy file kết quả".into());
+            media_error.unwrap_or_else(|| lang.strings().result_not_found.to_string());
         ctx.patch(&id, |j| {
             j.status = JobStatus::Error;
-            j.error = Some(format!("{base}. File đã tải được giữ tại {}", kept.display()));
+            j.error = Some(lang.kept_at(base, kept.display()));
         });
         return;
     };
 
     let (moved_extra, extra_error) =
-        match move_produced_files(&extra, &tmp_dir, &output_dir, &title, || ctx.is_cancelled(&id))
+        match move_produced_files(&extra, &tmp_dir, &output_dir, &title, lang, || ctx.is_cancelled(&id))
             .await
         {
             MoveProduced::Cancelled(moved_extra) => {
@@ -1171,8 +1194,8 @@ async fn run_job(
                 &media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(),
             )
             .await;
-            match stash_recovered(&remaining).await {
-                Some(kept) => Some(format!("{error}. File lỗi được giữ tại {}", kept.display())),
+            match stash_recovered(&remaining, lang).await {
+                Some(kept) => Some(lang.error_kept_at(error, kept.display())),
                 None => Some(error),
             }
         }
@@ -1218,11 +1241,11 @@ async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
 /// Đổi tên các file chưa chuyển được vào `tmp\recovered\` (rename cùng ổ
 /// nên không chép lại hàng GB, kể cả khi ổ đầy). Trả đường dẫn file đầu
 /// tiên đã giữ được; cleanup phiên sau bỏ qua thư mục này.
-async fn stash_recovered(files: &[PathBuf]) -> Option<PathBuf> {
-    stash_recovered_in(files, &paths::recovered_dir()).await
+async fn stash_recovered(files: &[PathBuf], lang: Lang) -> Option<PathBuf> {
+    stash_recovered_in(files, &paths::recovered_dir(), lang).await
 }
 
-async fn stash_recovered_in(files: &[PathBuf], dir: &Path) -> Option<PathBuf> {
+async fn stash_recovered_in(files: &[PathBuf], dir: &Path, lang: Lang) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
     }
@@ -1236,7 +1259,7 @@ async fn stash_recovered_in(files: &[PathBuf], dir: &Path) -> Option<PathBuf> {
         let (stem, ext) = split_name(&name)
             .map(|(s, e)| (s, format!(".{e}")))
             .unwrap_or_else(|| (name.clone(), String::new()));
-        let dest = match reserve_dest(dir, &stem, &ext).await {
+        let dest = match reserve_dest(dir, &stem, &ext, lang).await {
             Ok(d) => d,
             Err(_) => continue,
         };
@@ -1436,6 +1459,7 @@ async fn move_produced_files(
     tmp_dir: &Path,
     output_dir: &Path,
     title: &str,
+    lang: Lang,
     is_cancelled: impl Fn() -> bool,
 ) -> MoveProduced {
     let mut moved: Vec<PathBuf> = Vec::new();
@@ -1444,7 +1468,7 @@ async fn move_produced_files(
         if is_cancelled() {
             return MoveProduced::Cancelled(moved);
         }
-        match move_to_output(file, tmp_dir, output_dir, title, &is_cancelled).await {
+        match move_to_output(file, tmp_dir, output_dir, title, &is_cancelled, lang).await {
             Ok(dest) => moved.push(dest),
             Err(message) => {
                 if is_cancelled() {
@@ -1465,7 +1489,7 @@ async fn move_produced_files(
 /// Giữ chỗ một tên đích trống bằng `create_new` (kèm hậu tố " (1)", " (2)"…
 /// khi trùng): hai job song song không thể cùng nhận một đích rồi job sau
 /// ghi đè job trước. Trả về đường dẫn placeholder đã tạo.
-async fn reserve_dest(dest_dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+async fn reserve_dest(dest_dir: &Path, stem: &str, ext: &str, lang: Lang) -> Result<PathBuf, String> {
     let mut n = 0u64;
     loop {
         let candidate = if n == 0 {
@@ -1485,7 +1509,7 @@ async fn reserve_dest(dest_dir: &Path, stem: &str, ext: &str) -> Result<PathBuf,
                 return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Không lưu được file: {e}")),
+            Err(e) => return Err(lang.save_file_failed(e)),
         }
     }
 }
@@ -1498,6 +1522,7 @@ async fn move_to_output(
     output_dir: &Path,
     title: &str,
     is_cancelled: impl Fn() -> bool,
+    lang: Lang,
 ) -> Result<PathBuf, String> {
     let rel = file.strip_prefix(tmp_dir).unwrap_or(file);
     let parent = rel.parent().unwrap_or(Path::new(""));
@@ -1511,7 +1536,7 @@ async fn move_to_output(
         }
     }
     if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
-        return Err(format!("Không tạo được thư mục lưu: {e}"));
+        return Err(lang.create_output_dir_failed(e));
     }
 
     let file_name = file
@@ -1552,9 +1577,9 @@ async fn move_to_output(
         Some((s, e)) => (s, format!(".{e}")),
         None => (clean_name.clone(), String::new()),
     };
-    let dest = reserve_dest(&dest_dir, &stem, &ext).await?;
+    let dest = reserve_dest(&dest_dir, &stem, &ext, lang).await?;
     if tokio::fs::rename(file, &dest).await.is_err() {
-        return copy_to_output(file, dest, &dest_dir, &stem, &ext, &clean_name, is_cancelled)
+        return copy_to_output(file, dest, &dest_dir, &stem, &ext, &clean_name, is_cancelled, lang)
             .await;
     }
     Ok(dest)
@@ -1562,6 +1587,7 @@ async fn move_to_output(
 
 /// Nhánh khác ổ đĩa của `move_to_output`: chép theo khối để hủy kiểm tra
 /// được giữa chừng, vào file tạm cùng thư mục đích rồi mới rename vào tên cuối.
+#[allow(clippy::too_many_arguments)]
 async fn copy_to_output(
     file: &Path,
     dest: PathBuf,
@@ -1570,6 +1596,7 @@ async fn copy_to_output(
     ext: &str,
     clean_name: &str,
     is_cancelled: impl Fn() -> bool,
+    lang: Lang,
 ) -> Result<PathBuf, String> {
     // File vài GB không chép liền một mạch khi người dùng đã bấm Hủy.
     // Tên tạm lấy từ đích đã giữ chỗ (đã gồm hậu tố " (1)" nếu trùng):
@@ -1601,7 +1628,7 @@ async fn copy_to_output(
             if is_cancelled() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    "Đã hủy",
+                    lang.strings().cancelled,
                 ));
             }
             let n = src.read(&mut buf).await?;
@@ -1618,12 +1645,12 @@ async fn copy_to_output(
         // Placeholder tên cuối đã xoá trước khi chép — không đụng nữa
         // (job khác có thể đã lấy tên đó trong lúc chép).
         let _ = tokio::fs::remove_file(&tmp_dest).await;
-        return Err(format!("Không lưu được file: {e}"));
+        return Err(lang.save_file_failed(e));
     }
     // Chép xong: giữ chỗ tên cuối lần nữa (có thể thêm hậu tố nếu job
     // khác đã lấy tên trong lúc chép) rồi rename đè placeholder.
     // Lỗi ở đây phải dọn file tạm đã chép xong, không để sót `.part-*`.
-    let dest = match reserve_dest(dest_dir, stem, ext).await {
+    let dest = match reserve_dest(dest_dir, stem, ext, lang).await {
         Ok(d) => d,
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_dest).await;
@@ -1633,7 +1660,7 @@ async fn copy_to_output(
     if tokio::fs::rename(&tmp_dest, &dest).await.is_err() {
         let _ = tokio::fs::remove_file(&tmp_dest).await;
         let _ = tokio::fs::remove_file(&dest).await;
-        return Err("Không lưu được file: không thay được file tạm vào đích".into());
+        return Err(lang.strings().save_file_temp_replace_failed.to_string());
     }
     let _ = tokio::fs::remove_file(file).await;
     Ok(dest)
@@ -1822,7 +1849,7 @@ fn new_id() -> String {
 }
 
 /// Sao chép file sang vị trí khác (dùng cho chức năng "Lưu thành…").
-pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
+pub fn copy_to(source: &Path, dest: &Path, lang: Lang) -> Result<()> {
     // Dialog gợi ý sẵn đúng thư mục + tên file: dest == src phải bị chặn tường
     // minh thay vì trông chờ fs::copy tự tránh truncate file nguồn.
     let same = source == dest
@@ -1831,7 +1858,7 @@ pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
             (Ok(a), Ok(b)) if a == b
         );
     if same {
-        anyhow::bail!("File đích trùng với file nguồn");
+        anyhow::bail!("{}", lang.strings().dest_same_as_source);
     }
     // Chép vào file tạm cùng thư mục đích rồi rename thay thế: chép hỏng
     // giữa chừng (đĩa đầy...) không phá file cũ ở đích.
@@ -1850,11 +1877,11 @@ pub fn copy_to(source: &Path, dest: &Path) -> Result<()> {
     );
     if let Err(e) = std::fs::copy(source, &tmp) {
         let _ = std::fs::remove_file(&tmp);
-        anyhow::bail!("Không lưu được file: {e}");
+        anyhow::bail!("{}", lang.save_file_failed(e));
     }
     std::fs::rename(&tmp, dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("Không lưu được file: {e}")
+        anyhow::anyhow!("{}", lang.save_file_failed(e))
     })
 }
 
@@ -1870,7 +1897,7 @@ mod tests {
             title: "t".into(),
             mode,
             format_id: None,
-            options: Settings::default(),
+            options: Settings { language: Lang::Vi, ..Default::default() },
             status: JobStatus::Downloading,
             percent: 0.0,
             downloaded: 0,
@@ -2125,7 +2152,7 @@ mod tests {
         let src = src_dir.join("video [x].mp4");
         tokio::fs::write(&src, b"data").await.unwrap();
 
-        let kept = stash_recovered_in(std::slice::from_ref(&src), &dest_dir)
+        let kept = stash_recovered_in(std::slice::from_ref(&src), &dest_dir, Lang::Vi)
             .await
             .expect("phải giữ được file");
 
@@ -2154,8 +2181,8 @@ mod tests {
             srcs.push(src);
         }
         let (a, b) = tokio::join!(
-            stash_recovered_in(std::slice::from_ref(&srcs[0]), &dest_dir),
-            stash_recovered_in(std::slice::from_ref(&srcs[1]), &dest_dir),
+            stash_recovered_in(std::slice::from_ref(&srcs[0]), &dest_dir, Lang::Vi),
+            stash_recovered_in(std::slice::from_ref(&srcs[1]), &dest_dir, Lang::Vi),
         );
         let kept_a = a.expect("job1 phải giữ được file");
         let kept_b = b.expect("job2 phải giữ được file");
@@ -2221,7 +2248,7 @@ mod tests {
         let source = sub.join("video [123].mp4");
         std::fs::write(&source, b"x").unwrap();
 
-        let dest = move_to_output(&source, &tmp_dir, &out_dir, "Tiêu đề", || false)
+        let dest = move_to_output(&source, &tmp_dir, &out_dir, "Tiêu đề", || false, Lang::Vi)
             .await
             .expect("phải chuyển được file");
 
@@ -2331,16 +2358,18 @@ mod tests {
     fn empty_result_explains_archive_and_filter_skips() {
         let arch = Settings {
             download_archive: true,
+            language: Lang::Vi,
             ..Default::default()
         };
         assert!(empty_result_message(&arch).contains("đã tải trước đây"));
         let filtered = Settings {
             match_filters: Some("!is_live".into()),
+            language: Lang::Vi,
             ..Default::default()
         };
         assert!(empty_result_message(&filtered).contains("bộ lọc"));
         assert_eq!(
-            empty_result_message(&Settings::default()),
+            empty_result_message(&Settings { language: Lang::Vi, ..Default::default() }),
             "Tải xong nhưng không tìm thấy file kết quả"
         );
     }
@@ -2552,6 +2581,7 @@ mod tests {
                 checks.set(n + 1);
                 n >= 1
             },
+            Lang::Vi,
         )
         .await;
 
@@ -2606,6 +2636,7 @@ mod tests {
                     }
                     false
                 },
+                Lang::Vi,
             )
             .await
         };
@@ -2658,7 +2689,7 @@ mod tests {
         std::fs::write(out_dir.join("video.mp4"), b"cu").unwrap();
         let source = tmp_dir.join("video.mp4");
         std::fs::write(&source, b"moi").unwrap();
-        let dest = move_to_output(&source, &tmp_dir, &out_dir, "t", || false)
+        let dest = move_to_output(&source, &tmp_dir, &out_dir, "t", || false, Lang::Vi)
             .await
             .expect("phải chuyển được file");
         assert!(dest.ends_with("video (1).mp4"), "{dest:?}");
@@ -2683,7 +2714,7 @@ mod tests {
             tmp_dir.join("missing.mp4"),
             tmp_dir.join("good2.mp4"),
         ];
-        let outcome = move_produced_files(&files, &tmp_dir, &out_dir, "t", || false).await;
+        let outcome = move_produced_files(&files, &tmp_dir, &out_dir, "t", Lang::Vi, || false).await;
         match outcome {
             MoveProduced::Done {
                 moved,
@@ -2709,7 +2740,7 @@ mod tests {
         let file = base.join("video.mp4");
         std::fs::write(&file, b"noi-dung-goc").unwrap();
 
-        assert!(copy_to(&file, &file.clone()).is_err());
+        assert!(copy_to(&file, &file.clone(), Lang::Vi).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"noi-dung-goc");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2723,7 +2754,7 @@ mod tests {
         let dest = base.join("dest.mp4");
         std::fs::write(&src, b"noi-dung-moi").unwrap();
         std::fs::write(&dest, b"cu").unwrap();
-        copy_to(&src, &dest).unwrap();
+        copy_to(&src, &dest, Lang::Vi).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"noi-dung-moi");
         let leftovers: Vec<_> = std::fs::read_dir(&base)
             .unwrap()
@@ -2751,7 +2782,14 @@ mod tests {
     #[test]
     fn queued_jobs_are_reported_as_waiting() {
         let j = JobStatus::Queued;
-        assert_eq!(j.label(), "Đang chờ");
+        assert_eq!(j.label(Lang::Vi), "Đang chờ");
+        assert_eq!(j.label(Lang::En), "Queued");
+        assert_eq!(JobStatus::Downloading.label(Lang::En), "Downloading");
+        assert_eq!(JobStatus::Merging.label(Lang::En), "Processing");
+        assert_eq!(JobStatus::Done.label(Lang::En), "Done");
+        assert_eq!(JobStatus::Error.label(Lang::En), "Error");
+        assert_eq!(JobStatus::Cancelled.label(Lang::Vi), "Đã hủy");
+        assert_eq!(JobStatus::Cancelled.label(Lang::En), "Cancelled");
     }
 
     /// Hàng chờ phải được xử lý hết: job vượt giới hạn chạy song song vẫn

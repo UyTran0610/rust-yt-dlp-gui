@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::download::JobManager;
+use crate::i18n::Lang;
 use crate::settings::{Settings, UpdateChannel};
 use crate::{ffmpeg, jsruntime, ytdlp};
 
@@ -46,19 +47,22 @@ impl Tool {
     }
 
     /// Nhắc nhở khi công cụ chưa cài.
-    pub fn missing_hint(self) -> &'static str {
-        match self {
-            Tool::Ytdlp => "Chưa cài. Cần để tải video",
-            Tool::Ffmpeg => "Chưa cài. Cần cho ghép video và chuyển âm thanh",
-            Tool::Js => "Chưa có. YouTube cần Deno để tải đủ định dạng",
+    pub fn missing_hint(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Tool::Ytdlp, Lang::Vi) => "Chưa cài. Cần để tải video",
+            (Tool::Ytdlp, Lang::En) => "Not installed. Needed to download videos",
+            (Tool::Ffmpeg, Lang::Vi) => "Chưa cài. Cần cho ghép video và chuyển âm thanh",
+            (Tool::Ffmpeg, Lang::En) => "Not installed. Needed to merge video and convert audio",
+            (Tool::Js, Lang::Vi) => "Chưa có. YouTube cần Deno để tải đủ định dạng",
+            (Tool::Js, Lang::En) => "Not installed. YouTube needs Deno for all formats",
         }
     }
 
-    pub async fn latest_version(self, channel: UpdateChannel) -> anyhow::Result<String> {
+    pub async fn latest_version(self, channel: UpdateChannel, lang: Lang) -> anyhow::Result<String> {
         match self {
-            Tool::Ytdlp => ytdlp::latest_version(channel).await,
-            Tool::Ffmpeg => ffmpeg::latest_version().await,
-            Tool::Js => jsruntime::latest_version().await,
+            Tool::Ytdlp => ytdlp::latest_version(channel, lang).await,
+            Tool::Ffmpeg => ffmpeg::latest_version(lang).await,
+            Tool::Js => jsruntime::latest_version(lang).await,
         }
     }
 
@@ -67,11 +71,12 @@ impl Tool {
         self,
         channel: UpdateChannel,
         progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+        lang: Lang,
     ) -> anyhow::Result<String> {
         match self {
-            Tool::Ytdlp => ytdlp::install_latest(channel, progress).await,
-            Tool::Ffmpeg => ffmpeg::install_latest(progress).await.map(|_| String::new()),
-            Tool::Js => jsruntime::install_deno(progress).await,
+            Tool::Ytdlp => ytdlp::install_latest(channel, progress, lang).await,
+            Tool::Ffmpeg => ffmpeg::install_latest(progress, lang).await.map(|_| String::new()),
+            Tool::Js => jsruntime::install_deno(progress, lang).await,
         }
     }
 }
@@ -227,6 +232,7 @@ pub async fn install_with_progress(
     tools: &Arc<Mutex<ToolState>>,
     tool: Tool,
     channel: UpdateChannel,
+    lang: Lang,
 ) -> anyhow::Result<String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
     let tools2 = Arc::clone(tools);
@@ -235,7 +241,7 @@ pub async fn install_with_progress(
             set_status(&tools2, tool, ToolStatus::Working(done, total));
         }
     });
-    let result = tool.install(channel, Some(&tx)).await;
+    let result = tool.install(channel, Some(&tx), lang).await;
     // Phải đóng kênh trước khi chờ: còn giữ `tx` thì `rx.recv()` không bao giờ
     // trả về None, tác vụ treo mãi. Đây là lỗi khiến lần đầu mở app yt-dlp
     // không hiện phiên bản và ffmpeg đứng "Đang kiểm tra…" mãi.
@@ -280,11 +286,11 @@ pub fn can_install_ffmpeg(custom_path: &Option<String>) -> bool {
 }
 
 /// Cài ffmpeg và cập nhật trạng thái. Gọi sau khi `try_begin_install` thành công.
-pub async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
-    let result = install_with_progress(tools, Tool::Ffmpeg, UpdateChannel::Stable).await;
+pub async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobManager, lang: Lang) {
+    let result = install_with_progress(tools, Tool::Ffmpeg, UpdateChannel::Stable, lang).await;
     let path = ffmpeg::managed_path();
     let version = match result {
-        Ok(_) => ffmpeg::version(&path).await.ok(),
+        Ok(_) => ffmpeg::version(&path, lang).await.ok(),
         Err(_) => None,
     };
     if let Ok(mut t) = tools.lock() {
@@ -369,6 +375,15 @@ pub fn ytdlp_needs_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_hint_follows_language() {
+        assert_eq!(Tool::Ytdlp.missing_hint(Lang::Vi), "Chưa cài. Cần để tải video");
+        assert_eq!(Tool::Ytdlp.missing_hint(Lang::En), "Not installed. Needed to download videos");
+        assert_eq!(Tool::Ffmpeg.missing_hint(Lang::En), "Not installed. Needed to merge video and convert audio");
+        assert_eq!(Tool::Js.missing_hint(Lang::Vi), "Chưa có. YouTube cần Deno để tải đủ định dạng");
+        assert_eq!(Tool::Js.missing_hint(Lang::En), "Not installed. YouTube needs Deno for all formats");
+    }
 
     #[test]
     fn newer_version_is_detected() {

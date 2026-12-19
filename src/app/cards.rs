@@ -9,6 +9,8 @@ impl App {
         cards: &[Arc<Card>],
         jobs: &HashMap<String, JobView>,
     ) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         // Đếm bằng bản chụp job sẵn có (không khoá mỗi thẻ mỗi khung hình).
         let waiting_urls: HashSet<&str> =
             self.waiting_ffmpeg.keys().map(|u| u.as_str()).collect();
@@ -35,6 +37,7 @@ impl App {
                             self.mode,
                             self.settings.audio_format,
                             ready_count,
+                            lang,
                         ),
                         pal,
                     );
@@ -150,10 +153,7 @@ impl App {
                         self.remove_cards_with_url(&url);
                         self.fetch_urls(vec![url]);
                     } else {
-                        self.notice.set(
-                            "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
-                            false,
-                        );
+                        self.notice.set(s.fetching_wait_retry, false);
                     }
                 }
                 if let Some(uid) = actions.toggle_chosen {
@@ -205,6 +205,8 @@ impl App {
 
     /// Thanh công cụ danh sách — chỉ hiện khi có nhiều hơn một video.
     fn list_toolbar(&mut self, ui: &mut egui::Ui, pal: &Palette, cards: &[Arc<Card>]) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let chosen_count = cards.iter().filter(|c| c.chosen).count();
         egui::Frame::new()
             .fill(pal.card_bg)
@@ -218,24 +220,24 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Đã chọn {chosen_count}/{}", cards.len()))
+                        RichText::new(lang.selected_of(chosen_count, cards.len()))
                             .bold_font()
                             .size(SIZE_SECONDARY)
                             .color(pal.fg),
                     );
-                    if ui.add(pill_button("Chọn tất cả")).clicked() {
+                    if ui.add(pill_button(s.select_all)).clicked() {
                         self.set_all_chosen(true);
                     }
-                    if ui.add(pill_button("Bỏ chọn")).clicked() {
+                    if ui.add(pill_button(s.deselect)).clicked() {
                         self.set_all_chosen(false);
                     }
                     self.advanced_select_menu(ui, pal);
                     if cards.iter().any(|c| c.saved)
-                        && ui.add(pill_button("Dọn đã xong")).clicked()
+                        && ui.add(pill_button(s.clear_done)).clicked()
                     {
                         self.remove_saved_cards(None);
                     }
-                    if ui.add(pill_button("Xoá danh sách")).clicked() {
+                    if ui.add(pill_button(s.clear_list)).clicked() {
                         self.clear_confirm = true;
                     }
                 });
@@ -244,16 +246,18 @@ impl App {
 
     /// Menu "Chọn nâng cao…": các cách chọn ít dùng.
     fn advanced_select_menu(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         // Mặc định menu đóng khi bấm vào bên trong — sẽ không gõ được vào ô nhập.
         // Kiểu menu mặc định cũng bỏ viền; giữ kiểu chung để ô nhập và nút rõ ràng.
         let config = egui::containers::menu::MenuConfig::new()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .style(egui::style::StyleModifier::default());
-        egui::containers::menu::MenuButton::from_button(pill_button("Chọn nâng cao…"))
+        egui::containers::menu::MenuButton::from_button(pill_button(s.advanced_select))
             .config(config)
             .ui(ui, |ui| {
                 ui.label(
-                    RichText::new("Chỉ chọn video theo số thứ tự")
+                    RichText::new(s.only_by_number_hint)
                         .size(SIZE_SECONDARY)
                         .color(pal.muted),
                 );
@@ -265,7 +269,7 @@ impl App {
                     );
                     let entered =
                         field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let clicked = ui.add(secondary_button("Chọn", pal)).clicked();
+                    let clicked = ui.add(secondary_button(s.select, pal)).clicked();
                     if (clicked || entered) && self.select_range() {
                         ui.close();
                     }
@@ -275,6 +279,7 @@ impl App {
 
     /// Màn hình trống: hướng dẫn 3 bước + các trang hỗ trợ.
     fn empty_state(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let s = self.settings.language.strings();
         let t = appear_progress(ui, egui::Id::unique("empty_state_appear"), 0.4);
         ui.multiply_opacity(t);
         ui.add_space(28.0 + (1.0 - t) * 10.0);
@@ -290,17 +295,17 @@ impl App {
             );
             ui.add_space(8.0);
             let heading = if self.history.items.is_empty() {
-                "Chưa có video nào"
+                s.no_videos_yet
             } else {
-                "Không còn video nào chờ tải"
+                s.no_videos_waiting
             };
             ui.label(RichText::new(heading).size(17.0).bold_font().color(pal.fg));
             ui.add_space(12.0);
 
             let steps = [
-                ("1", "Dán link video hoặc playlist vào ô phía trên"),
-                ("2", "Chọn MP4 (video) hoặc âm thanh, rồi bấm “Lấy thông tin”"),
-                ("3", "Bấm “Tải”. File tải xong được lưu vào mục “Đã tải”"),
+                ("1", s.step1_paste),
+                ("2", s.step2_format),
+                ("3", s.step3_download),
             ];
             for (num, text) in steps {
                 egui::Frame::new()
@@ -319,7 +324,7 @@ impl App {
 
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Hỗ trợ: YouTube · TikTok · Instagram · Facebook · X · SoundCloud")
+                RichText::new(s.supported_sites)
                     .size(SIZE_SECONDARY)
                     .color(pal.muted),
             );
@@ -329,7 +334,7 @@ impl App {
                 ui.horizontal(|ui| {
                     spinner(ui);
                     ui.label(
-                        RichText::new("Đang lấy thông tin…")
+                        RichText::new(s.fetching_info)
                             .size(SIZE_SECONDARY)
                             .color(pal.accent),
                     );
@@ -348,6 +353,8 @@ impl App {
         jobs: &HashMap<String, JobView>,
         actions: &mut CardActions,
     ) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let error_card = matches!(card.state, CardState::InfoError(_));
         let border = if error_card {
             pal.error_border
@@ -456,9 +463,9 @@ impl App {
 
                         match &card.state {
                             CardState::Loading => {
-                                let removed = card_header(ui, pal, |ui| {
+                                let removed = card_header(ui, pal, lang, |ui| {
                                     ui.label(
-                                        RichText::new("Đang lấy thông tin…")
+                                        RichText::new(s.fetching_info)
                                             .color(pal.muted)
                                             .size(SIZE_SECONDARY),
                                     );
@@ -468,9 +475,9 @@ impl App {
                                 }
                             }
                             CardState::InfoError(err) => {
-                                let removed = card_header(ui, pal, |ui| {
+                                let removed = card_header(ui, pal, lang, |ui| {
                                     ui.label(
-                                        RichText::new("Không lấy được video")
+                                        RichText::new(s.fetch_video_failed)
                                             .color(pal.error)
                                             .bold_font(),
                                     );
@@ -488,17 +495,17 @@ impl App {
                                     .truncate(),
                                 );
                                 ui.add_space(4.0);
-                                if ui.add(pill_button("Thử lại")).clicked() {
+                                if ui.add(pill_button(s.retry)).clicked() {
                                     actions.retry_fetch = Some(card.url.clone());
                                 }
                             }
                             CardState::Ready => {
                                 let title = if card.title.is_empty() {
-                                    "Không tên"
+                                    s.untitled
                                 } else {
                                     card.title.as_str()
                                 };
-                                let removed = card_header(ui, pal, |ui| {
+                                let removed = card_header(ui, pal, lang, |ui| {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(title)
@@ -534,19 +541,19 @@ impl App {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(
-                                                "Link này nằm trong một playlist, đang lấy 1 video.",
+                                                s.playlist_single_note,
                                             )
                                             .color(pal.chip_selected_fg)
                                             .size(SIZE_SECONDARY),
                                         );
                                         let idle = !self.fetching.load(Ordering::Relaxed);
                                         if ui
-                                            .add_enabled(idle, pill_button("Lấy cả playlist"))
+                                            .add_enabled(idle, pill_button(s.fetch_whole_playlist))
                                             .clicked()
                                         {
                                             actions.expand_playlist = Some(card.url.clone());
                                         }
-                                        if ui.add(pill_button("Chỉ video này")).clicked() {
+                                        if ui.add(pill_button(s.only_this_video)).clicked() {
                                             actions.dismiss_playlist = Some(card.url.clone());
                                         }
                                     });
@@ -593,14 +600,16 @@ impl App {
         jobs: &HashMap<String, JobView>,
         actions: &mut CardActions,
     ) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         if self.waiting_ffmpeg.contains_key(&card.url) {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Chờ có ffmpeg rồi tự tải")
+                    RichText::new(s.wait_ffmpeg_autodownload)
                         .color(pal.accent)
                         .size(SIZE_SECONDARY),
                 );
-                if ui.add(pill_button("Hủy")).clicked() {
+                if ui.add(pill_button(s.cancel)).clicked() {
                     actions.unqueue = Some(card.url.clone());
                 }
             });
@@ -610,9 +619,9 @@ impl App {
             // Chưa tải: chỉ có một video thì nút này là hành động chính (cam);
             // trong danh sách thì màu cam dành cho nút tải các video đã chọn.
             let label = match self.mode {
-                FormatMode::Video => "⬇  Tải video MP4".to_string(),
+                FormatMode::Video => s.download_video_mp4.to_string(),
                 FormatMode::Audio => {
-                    format!("⬇  Tải âm thanh {}", self.settings.audio_format.short_label())
+                    lang.download_audio_button(self.settings.audio_format.short_label(lang))
                 }
             };
             let button = if in_list {
@@ -634,7 +643,7 @@ impl App {
 
         let Some(job) = jobs.get(&job_id) else {
             ui.label(
-                RichText::new("Đang chuẩn bị…")
+                RichText::new(s.preparing)
                     .color(pal.muted)
                     .size(SIZE_SECONDARY),
             );
@@ -682,12 +691,12 @@ impl App {
                                 );
                             }
                             ui.horizontal(|ui| {
-                                if ui.add(pill_button("Mở thư mục")).clicked() {
+                                if ui.add(pill_button(s.open_folder)).clicked() {
                                     if let Some(p) = &job.path {
                                         actions.reveal = Some(p.clone());
                                     }
                                 }
-                                if ui.add(pill_button("Lưu thành…")).clicked() {
+                                if ui.add(pill_button(s.save_as)).clicked() {
                                     if let Some(p) = &job.path {
                                         actions.save_as = Some((
                                             p.clone(),
@@ -698,9 +707,9 @@ impl App {
                                 // Chỉ cho tải bản khác khi đã ghi vào "Đã tải".
                                 if card.saved
                                     && ui
-                                        .add(pill_button("Tải bản khác"))
+                                        .add(pill_button(s.redownload_other))
                                         .on_hover_text(
-                                            "Chọn lại chất lượng hoặc đổi MP4/âm thanh rồi tải",
+                                            s.choose_quality_again,
                                         )
                                         .clicked()
                                 {
@@ -715,7 +724,7 @@ impl App {
                             .color(pal.error)
                             .size(SIZE_SECONDARY),
                     );
-                    if ui.add(pill_button("Thử lại")).clicked() {
+                    if ui.add(pill_button(s.retry)).clicked() {
                         actions.start = Some((
                             card.uid,
                             card.url.clone(),
@@ -727,9 +736,9 @@ impl App {
                 JobStatus::Cancelled => {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Đã hủy").color(pal.muted).size(SIZE_SECONDARY),
+                            RichText::new(s.cancelled).color(pal.muted).size(SIZE_SECONDARY),
                         );
-                        if ui.add(pill_button("Tải lại")).clicked() {
+                        if ui.add(pill_button(s.redownload)).clicked() {
                             actions.start = Some((
                                 card.uid,
                                 card.url.clone(),
@@ -763,7 +772,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(status_line(job)).color(pal.muted).size(SIZE_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(pill_button("Hủy")).clicked() {
+                            if ui.add(pill_button(s.cancel)).clicked() {
                                 actions.cancel = Some(job_id.clone());
                             }
                         });

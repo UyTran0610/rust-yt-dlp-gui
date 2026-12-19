@@ -9,6 +9,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
+use crate::i18n::Lang;
 use crate::settings::{CookieSource, Settings, UpdateChannel};
 use crate::{ffmpeg, info, jsruntime, paths, ytdlp};
 
@@ -32,16 +33,16 @@ pub async fn run(
         .unwrap_or_else(ytdlp::managed_path);
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
-        let version = ytdlp::install_latest(UpdateChannel::Stable, None).await?;
+        let version = ytdlp::install_latest(UpdateChannel::Stable, None, Lang::Vi).await?;
         println!("yt-dlp         : đã cài phiên bản {version}");
     } else {
         println!("yt-dlp         : {}", ytdlp.display());
     }
-    println!("yt-dlp version : {}", ytdlp::version(&ytdlp).await?);
+    println!("yt-dlp version : {}", ytdlp::version(&ytdlp, Lang::Vi).await?);
 
     if install_ffmpeg {
         println!("ffmpeg         : đang tải bản dựng mới nhất…");
-        ffmpeg::install_latest(None).await?;
+        ffmpeg::install_latest(None, Lang::Vi).await?;
         println!("ffmpeg         : đã cài vào {}", ffmpeg::managed_path().display());
     }
     match ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())) {
@@ -65,12 +66,12 @@ pub async fn run(
         println!("\n-- đọc metadata: {url}");
         let opts = info::FetchOptions {
             cookie_source: CookieSource::None,
-            ytdlp_version: ytdlp::version(&ytdlp).await.ok(),
+            ytdlp_version: ytdlp::version(&ytdlp, Lang::Vi).await.ok(),
             // Trần như GUI: kênh lớn không tải+parse toàn bộ JSON phẳng.
             playlist_limit: Some(500),
             ..Default::default()
         };
-        match info::probe(&ytdlp, url, &opts).await {
+        match info::probe(&ytdlp, url, &opts, Lang::Vi).await {
             Ok(info::Probe::Video(mi)) => {
                 println!("loại    : video");
                 println!("title    : {}", mi.title);
@@ -118,19 +119,18 @@ async fn run_download(
     let output_dir = paths::session_tmp_dir().join("selftest-output");
     let _ = tokio::fs::create_dir_all(&output_dir).await;
 
-    let version = ytdlp::version(ytdlp).await.ok();
+    let version = ytdlp::version(ytdlp, Lang::Vi).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
         ffmpeg: ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())),
         ytdlp_version: version,
         output_dir: output_dir.clone(),
     }));
-    if let Some(tpl) = template {
-        manager.set_options(Settings {
-            filename_template: Some(tpl),
-            ..Default::default()
-        });
-    }
+    manager.set_options(Settings {
+        filename_template: template,
+        language: Lang::Vi,
+        ..Default::default()
+    });
 
     let job_id = manager.start(url.to_string(), "selftest".to_string(), FormatMode::Video, None);
     println!("job id        : {job_id}");
@@ -142,7 +142,7 @@ async fn run_download(
         };
         println!(
             "  {:<12} {:>6}%  {:>10} bytes  {}",
-            job.status.label(),
+            job.status.label(Lang::Vi),
             job.percent,
             job.downloaded,
             job.speed

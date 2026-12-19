@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use crate::download::FormatMode;
+use crate::i18n::Lang;
 use crate::settings::{AudioFormat, PlaylistMode};
 
 /// Các tiền tố tìm kiếm mà yt-dlp hiểu (không phải URL).
@@ -200,12 +201,17 @@ pub fn should_offer_playlist(url: &str, mode: PlaylistMode) -> bool {
 }
 
 /// Nhãn nút tải hàng loạt theo chế độ đang chọn.
-pub fn batch_download_label(mode: FormatMode, audio: AudioFormat, count: usize) -> String {
-    match mode {
-        FormatMode::Video => format!("⬇  Tải {count} video đã chọn"),
-        FormatMode::Audio => format!(
+pub fn batch_download_label(mode: FormatMode, audio: AudioFormat, count: usize, lang: Lang) -> String {
+    match (mode, lang) {
+        (FormatMode::Video, Lang::Vi) => format!("⬇  Tải {count} video đã chọn"),
+        (FormatMode::Video, Lang::En) => format!("⬇  Download {count} selected videos"),
+        (FormatMode::Audio, Lang::Vi) => format!(
             "⬇  Tải âm thanh {} ({count} mục đã chọn)",
-            audio.short_label()
+            audio.short_label(lang)
+        ),
+        (FormatMode::Audio, Lang::En) => format!(
+            "⬇  Download audio {} ({count} selected)",
+            audio.short_label(lang)
         ),
     }
 }
@@ -388,12 +394,20 @@ mod tests {
     #[test]
     fn batch_label_follows_the_selected_mode() {
         assert_eq!(
-            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 5),
+            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 5, Lang::Vi),
             "⬇  Tải 5 video đã chọn"
         );
         assert_eq!(
-            batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5),
+            batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5, Lang::Vi),
             "⬇  Tải âm thanh MP3 (5 mục đã chọn)"
+        );
+        assert_eq!(
+            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 5, Lang::En),
+            "⬇  Download 5 selected videos"
+        );
+        assert_eq!(
+            batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5, Lang::En),
+            "⬇  Download audio MP3 (5 selected)"
         );
     }
 

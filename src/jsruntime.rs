@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use crate::i18n::Lang;
 use crate::paths;
 use crate::settings::JsRuntimeChoice;
 
@@ -172,10 +173,10 @@ pub fn resolve(choice: JsRuntimeChoice) -> Option<JsRuntime> {
 }
 
 /// Đọc phiên bản của một JS runtime (ví dụ "deno 2.9.8").
-pub async fn version(path: &Path) -> Result<String> {
-    let first = crate::ytdlp::first_line_version(path, "--version").await?;
+pub async fn version(path: &Path, lang: Lang) -> Result<String> {
+    let first = crate::ytdlp::first_line_version(path, "--version", lang).await?;
     if first.is_empty() {
-        bail!("JS runtime không trả về phiên bản");
+        bail!("{}", lang.strings().js_no_version);
     }
     Ok(first)
 }
@@ -206,8 +207,8 @@ fn deno_asset_name() -> &'static str {
     "deno-x86_64-unknown-linux-gnu.zip"
 }
 
-pub async fn latest_version() -> Result<String> {
-    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API).await?;
+pub async fn latest_version(lang: Lang) -> Result<String> {
+    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API, lang).await?;
     let tag = json
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -216,7 +217,7 @@ pub async fn latest_version() -> Result<String> {
         .trim_start_matches('v')
         .to_string();
     if tag.is_empty() {
-        bail!("GitHub không trả về phiên bản Deno");
+        bail!("{}", lang.strings().deno_github_no_version);
     }
     Ok(tag)
 }
@@ -224,10 +225,11 @@ pub async fn latest_version() -> Result<String> {
 /// Trả về phiên bản sau khi cài.
 pub async fn install_deno(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+    lang: Lang,
 ) -> Result<String> {
     paths::ensure_dirs()?;
 
-    let (url, size, digest) = deno_asset().await?;
+    let (url, size, digest) = deno_asset(lang).await?;
 
     // Trần cao hơn dung lượng GitHub báo một chút, như đường yt-dlp.
     let max_bytes = if size > 0 {
@@ -250,19 +252,20 @@ pub async fn install_deno(
         // Không hạn tổng: chỉ còn hạn đứng sóng 60s/chunk (xem download_file).
         std::time::Duration::ZERO,
         progress,
+        lang,
     )
     .await
-    .context("Tải bản dựng Deno thất bại")?;
+    .context(lang.strings().deno_build_download_failed)?;
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
-    let ver = match version(&tmp_target).await {
+    let ver = match version(&tmp_target, lang).await {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_target);
-            return Err(e).context("File Deno vừa tải không chạy được");
+            return Err(e).context(lang.strings().deno_downloaded_unrunnable);
         }
     };
-    crate::ytdlp::replace_file(&tmp_target, &target)?;
+    crate::ytdlp::replace_file(&tmp_target, &target, lang)?;
     // Runtime vừa xuất hiện: bỏ cache dò cũ để lượt tải/probe kế tiếp thấy ngay.
     clear_resolve_cache();
     Ok(ver)
@@ -270,11 +273,11 @@ pub async fn install_deno(
 
 /// Asset Deno mới nhất từ GitHub API: (url tải, dung lượng, digest SHA-256).
 /// Thiếu digest thì coi như lỗi — không chạy file không kiểm chứng.
-async fn deno_asset() -> Result<(String, u64, String)> {
-    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API).await?;
-    let asset = crate::ytdlp::find_asset(&json, deno_asset_name())
-        .map_err(|e| e.context("Không tìm thấy asset Deno trong release"))?;
-    let info = crate::ytdlp::asset_with_digest(asset)?;
+async fn deno_asset(lang: Lang) -> Result<(String, u64, String)> {
+    let json = crate::ytdlp::github_release_json(DENO_RELEASE_API, lang).await?;
+    let asset = crate::ytdlp::find_asset(&json, deno_asset_name(), lang)
+        .map_err(|e| e.context(lang.strings().deno_asset_not_found))?;
+    let info = crate::ytdlp::asset_with_digest(asset, lang)?;
     Ok((info.url, info.size, info.digest))
 }
 

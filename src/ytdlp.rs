@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::i18n::Lang;
 use crate::paths;
 use crate::settings::UpdateChannel;
 
@@ -68,7 +69,7 @@ pub fn find_existing() -> Option<PathBuf> {
 /// Chạy `<tool> <arg>` và lấy dòng đầu của stdout (đã cắt khoảng trắng).
 /// Dùng chung cho yt-dlp/ffmpeg/JS runtime: cùng một cách chạy thử và
 /// cùng một giới hạn thời gian.
-pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String> {
+pub(crate) async fn first_line_version(path: &Path, arg: &str, lang: Lang) -> Result<String> {
     // Chỉ cần dòng đầu: chặn output để binary hỏng trên PATH không bơm hàng
     // GB vào RAM trước khi hết hạn 15 giây.
     const MAX_OUTPUT: usize = 8 * 1024;
@@ -79,7 +80,7 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
     crate::proc::hide_console_async(&mut cmd);
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Không chạy được {}", path.display()))?;
+        .with_context(|| lang.cannot_run(path.display()))?;
     let pid = child.id();
     // Không kill_on_drop: guard dưới đây diệt cả cây khi future bị huỷ, còn
     // kill_on_drop sẽ giết cha trước khi taskkill kịp tìm thấy PID.
@@ -101,12 +102,12 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
                 .await?;
         }
         if buf.len() > MAX_OUTPUT {
-            bail!("{} trả về dữ liệu quá lớn", path.display());
+            bail!("{}", lang.tool_output_too_big(path.display()));
         }
         let status = child
             .wait()
             .await
-            .with_context(|| format!("Không chạy được {}", path.display()))?;
+            .with_context(|| lang.cannot_run(path.display()))?;
         let _ = drain_stderr.await;
         Ok::<_, anyhow::Error>((buf, status))
     })
@@ -118,12 +119,12 @@ pub(crate) async fn first_line_version(path: &Path, arg: &str) -> Result<String>
                 crate::proc::kill_tree_async(pid).await;
             }
             guard.disarm();
-            bail!("{} không phản hồi trong 15 giây", path.display());
+            bail!("{}", lang.tool_no_response_15(path.display()));
         }
     };
     guard.disarm();
     if !status.success() {
-        bail!("{} thoát với lỗi khi đọc phiên bản", path.display());
+        bail!("{}", lang.tool_exit_error_version(path.display()));
     }
     let text = String::from_utf8_lossy(&buf);
     Ok(text.lines().next().unwrap_or_default().trim().to_string())
@@ -137,23 +138,25 @@ pub(crate) async fn verify_and_extract_exe(
     zip_path: &Path,
     digest: &str,
     exe_name: &str,
+    lang: Lang,
 ) -> Result<PathBuf> {
-    if let Err(e) = verify_sha256(zip_path, digest).await {
+    if let Err(e) = verify_sha256(zip_path, digest, lang).await {
         let _ = std::fs::remove_file(zip_path);
-        return Err(e).context("File vừa tải không khớp SHA-256");
+        return Err(e).context(lang.strings().downloaded_sha_mismatch);
     }
     // Giải nén đồng bộ (ffmpeg ~114MB) phải chạy ở blocking pool, không chặn worker của tokio.
     let zip_path = zip_path.to_path_buf();
     let exe_name = exe_name.to_string();
-    tokio::task::spawn_blocking(move || extract_exe_sync(&zip_path, &exe_name))
+    tokio::task::spawn_blocking(move || extract_exe_sync(&zip_path, &exe_name, lang))
         .await
-        .context("Luồng giải nén bị huỷ")?
+        .context(lang.strings().extract_stream_cancelled)?
 }
 
 /// Tải zip công cụ về `tools\<zip_name>`, kiểm SHA-256 rồi trích exe vào
 /// `tools\<exe_name>.new`. Dùng chung cho ffmpeg/Deno để hai luồng cài
 /// không lệch nhau ở khâu tải-kiểm-giải nén; người gọi tự chạy thử và
 /// thay bản đang dùng bằng `replace_file`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_verify_extract(
     url: &str,
     digest: &str,
@@ -162,6 +165,7 @@ pub(crate) async fn download_verify_extract(
     max_bytes: u64,
     total_timeout: std::time::Duration,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+    lang: Lang,
 ) -> Result<PathBuf> {
     // Tên zip theo pid: GUI và ytdlp-check có thể cài cùng một công cụ song
     // song (CLI chỉ giữ khoá phiên, xem `SessionLock::session_only`) — tên
@@ -171,19 +175,19 @@ pub(crate) async fn download_verify_extract(
         None => format!("{zip_name}-{}", std::process::id()),
     };
     let zip_path = paths::tools_dir().join(pid_zip);
-    download_file(url, &zip_path, max_bytes, total_timeout, progress).await?;
-    verify_and_extract_exe(&zip_path, digest, exe_name).await
+    download_file(url, &zip_path, max_bytes, total_timeout, progress, lang).await?;
+    verify_and_extract_exe(&zip_path, digest, exe_name, lang).await
 }
 
 /// Trần dung lượng đã giải nén của một exe trong zip công cụ: zip tải về
 /// đã bị chặn theo dung lượng nén, nhưng entry vẫn nở ra không giới hạn.
 const MAX_EXTRACTED_EXE_BYTES: u64 = 512 * 1024 * 1024;
 
-fn extract_exe_sync(zip_path: &Path, exe_name: &str) -> Result<PathBuf> {
-    extract_exe_capped(zip_path, exe_name, MAX_EXTRACTED_EXE_BYTES)
+fn extract_exe_sync(zip_path: &Path, exe_name: &str, lang: Lang) -> Result<PathBuf> {
+    extract_exe_capped(zip_path, exe_name, MAX_EXTRACTED_EXE_BYTES, lang)
 }
 
-fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result<PathBuf> {
+fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64, lang: Lang) -> Result<PathBuf> {
     use std::io::Read as _;
     // Theo pid như zip ở `download_verify_extract`: GUI và CLI cài song song
     // không ghi đè cùng một file `.new`.
@@ -193,9 +197,9 @@ fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result
     // `.new` dở dang — mỗi lỗi sớm trước đây để lại zip ~114 MB trong tools\.
     let result = (|| -> Result<PathBuf> {
         let file = std::fs::File::open(zip_path)
-            .with_context(|| format!("Không mở được {}", zip_path.display()))?;
+            .with_context(|| lang.cannot_open(zip_path.display()))?;
         let mut archive =
-            zip::ZipArchive::new(file).context("File tải về không phải zip hợp lệ")?;
+            zip::ZipArchive::new(file).context(lang.strings().invalid_zip)?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let name = entry.name().unwrap_or_default().to_string();
@@ -203,22 +207,22 @@ fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result
             if base == exe_name {
                 if entry.size() > max_bytes {
                     bail!(
-                        "File {exe_name} trong zip quá lớn ({} byte, giới hạn {max_bytes} byte)",
-                        entry.size()
+                        "{}",
+                        lang.zip_entry_too_big(exe_name, entry.size(), max_bytes)
                     );
                 }
                 let mut out = std::fs::File::create(&tmp_target)
-                    .with_context(|| format!("Không tạo được {}", tmp_target.display()))?;
+                    .with_context(|| lang.cannot_create(tmp_target.display()))?;
                 // Header zip có thể khai nhỏ hơn thực: đọc qua `take` để
                 // trần vẫn đúng với số byte thật ghi xuống đĩa.
                 let copied = std::io::copy(&mut entry.by_ref().take(max_bytes + 1), &mut out)?;
                 if copied > max_bytes {
-                    bail!("File {exe_name} trong zip quá lớn (giới hạn {max_bytes} byte)");
+                    bail!("{}", lang.zip_entry_too_big_limit(exe_name, max_bytes));
                 }
                 return Ok(tmp_target.clone());
             }
         }
-        bail!("Không tìm thấy {exe_name} trong file tải về")
+        bail!("{}", lang.exe_not_in_download(exe_name))
     })();
     let _ = std::fs::remove_file(zip_path);
     if result.is_err() {
@@ -227,10 +231,10 @@ fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64) -> Result
     result
 }
 
-pub async fn version(path: &Path) -> Result<String> {
-    let text = first_line_version(path, "--version").await?;
+pub async fn version(path: &Path, lang: Lang) -> Result<String> {
+    let text = first_line_version(path, "--version", lang).await?;
     if text.is_empty() {
-        bail!("yt-dlp không trả về phiên bản");
+        bail!("{}", lang.strings().ytdlp_no_version);
     }
     Ok(text)
 }
@@ -248,16 +252,16 @@ pub struct Release {
 
 /// Tải JSON một release GitHub — dùng chung cho yt-dlp/Deno/ffmpeg dự phòng
 /// để ba nơi không tự viết lại việc gọi API và bóc asset.
-pub(crate) async fn github_release_json(api_url: &str) -> Result<serde_json::Value> {
+pub(crate) async fn github_release_json(api_url: &str, lang: Lang) -> Result<serde_json::Value> {
     let client = api_client();
     let resp = client
         .get(api_url)
         .send()
         .await
-        .context("Không kết nối được GitHub")?
+        .context(lang.strings().github_unreachable)?
         .error_for_status()
-        .context("GitHub trả về lỗi khi tải thông tin release")?;
-    let json: serde_json::Value = resp.json().await.context("Dữ liệu release không hợp lệ")?;
+        .context(lang.strings().github_release_error)?;
+    let json: serde_json::Value = resp.json().await.context(lang.strings().release_data_invalid)?;
     Ok(json)
 }
 
@@ -271,7 +275,7 @@ pub(crate) struct AssetInfo {
 }
 
 /// Tìm asset theo đúng tên trong JSON release.
-pub(crate) fn find_asset<'a>(json: &'a serde_json::Value, wanted: &str) -> Result<&'a serde_json::Value> {
+pub(crate) fn find_asset<'a>(json: &'a serde_json::Value, wanted: &str, lang: Lang) -> Result<&'a serde_json::Value> {
     json.get("assets")
         .and_then(|v| v.as_array())
         .and_then(|assets| {
@@ -279,12 +283,12 @@ pub(crate) fn find_asset<'a>(json: &'a serde_json::Value, wanted: &str) -> Resul
                 .iter()
                 .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(wanted))
         })
-        .ok_or_else(|| anyhow!("Không tìm thấy {wanted} trong release"))
+        .ok_or_else(|| anyhow!("{}", lang.asset_not_found(wanted)))
 }
 
 /// Bóc (url, dung lượng, digest) từ một asset. Thiếu digest thì lỗi —
 /// không chạy file không kiểm chứng được.
-pub(crate) fn asset_with_digest(asset: &serde_json::Value) -> Result<AssetInfo> {
+pub(crate) fn asset_with_digest(asset: &serde_json::Value, lang: Lang) -> Result<AssetInfo> {
     let name = asset
         .get("name")
         .and_then(|v| v.as_str())
@@ -294,13 +298,13 @@ pub(crate) fn asset_with_digest(asset: &serde_json::Value) -> Result<AssetInfo> 
         .get("browser_download_url")
         .and_then(|u| u.as_str())
         .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| anyhow!("Release thiếu đường dẫn tải {name}"))?
+        .ok_or_else(|| anyhow!("{}", lang.release_missing_url(&name)))?
         .to_string();
     let digest = asset
         .get("digest")
         .and_then(|v| v.as_str())
         .filter(|d| !d.trim().is_empty())
-        .ok_or_else(|| anyhow!("Release thiếu digest SHA-256 cho {name}"))?
+        .ok_or_else(|| anyhow!("{}", lang.release_missing_digest(&name)))?
         .to_string();
     let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
     Ok(AssetInfo {
@@ -319,18 +323,18 @@ pub(crate) fn release_api_url(channel: UpdateChannel) -> &'static str {
     }
 }
 
-pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
+pub async fn latest_release(channel: UpdateChannel, lang: Lang) -> Result<Release> {
     let api = release_api_url(channel);
-    let json = github_release_json(api).await?;
+    let json = github_release_json(api, lang).await?;
     let tag = json
         .get("tag_name")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
     let wanted = binary_name();
-    let asset = find_asset(&json, wanted)
-        .map_err(|e| e.context(format!("Không tìm thấy binary yt-dlp trong release {tag}")))?;
-    let info = asset_with_digest(asset)?;
+    let asset = find_asset(&json, wanted, lang)
+        .map_err(|e| e.context(lang.ytdlp_binary_not_in_release(&tag)))?;
+    let info = asset_with_digest(asset, lang)?;
     Ok(Release {
         tag: tag.clone(),
         asset_name: if info.name.is_empty() {
@@ -345,10 +349,10 @@ pub async fn latest_release(channel: UpdateChannel) -> Result<Release> {
 }
 
 /// Phiên bản mới nhất trên GitHub (tag release, ví dụ "2026.11.20").
-pub async fn latest_version(channel: UpdateChannel) -> Result<String> {
-    let release = latest_release(channel).await?;
+pub async fn latest_version(channel: UpdateChannel, lang: Lang) -> Result<String> {
+    let release = latest_release(channel, lang).await?;
     if release.tag.trim().is_empty() {
-        bail!("GitHub không trả về số phiên bản");
+        bail!("{}", lang.strings().github_no_version);
     }
     Ok(release.tag.trim().to_string())
 }
@@ -369,6 +373,7 @@ pub async fn download_file(
     max_bytes: u64,
     total_timeout: std::time::Duration,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+    lang: Lang,
 ) -> Result<u64> {
     let client = download_client();
     let mut start = tokio::fs::metadata(dest).await.map(|m| m.len()).unwrap_or(0);
@@ -384,14 +389,14 @@ pub async fn download_file(
     let resp = request
         .send()
         .await
-        .context("Không tải được file")?;
+        .context(lang.strings().file_download_failed_plain)?;
     // 416 với điểm nối > 0: file ở đích đã đủ trọn vẹn lần trước.
     if start > 0 && resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         return Ok(start);
     }
     let mut resp = resp
         .error_for_status()
-        .with_context(|| format!("Tải thất bại: {url}"))?;
+        .with_context(|| lang.download_url_failed(url))?;
 
     let append = start > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     let mut total = if append {
@@ -419,14 +424,14 @@ pub async fn download_file(
         if range_start.is_some_and(|s| s != start) {
             drop(resp);
             let _ = tokio::fs::remove_file(dest).await;
-            return Box::pin(download_file(url, dest, max_bytes, total_timeout, progress)).await;
+            return Box::pin(download_file(url, dest, max_bytes, total_timeout, progress, lang)).await;
         }
         if let Some(range) = range_total {
             total = range;
         }
     }
     if total > max_bytes && max_bytes > 0 {
-        bail!("File tải về quá lớn ({total} byte, giới hạn {max_bytes})");
+        bail!("{}", lang.downloaded_too_big(total, max_bytes));
     }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -435,7 +440,7 @@ pub async fn download_file(
         .truncate(!append)
         .open(dest)
         .await
-        .with_context(|| format!("Không tạo được file {}", dest.display()))?;
+        .with_context(|| lang.cannot_create_file(dest.display()))?;
     let deadline = if total_timeout.is_zero() {
         None
     } else {
@@ -452,17 +457,17 @@ pub async fn download_file(
         loop {
             if let Some(deadline) = deadline {
                 if tokio::time::Instant::now() >= deadline {
-                    bail!("Quá thời gian tải file ({timeout_secs} giây)", timeout_secs = total_timeout.as_secs());
+                    bail!("{}", lang.download_timed_out(total_timeout.as_secs()));
                 }
             }
             let chunk = tokio::time::timeout(std::time::Duration::from_secs(60), resp.chunk())
                 .await
-                .map_err(|_| anyhow!("Quá 60 giây không nhận được dữ liệu khi tải file"))?
-                .context("Lỗi khi tải dữ liệu")?;
+                .map_err(|_| anyhow!("{}", lang.strings().download_stalled_60))?
+                .context(lang.strings().download_data_error)?;
             let Some(chunk) = chunk else { break };
             written += chunk.len() as u64;
             if max_bytes > 0 && written > max_bytes {
-                bail!("File tải về quá lớn (giới hạn {max_bytes} byte)");
+                bail!("{}", lang.downloaded_too_big_limit(max_bytes));
             }
             file.write_all(&chunk).await?;
             if let Some(tx) = progress {
@@ -482,7 +487,7 @@ pub async fn download_file(
 }
 
 /// Phải gọi trước khi chạy thử file vừa tải.
-pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
+pub(crate) async fn verify_sha256(path: &Path, expected: &str, lang: Lang) -> Result<()> {
     let expected = expected
         .trim()
         .strip_prefix("sha256:")
@@ -490,7 +495,7 @@ pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
         .to_ascii_lowercase();
     let mut file = tokio::fs::File::open(path)
         .await
-        .with_context(|| format!("Không mở được {}", path.display()))?;
+        .with_context(|| lang.cannot_open(path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     loop {
@@ -502,7 +507,7 @@ pub(crate) async fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     }
     let actual = format!("{:x}", hasher.finalize());
     if actual != expected {
-        bail!("File tải về không khớp SHA-256 nhà phát hành (đã tải: {actual})");
+        bail!("{}", lang.publisher_sha_mismatch(&actual));
     }
     Ok(())
 }
@@ -569,13 +574,13 @@ fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
 }
 
 /// Ghi đè file đích một cách an toàn (trên Windows file đang chạy sẽ không bị ghi đè).
-pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
+pub(crate) fn replace_file(new_path: &Path, target: &Path, lang: Lang) -> Result<()> {
     // Dọn dự phòng cũ trước: sót lại không cản được nữa nhờ tên duy nhất,
     // nhưng đĩa portable không phình mãi.
     cleanup_stale_backups();
     if !target.exists() {
         std::fs::rename(new_path, target)
-            .with_context(|| format!("Không cài được {}", target.display()))?;
+            .with_context(|| lang.cannot_install(target.display()))?;
         return Ok(());
     }
 
@@ -590,19 +595,15 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
     let backed_up = std::fs::rename(target, &backup).is_ok();
     if !backed_up {
         // File đang bị dùng (đang chạy) — thử xoá trực tiếp.
-        std::fs::remove_file(target).with_context(|| {
-            format!(
-                "Không ghi đè được {}. Hãy đóng app hoặc tắt tiến trình yt-dlp đang chạy",
-                target.display()
-            )
-        })?;
+        std::fs::remove_file(target)
+            .with_context(|| lang.cannot_overwrite_running(target.display()))?;
     }
 
     if std::fs::rename(new_path, target).is_err() {
         if backed_up {
             let _ = std::fs::rename(&backup, target);
         }
-        bail!("Không cài được file mới: {}", target.display());
+        bail!("{}", lang.cannot_install_new(target.display()));
     }
     if backed_up {
         // Bản mới đã vào chỗ. Không xoá được bản sao (tiến trình cũ còn giữ
@@ -617,9 +618,10 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path) -> Result<()> {
 pub async fn install_latest(
     channel: UpdateChannel,
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
+    lang: Lang,
 ) -> Result<String> {
     paths::ensure_dirs()?;
-    let release = latest_release(channel).await?;
+    let release = latest_release(channel, lang).await?;
     let target = managed_path();
     // Theo pid: xem `download_verify_extract`.
     let tmp = paths::tools_dir().join(format!("{}.{}.new", binary_name(), std::process::id()));
@@ -638,25 +640,26 @@ pub async fn install_latest(
         // Không hạn tổng: chỉ còn hạn đứng sóng 60s/chunk (xem download_file).
         std::time::Duration::ZERO,
         progress,
+        lang,
     )
     .await
-    .with_context(|| format!("Tải {} thất bại", release.asset_name))?;
+    .with_context(|| lang.asset_download_failed(&release.asset_name))?;
 
-    if let Err(e) = verify_sha256(&tmp, &release.digest).await {
+    if let Err(e) = verify_sha256(&tmp, &release.digest, lang).await {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).context("File yt-dlp vừa tải không khớp SHA-256");
+        return Err(e).context(lang.strings().ytdlp_sha_mismatch_downloaded);
     }
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
-    let ver = match version(&tmp).await {
+    let ver = match version(&tmp, lang).await {
         Ok(v) => v,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e).context("File yt-dlp vừa tải không chạy được");
+            return Err(e).context(lang.strings().ytdlp_downloaded_unrunnable);
         }
     };
 
-    replace_file(&tmp, &target)?;
+    replace_file(&tmp, &target, lang)?;
     Ok(ver)
 }
 
@@ -687,10 +690,11 @@ mod tests {
         verify_sha256(
             &path,
             "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            Lang::Vi,
         )
         .await
         .unwrap();
-        assert!(verify_sha256(&path, &"0".repeat(64)).await.is_err());
+        assert!(verify_sha256(&path, &"0".repeat(64), Lang::Vi).await.is_err());
         let _ = tokio::fs::remove_file(&path).await;
     }
 
@@ -703,13 +707,13 @@ mod tests {
                 {"name": "dung.zip", "browser_download_url": "https://x/d", "size": 42, "digest": "sha256:b"}
             ]
         });
-        let info = asset_with_digest(find_asset(&json, "dung.zip").unwrap()).unwrap();
+        let info = asset_with_digest(find_asset(&json, "dung.zip", Lang::Vi).unwrap(), Lang::Vi).unwrap();
         assert_eq!(info.url, "https://x/d");
         assert_eq!(info.size, 42);
         assert_eq!(info.digest, "sha256:b");
-        assert!(find_asset(&json, "khong-co.zip").is_err());
+        assert!(find_asset(&json, "khong-co.zip", Lang::Vi).is_err());
         let no_digest = serde_json::json!({"name": "x.zip", "browser_download_url": "https://x/x"});
-        assert!(asset_with_digest(&no_digest).is_err());
+        assert!(asset_with_digest(&no_digest, Lang::Vi).is_err());
     }
 
     fn replace_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -726,7 +730,7 @@ mod tests {
     fn replace_file_installs_when_target_missing() {
         let (dir, new, target) = replace_fixture("missing");
         std::fs::write(&new, b"new").unwrap();
-        replace_file(&new, &target).unwrap();
+        replace_file(&new, &target, Lang::Vi).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!new.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -737,7 +741,7 @@ mod tests {
         let (dir, new, target) = replace_fixture("existing");
         std::fs::write(&target, b"old").unwrap();
         std::fs::write(&new, b"new2").unwrap();
-        replace_file(&new, &target).unwrap();
+        replace_file(&new, &target, Lang::Vi).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new2");
         assert!(!new.exists());
         // Không sót file `.old` nào (tên dự phòng theo pid cũng phải bị xoá).
@@ -824,7 +828,7 @@ mod tests {
             .share_mode(0)
             .open(&target)
             .unwrap();
-        let result = replace_file(&new, &target);
+        let result = replace_file(&new, &target, Lang::Vi);
         assert!(result.is_err(), "file bị khoá phải báo lỗi");
         drop(locked);
         assert_eq!(std::fs::read(&target).unwrap(), b"old", "bản cũ giữ nguyên");
@@ -872,7 +876,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let zip_path = dir.join("ffmpeg-build.zip");
         std::fs::write(&zip_path, b"not a zip").unwrap();
-        assert!(extract_exe_sync(&zip_path, "ffmpeg.exe").is_err());
+        assert!(extract_exe_sync(&zip_path, "ffmpeg.exe", Lang::Vi).is_err());
         assert!(!zip_path.exists(), "zip hỏng phải bị xoá");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -896,7 +900,7 @@ mod tests {
             writer.write_all(b"0123456789").unwrap();
             writer.finish().unwrap();
         }
-        assert!(extract_exe_capped(&zip_path, "ffmpeg.exe", 4).is_err());
+        assert!(extract_exe_capped(&zip_path, "ffmpeg.exe", 4, Lang::Vi).is_err());
         assert!(!zip_path.exists(), "zip quá cỡ phải bị xoá");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -911,6 +915,7 @@ mod tests {
             4,
             std::time::Duration::from_secs(30),
             None,
+            Lang::Vi,
         )
         .await;
         assert!(result.is_err());
@@ -928,6 +933,7 @@ mod tests {
             100,
             std::time::Duration::from_secs(30),
             None,
+            Lang::Vi,
         )
         .await
         .unwrap();
@@ -946,6 +952,7 @@ mod tests {
             100,
             std::time::Duration::from_nanos(1),
             None,
+            Lang::Vi,
         )
         .await;
         let error = result.expect_err("hết hạn tổng phải lỗi");
@@ -989,7 +996,7 @@ mod tests {
         let (dir, dest) = download_fixture("bad-resume-range");
         tokio::fs::write(&dest, b"abc").await.unwrap();
 
-        let written = download_file(&url, &dest, 100, std::time::Duration::ZERO, None)
+        let written = download_file(&url, &dest, 100, std::time::Duration::ZERO, None, Lang::Vi)
             .await
             .unwrap();
         assert_eq!(written, 6);
@@ -1028,11 +1035,11 @@ mod tests {
         let url = format!("http://{addr}/file");
         let (dir, dest) = download_fixture("resume");
 
-        let first = download_file(&url, &dest, 100, std::time::Duration::ZERO, None).await;
+        let first = download_file(&url, &dest, 100, std::time::Duration::ZERO, None, Lang::Vi).await;
         assert!(first.is_err(), "kết nối đứt giữa chừng phải lỗi");
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"abc");
 
-        let written = download_file(&url, &dest, 100, std::time::Duration::ZERO, None)
+        let written = download_file(&url, &dest, 100, std::time::Duration::ZERO, None, Lang::Vi)
             .await
             .unwrap();
         assert_eq!(written, 6);

@@ -4,6 +4,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::i18n::Lang;
 use crate::paths;
 
 /// Chất lượng âm thanh khi chuyển sang MP3.
@@ -22,9 +23,12 @@ pub enum Mp3Quality {
 }
 
 impl Mp3Quality {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Mp3Quality::Best => "Tốt nhất",
+            Mp3Quality::Best => match lang {
+                Lang::Vi => "Tốt nhất",
+                Lang::En => "Best",
+            },
             Mp3Quality::High320 => "320 kbps",
             Mp3Quality::Mid192 => "192 kbps",
             Mp3Quality::Low128 => "128 kbps",
@@ -70,14 +74,26 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            AudioFormat::Mp3 => "MP3 (phổ biến nhất)",
+            AudioFormat::Mp3 => match lang {
+                Lang::Vi => "MP3 (phổ biến nhất)",
+                Lang::En => "MP3 (most common)",
+            },
             AudioFormat::M4a => "M4A (AAC)",
             AudioFormat::Opus => "Opus",
-            AudioFormat::Flac => "FLAC (không tổn hao)",
-            AudioFormat::Wav => "WAV (không nén)",
-            AudioFormat::Original => "Giữ nguyên bản gốc",
+            AudioFormat::Flac => match lang {
+                Lang::Vi => "FLAC (không tổn hao)",
+                Lang::En => "FLAC (lossless)",
+            },
+            AudioFormat::Wav => match lang {
+                Lang::Vi => "WAV (không nén)",
+                Lang::En => "WAV (uncompressed)",
+            },
+            AudioFormat::Original => match lang {
+                Lang::Vi => "Giữ nguyên bản gốc",
+                Lang::En => "Keep original",
+            },
         }
     }
 
@@ -93,14 +109,17 @@ impl AudioFormat {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
+    pub fn short_label(self, lang: Lang) -> &'static str {
         match self {
             AudioFormat::Mp3 => "MP3",
             AudioFormat::M4a => "M4A",
             AudioFormat::Opus => "Opus",
             AudioFormat::Flac => "FLAC",
             AudioFormat::Wav => "WAV",
-            AudioFormat::Original => "Gốc",
+            AudioFormat::Original => match lang {
+                Lang::Vi => "Gốc",
+                Lang::En => "Original",
+            },
         }
     }
 
@@ -131,10 +150,16 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            VideoCodec::Best => "Chất lượng cao nhất",
-            VideoCodec::Compatible => "Ưu tiên tương thích (H.264)",
+            VideoCodec::Best => match lang {
+                Lang::Vi => "Chất lượng cao nhất",
+                Lang::En => "Highest quality",
+            },
+            VideoCodec::Compatible => match lang {
+                Lang::Vi => "Ưu tiên tương thích (H.264)",
+                Lang::En => "Compatibility first (H.264)",
+            },
         }
     }
 
@@ -180,11 +205,20 @@ pub enum PlaylistMode {
 }
 
 impl PlaylistMode {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            PlaylistMode::Auto => "Tự động theo link",
-            PlaylistMode::Full => "Tải cả playlist/kênh",
-            PlaylistMode::Single => "Chỉ một video",
+            PlaylistMode::Auto => match lang {
+                Lang::Vi => "Tự động theo link",
+                Lang::En => "Auto by link",
+            },
+            PlaylistMode::Full => match lang {
+                Lang::Vi => "Tải cả playlist/kênh",
+                Lang::En => "Download whole playlist/channel",
+            },
+            PlaylistMode::Single => match lang {
+                Lang::Vi => "Chỉ một video",
+                Lang::En => "Single video only",
+            },
         }
     }
 
@@ -210,12 +244,18 @@ pub enum JsRuntimeChoice {
 }
 
 impl JsRuntimeChoice {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            JsRuntimeChoice::Auto => "Tự động (khuyên dùng)",
+            JsRuntimeChoice::Auto => match lang {
+                Lang::Vi => "Tự động (khuyên dùng)",
+                Lang::En => "Auto (recommended)",
+            },
             JsRuntimeChoice::Deno => "Deno",
             JsRuntimeChoice::Node => "Node.js",
-            JsRuntimeChoice::None => "Không dùng",
+            JsRuntimeChoice::None => match lang {
+                Lang::Vi => "Không dùng",
+                Lang::En => "Don't use",
+            },
         }
     }
 
@@ -240,10 +280,16 @@ pub enum UpdateChannel {
 }
 
 impl UpdateChannel {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            UpdateChannel::Stable => "Ổn định (khuyên dùng)",
-            UpdateChannel::Nightly => "Thử nghiệm (cập nhật hằng ngày)",
+            UpdateChannel::Stable => match lang {
+                Lang::Vi => "Ổn định (khuyên dùng)",
+                Lang::En => "Stable (recommended)",
+            },
+            UpdateChannel::Nightly => match lang {
+                Lang::Vi => "Thử nghiệm (cập nhật hằng ngày)",
+                Lang::En => "Nightly (updated daily)",
+            },
         }
     }
 
@@ -267,9 +313,12 @@ pub enum CookieSource {
 }
 
 impl CookieSource {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            CookieSource::None => "Không",
+            CookieSource::None => match lang {
+                Lang::Vi => "Không",
+                Lang::En => "None",
+            },
             CookieSource::Firefox => "Firefox",
             CookieSource::Chrome => "Chrome",
             CookieSource::Edge => "Edge",
@@ -318,11 +367,20 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            ThemeMode::Light => "Sáng",
-            ThemeMode::Dark => "Tối",
-            ThemeMode::System => "Theo hệ thống",
+            ThemeMode::Light => match lang {
+                Lang::Vi => "Sáng",
+                Lang::En => "Light",
+            },
+            ThemeMode::Dark => match lang {
+                Lang::Vi => "Tối",
+                Lang::En => "Dark",
+            },
+            ThemeMode::System => match lang {
+                Lang::Vi => "Theo hệ thống",
+                Lang::En => "System",
+            },
         }
     }
 
@@ -347,13 +405,28 @@ pub enum UiScale {
 }
 
 impl UiScale {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            UiScale::Small => "Nhỏ (90%)",
-            UiScale::Normal => "Bình thường (100%)",
-            UiScale::Large => "Lớn (110%)",
-            UiScale::Larger => "Rất lớn (125%)",
-            UiScale::Largest => "Cực lớn (150%)",
+            UiScale::Small => match lang {
+                Lang::Vi => "Nhỏ (90%)",
+                Lang::En => "Small (90%)",
+            },
+            UiScale::Normal => match lang {
+                Lang::Vi => "Bình thường (100%)",
+                Lang::En => "Normal (100%)",
+            },
+            UiScale::Large => match lang {
+                Lang::Vi => "Lớn (110%)",
+                Lang::En => "Large (110%)",
+            },
+            UiScale::Larger => match lang {
+                Lang::Vi => "Rất lớn (125%)",
+                Lang::En => "Very large (125%)",
+            },
+            UiScale::Largest => match lang {
+                Lang::Vi => "Cực lớn (150%)",
+                Lang::En => "Largest (150%)",
+            },
         }
     }
 
@@ -410,6 +483,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     #[serde(default)]
     pub ui_scale: UiScale,
+    #[serde(default)]
+    pub language: Lang,
     /// Ẩn panel "Đã tải" bên trái.
     #[serde(default)]
     pub hide_history: bool,
@@ -498,11 +573,20 @@ pub enum SponsorBlockMode {
 }
 
 impl SponsorBlockMode {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            SponsorBlockMode::Off => "Không xử lý",
-            SponsorBlockMode::Remove => "Cắt bỏ đoạn quảng cáo",
-            SponsorBlockMode::Mark => "Đánh dấu thành chapter",
+            SponsorBlockMode::Off => match lang {
+                Lang::Vi => "Không xử lý",
+                Lang::En => "Off",
+            },
+            SponsorBlockMode::Remove => match lang {
+                Lang::Vi => "Cắt bỏ đoạn quảng cáo",
+                Lang::En => "Remove sponsor segments",
+            },
+            SponsorBlockMode::Mark => match lang {
+                Lang::Vi => "Đánh dấu thành chapter",
+                Lang::En => "Mark as chapters",
+            },
         }
     }
 
@@ -541,18 +625,26 @@ impl Settings {
             Err(_) => {
                 // JSON hỏng hẳn: giữ bản sao `.bak` như trước để khôi phục tay.
                 std::fs::rename(path, path.with_extension("json.bak"))?;
-                return Ok((Self::default(), Some(format!(
-                    "File cài đặt bị hỏng, đã giữ lại ở {}. Đã đặt lại cài đặt mặc định",
-                    path.with_extension("json.bak").display()
-                ))));
+                return Ok((
+                    Self::default(),
+                    Some(
+                        Lang::En.settings_file_corrupt_notice(
+                            path.with_extension("json.bak").display(),
+                        ),
+                    ),
+                ));
             }
         };
         let Some(object) = value.as_object() else {
             std::fs::rename(path, path.with_extension("json.bak"))?;
-            return Ok((Self::default(), Some(format!(
-                "File cài đặt bị hỏng, đã giữ lại ở {}. Đã đặt lại cài đặt mặc định",
-                path.with_extension("json.bak").display()
-            ))));
+            return Ok((
+                Self::default(),
+                Some(
+                    Lang::En.settings_file_corrupt_notice(
+                        path.with_extension("json.bak").display(),
+                    ),
+                ),
+            ));
         };
         // Thử từng trường trên bản mặc định: trường nào không parse được
         // (enum lạ, sai kiểu) thì bỏ qua, các trường còn lại vẫn giữ.
@@ -561,6 +653,9 @@ impl Settings {
             .cloned()
             .unwrap_or_default();
         let mut dropped: Vec<String> = Vec::new();
+        // File cũ (trước khi có trường language) là của bản VI-only: giữ VI
+        // thay vì mặc định EN của bản ghi mới.
+        let legacy_no_language = !object.contains_key("language");
         for (key, field_value) in object {
             let mut trial = accepted.clone();
             trial.insert(key.clone(), field_value.clone());
@@ -570,14 +665,14 @@ impl Settings {
                 dropped.push(key.clone());
             }
         }
-        let settings: Self = serde_json::from_value(serde_json::Value::Object(accepted))?;
+        let mut settings: Self = serde_json::from_value(serde_json::Value::Object(accepted))?;
+        if legacy_no_language {
+            settings.language = Lang::Vi;
+        }
         let notice = if dropped.is_empty() {
             None
         } else {
-            Some(format!(
-                "Một số cài đặt không hợp lệ đã đặt lại mặc định: {}",
-                dropped.join(", ")
-            ))
+            Some(settings.language.settings_fields_reset_notice(dropped.join(", ")))
         };
         Ok((settings, notice))
     }
@@ -672,6 +767,7 @@ mod tests {
         assert!(!s.reduce_motion);
         assert_eq!(s.ui_scale, UiScale::Normal);
         assert!(!s.hide_history);
+        assert_eq!(s.language, Lang::En);
     }
 
     #[test]
@@ -849,6 +945,86 @@ mod tests {
         );
         assert_eq!(Settings::tool_path(&Some("   ".to_string())), None);
         assert_eq!(Settings::tool_path(&None), None);
+    }
+
+    #[test]
+    fn invalid_language_value_falls_back_without_wiping_others() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-lang-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","language":"fr"}"#,
+        )
+        .unwrap();
+        let (loaded, notice) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.language, Lang::En);
+        assert!(notice.as_ref().is_some_and(|n| n.contains("language")), "{notice:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_without_language_stay_vietnamese() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-lang-legacy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        let (loaded, notice) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.language, Lang::Vi);
+        assert!(notice.is_none(), "{notice:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enum_labels_follow_language() {
+        assert_eq!(AudioFormat::Mp3.label(Lang::Vi), "MP3 (phổ biến nhất)");
+        assert_eq!(AudioFormat::Mp3.label(Lang::En), "MP3 (most common)");
+        assert_eq!(AudioFormat::Original.label(Lang::Vi), "Giữ nguyên bản gốc");
+        assert_eq!(AudioFormat::Original.label(Lang::En), "Keep original");
+        assert_eq!(AudioFormat::Flac.label(Lang::En), "FLAC (lossless)");
+        assert_eq!(AudioFormat::Wav.label(Lang::En), "WAV (uncompressed)");
+        assert_eq!(AudioFormat::Original.short_label(Lang::Vi), "Gốc");
+        assert_eq!(AudioFormat::Original.short_label(Lang::En), "Original");
+        assert_eq!(Mp3Quality::Best.label(Lang::Vi), "Tốt nhất");
+        assert_eq!(Mp3Quality::Best.label(Lang::En), "Best");
+        assert_eq!(VideoCodec::Best.label(Lang::En), "Highest quality");
+        assert_eq!(VideoCodec::Compatible.label(Lang::Vi), "Ưu tiên tương thích (H.264)");
+        assert_eq!(VideoCodec::Compatible.label(Lang::En), "Compatibility first (H.264)");
+        assert_eq!(PlaylistMode::Auto.label(Lang::Vi), "Tự động theo link");
+        assert_eq!(PlaylistMode::Auto.label(Lang::En), "Auto by link");
+        assert_eq!(PlaylistMode::Full.label(Lang::En), "Download whole playlist/channel");
+        assert_eq!(PlaylistMode::Single.label(Lang::En), "Single video only");
+        assert_eq!(JsRuntimeChoice::Auto.label(Lang::En), "Auto (recommended)");
+        assert_eq!(JsRuntimeChoice::None.label(Lang::Vi), "Không dùng");
+        assert_eq!(JsRuntimeChoice::None.label(Lang::En), "Don't use");
+        assert_eq!(UpdateChannel::Stable.label(Lang::En), "Stable (recommended)");
+        assert_eq!(UpdateChannel::Nightly.label(Lang::En), "Nightly (updated daily)");
+        assert_eq!(CookieSource::None.label(Lang::Vi), "Không");
+        assert_eq!(CookieSource::None.label(Lang::En), "None");
+        assert_eq!(ThemeMode::Light.label(Lang::En), "Light");
+        assert_eq!(ThemeMode::Dark.label(Lang::Vi), "Tối");
+        assert_eq!(ThemeMode::Dark.label(Lang::En), "Dark");
+        assert_eq!(ThemeMode::System.label(Lang::En), "System");
+        assert_eq!(UiScale::Small.label(Lang::En), "Small (90%)");
+        assert_eq!(UiScale::Normal.label(Lang::Vi), "Bình thường (100%)");
+        assert_eq!(UiScale::Normal.label(Lang::En), "Normal (100%)");
+        assert_eq!(UiScale::Large.label(Lang::En), "Large (110%)");
+        assert_eq!(UiScale::Larger.label(Lang::En), "Very large (125%)");
+        assert_eq!(UiScale::Largest.label(Lang::En), "Largest (150%)");
+        assert_eq!(SponsorBlockMode::Off.label(Lang::Vi), "Không xử lý");
+        assert_eq!(SponsorBlockMode::Off.label(Lang::En), "Off");
+        assert_eq!(SponsorBlockMode::Remove.label(Lang::En), "Remove sponsor segments");
+        assert_eq!(SponsorBlockMode::Mark.label(Lang::En), "Mark as chapters");
     }
 
     #[test]

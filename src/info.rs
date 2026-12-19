@@ -7,6 +7,7 @@ use std::path::Path;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::i18n::Lang;
 use crate::settings::{CookieSource, JsRuntimeChoice};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,58 +93,72 @@ pub struct PlaylistEntry {
 }
 
 /// Chuyển thông báo lỗi của yt-dlp sang thông báo dễ hiểu.
-pub fn friendly_error(raw: &str) -> String {
+pub fn friendly_error(raw: &str, lang: Lang) -> String {
     let text = raw.trim();
     let lower = text.to_lowercase();
+    // Mỗi nhánh trả một chuỗi đã dịch sẵn cho lang đang dùng.
+    let t = |vi: &'static str, en: &'static str| -> String {
+        match lang {
+            Lang::Vi => vi.to_string(),
+            Lang::En => en.to_string(),
+        }
+    };
     if lower.contains("unsupported url") {
-        return "URL này không được hỗ trợ".into();
+        return t("URL này không được hỗ trợ", "This URL is not supported");
     }
     if lower.contains("video unavailable") {
-        return "Video không khả dụng hoặc đã bị ẩn".into();
+        return t("Video không khả dụng hoặc đã bị ẩn", "This video is unavailable or hidden");
     }
     if lower.contains("private video") {
-        return "Video này ở chế độ riêng tư".into();
+        return t("Video này ở chế độ riêng tư", "This video is private");
     }
     if lower.contains("http error 403") || lower.contains("forbidden") {
-        return "Nền tảng từ chối truy cập".into();
+        return t("Nền tảng từ chối truy cập", "The platform refused access");
     }
     if lower.contains("http error 404")
         || lower.contains("404 not found")
         || lower.contains("video not found")
     {
-        return "Không tìm thấy video".into();
+        return t("Không tìm thấy video", "Video not found");
     }
     if lower.contains("copyright") {
-        return "Video bị chặn vì lý do bản quyền".into();
+        return t("Video bị chặn vì lý do bản quyền", "This video is blocked for copyright reasons");
     }
     if lower.contains("geo restrict")
         || lower.contains("geo-restrict")
         || lower.contains("not available in your country")
     {
-        return "Video không khả dụng ở khu vực của bạn".into();
+        return t("Video không khả dụng ở khu vực của bạn", "This video is not available in your region");
     }
     if lower.contains("timed out") || lower.contains("timeout") {
-        return "Yêu cầu quá thời gian chờ. Hãy thử lại".into();
+        return t("Yêu cầu quá thời gian chờ. Hãy thử lại", "The request timed out. Try again");
     }
     if lower.contains("network") || lower.contains("connection") {
-        return "Lỗi mạng. Hãy kiểm tra kết nối".into();
+        return t("Lỗi mạng. Hãy kiểm tra kết nối", "Network error. Check your connection");
     }
     if lower.contains("sign in")
         || lower.contains("login required")
         || lower.contains("confirm you are not a bot")
         || lower.contains("confirm you're not a bot")
     {
-        return "Cần đăng nhập để xem video này. Mở Cài đặt và chọn trình duyệt để dùng cookie"
-            .into();
+        return t(
+            "Cần đăng nhập để xem video này. Mở Cài đặt và chọn trình duyệt để dùng cookie",
+            "Sign-in is required for this video. Open Settings and pick a browser for cookies",
+        );
     }
     if lower.contains("cookies database")
         || (lower.contains("could not find") && lower.contains("cookie"))
     {
-        return "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn. Hãy thử trình duyệt khác trong Cài đặt"
-            .into();
+        return t(
+            "Không tìm thấy dữ liệu cookie của trình duyệt đã chọn. Hãy thử trình duyệt khác trong Cài đặt",
+            "No cookie data found for the selected browser. Try another browser in Settings",
+        );
     }
     if lower.contains("unable to download") && lower.contains("javascript") {
-        return "Cần JavaScript runtime (Deno) cho YouTube. Mở Cài đặt và cài Deno".into();
+        return t(
+            "Cần JavaScript runtime (Deno) cho YouTube. Mở Cài đặt và cài Deno",
+            "A JavaScript runtime (Deno) is required for YouTube. Open Settings and install Deno",
+        );
     }
 
     // Chỉ lấy dòng cuối cùng (yt-dlp hay in nhiều dòng log)
@@ -186,6 +201,7 @@ const MAX_PROBE_STDOUT: usize = 32 * 1024 * 1024;
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut pipe: R,
     max: usize,
+    lang: Lang,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -196,17 +212,14 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > max {
-            bail!(
-                "yt-dlp trả về dữ liệu quá lớn (hơn {} MB)",
-                max / (1024 * 1024)
-            );
+            bail!("{}", lang.probe_data_too_big(max / (1024 * 1024)));
         }
     }
 }
 
 /// `opts.single = true` bảo yt-dlp không bung playlist, kể cả URL dạng
 /// `watch?v=…&list=…`.
-pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe> {
+pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> Result<Probe> {
     // Ô riêng cho probe (xem download.rs): không tranh ô với lượt tải.
     // Hạn chờ nằm ngay ở bước xếp hàng, không phải chỉ lúc chạy — nếu không
     // thẻ treo "Đang lấy thông tin…" nhiều giờ khi hàng đợi không nhúc nhích.
@@ -215,10 +228,8 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
         crate::download::probe_slots().clone().acquire_owned(),
     )
     .await
-    .map_err(|_| {
-        anyhow::anyhow!("Quá 120 giây chờ tới lượt lấy thông tin. Hãy thử lại sau")
-    })?
-    .map_err(|_| anyhow::anyhow!("Không dành được ô chạy tiến trình"))?;
+    .map_err(|_| anyhow::anyhow!("{}", lang.strings().probe_queue_timeout))?
+    .map_err(|_| anyhow::anyhow!("{}", lang.strings().probe_slot_failed))?;
     let mut cmd = Command::new(ytdlp);
     apply_base(&mut cmd);
     // `--flat-playlist` chỉ liệt kê video của playlist mà không trích xuất chi tiết.
@@ -246,7 +257,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     cmd.stderr(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+        .with_context(|| lang.cannot_run(ytdlp.display()))?;
     let pid = child.id();
     // Drop guard: huỷ future (xoá danh sách giữa đợt dò) cũng giết cả cây,
     // không chỉ tiến trình cha PyInstaller. Không kill_on_drop: sẽ giết cha
@@ -260,7 +271,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     let mut stderr_pipe = child.stderr.take();
     let read_stdout = async move {
         match stdout_pipe.as_mut() {
-            Some(pipe) => read_capped(pipe, MAX_PROBE_STDOUT).await,
+            Some(pipe) => read_capped(pipe, MAX_PROBE_STDOUT, lang).await,
             None => Ok(Vec::new()),
         }
     };
@@ -289,7 +300,7 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
             let (stdout_res, stderr, status_res) = joined;
             let stdout = stdout_res?;
             let status = status_res
-                .with_context(|| format!("Không chạy được {}", ytdlp.display()))?;
+                .with_context(|| lang.cannot_run(ytdlp.display()))?;
             std::process::Output { status, stdout, stderr }
         }
         _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
@@ -297,18 +308,18 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
                 crate::proc::kill_tree_async(pid).await;
             }
             guard.disarm();
-            bail!("yt-dlp không phản hồi trong 120 giây");
+            bail!("{}", lang.strings().ytdlp_no_response_120);
         }
     };
     guard.disarm();
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", friendly_error(&err));
+        bail!("{}", friendly_error(&err, lang));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let json = parse_json_object(&stdout)?;
+    let json = parse_json_object(&stdout, lang)?;
 
     // Có "entries" → URL trỏ tới playlist/kênh/album.
     if let Some(entries) = json.get("entries").and_then(|v| v.as_array()) {
@@ -325,12 +336,12 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Probe
     }
 
     let raw: RawInfo =
-        serde_json::from_value(json).context("Không đọc được dữ liệu JSON từ yt-dlp")?;
+        serde_json::from_value(json).context(lang.strings().ytdlp_bad_json)?;
     Ok(Probe::Video(build_media_info(raw, opts)))
 }
 
-pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<MediaInfo> {
-    match probe(ytdlp, url, opts).await? {
+pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> Result<MediaInfo> {
+    match probe(ytdlp, url, opts, lang).await? {
         Probe::Video(mi) => Ok(mi),
         Probe::Playlist(info) => {
             // URL là playlist nhưng người dùng chỉ muốn một video.
@@ -341,9 +352,9 @@ pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions) -> Result<Media
                 .unwrap_or_else(|| url.to_string());
             let mut single = opts.clone();
             single.single = true;
-            match probe(ytdlp, &first, &single).await? {
+            match probe(ytdlp, &first, &single, lang).await? {
                 Probe::Video(mi) => Ok(mi),
-                Probe::Playlist(_) => bail!("URL này là playlist, không tải được video đơn"),
+                Probe::Playlist(_) => bail!("{}", lang.strings().playlist_single_failed),
             }
         }
     }
@@ -366,7 +377,7 @@ fn parse_entry(entry: &serde_json::Value) -> Option<PlaylistEntry> {
 }
 
 /// Đọc đối tượng JSON đầu tiên trong output của yt-dlp.
-fn parse_json_object(text: &str) -> Result<serde_json::Value> {
+fn parse_json_object(text: &str, lang: Lang) -> Result<serde_json::Value> {
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('{') {
@@ -377,7 +388,7 @@ fn parse_json_object(text: &str) -> Result<serde_json::Value> {
     }
     // Dự phòng: toàn bộ nội dung là một đối tượng JSON nhiều dòng.
     serde_json::from_str::<serde_json::Value>(text.trim())
-        .context("Không đọc được dữ liệu JSON từ yt-dlp")
+        .context(lang.strings().ytdlp_bad_json)
 }
 
 fn build_media_info(raw: RawInfo, opts: &FetchOptions) -> MediaInfo {
@@ -554,7 +565,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(8);
         writer.write_all(b"{}").await.unwrap();
         drop(writer);
-        assert_eq!(read_capped(reader, 32).await.unwrap(), b"{}");
+        assert_eq!(read_capped(reader, 32, Lang::Vi).await.unwrap(), b"{}");
     }
 
     #[tokio::test]
@@ -564,7 +575,7 @@ mod tests {
         let write = async {
             let _ = writer.write_all(b"0123456789").await;
         };
-        let (read, ()) = tokio::join!(read_capped(reader, 4), write);
+        let (read, ()) = tokio::join!(read_capped(reader, 4, Lang::Vi), write);
         let err = read.unwrap_err();
         assert!(err.to_string().contains("quá lớn"), "{err}");
     }
@@ -625,7 +636,7 @@ fn main() {
             // Future chỉ chạy khi được poll: chờ pid xuất hiện rồi huỷ nó
             // (select! thả future thua ngay khi nhánh chờ thắng).
             let appeared = tokio::select! {
-                r = probe(&fake, "https://example.com/x", &opts) => {
+                r = probe(&fake, "https://example.com/x", &opts, Lang::Vi) => {
                     panic!("yt-dlp giả thoát sớm: {r:?}")
                 }
                 appeared = async {
@@ -809,7 +820,7 @@ fn main() {
 
     #[test]
     fn friendly_error_points_to_settings_for_login_errors() {
-        let msg = friendly_error("ERROR: Sign in to confirm you're not a bot");
+        let msg = friendly_error("ERROR: Sign in to confirm you're not a bot", Lang::Vi);
         assert!(msg.contains("Cài đặt"));
     }
 
@@ -818,6 +829,7 @@ fn main() {
         let msg = friendly_error(
             "ERROR: could not find firefox cookies database in \
              'C:\\Users\\Uy\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles'",
+            Lang::Vi,
         );
         assert!(msg.contains("cookie"), "{msg}");
         assert!(msg.contains("Cài đặt"), "{msg}");
@@ -851,20 +863,21 @@ fn main() {
 
     #[test]
     fn friendly_error_does_not_turn_geo_tv_into_region_block() {
-        let msg = friendly_error("ERROR: geo.tv is unreachable");
+        let msg = friendly_error("ERROR: geo.tv is unreachable", Lang::Vi);
         assert!(!msg.contains("khu vực"), "{msg}");
-        let geo = friendly_error("ERROR: This video is geo-restricted in your country");
+        let geo = friendly_error("ERROR: This video is geo-restricted in your country", Lang::Vi);
         assert!(geo.contains("khu vực"), "{geo}");
-        let missing = friendly_error("ERROR: HTTP Error 404: Not Found");
+        let missing = friendly_error("ERROR: HTTP Error 404: Not Found", Lang::Vi);
+        assert_eq!(friendly_error("ERROR: HTTP Error 404: Not Found", Lang::En), "Video not found");
         assert!(missing.contains("Không tìm thấy"), "{missing}");
-        let file = friendly_error("ERROR: file not found: a.mp4");
+        let file = friendly_error("ERROR: file not found: a.mp4", Lang::Vi);
         assert!(!file.contains("Không tìm thấy video"), "{file}");
     }
 
     #[test]
     fn json_object_is_found_even_with_log_lines_before_it() {
         let text = "[youtube] Extracting URL\n{\"_type\": \"video\", \"title\": \"x\"}\n";
-        let value = parse_json_object(text).expect("phải đọc được JSON");
+        let value = parse_json_object(text, Lang::Vi).expect("phải đọc được JSON");
         assert_eq!(value.get("title").and_then(|v| v.as_str()), Some("x"));
     }
 

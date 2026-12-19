@@ -6,9 +6,11 @@ impl App {
     // ------------------------------------------------------------------
 
     pub(super) fn history_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let pal = self.palette();
         panel_header(ui, |ui| {
-            ui.label(RichText::new("Đã tải").size(16.0).bold_font().color(pal.fg));
+            ui.label(RichText::new(s.downloaded).size(16.0).bold_font().color(pal.fg));
             ui.label(
                 RichText::new(format!("{} file", self.history.items.len()))
                     .size(SIZE_SECONDARY)
@@ -16,7 +18,7 @@ impl App {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if close_button(ui, 26.0, &pal)
-                    .on_hover_text("Ẩn panel (bấm \"Đã tải\" để mở lại)")
+                    .on_hover_text(s.hide_panel_hint)
                     .clicked()
                 {
                     self.set_history_hidden(true);
@@ -28,7 +30,7 @@ impl App {
             ui.separator();
             ui.add(
                 egui::Label::new(
-                    RichText::new("File tải xong sẽ nằm ở đây.")
+                    RichText::new(s.history_empty_hint)
                         .size(SIZE_SECONDARY)
                         .color(pal.muted),
                 )
@@ -40,14 +42,14 @@ impl App {
         ui.add(
             egui::TextEdit::singleline(&mut self.history_search)
                 .desired_width(f32::INFINITY)
-                .hint_text(RichText::new("Tìm theo tên…").color(pal.placeholder)),
+                .hint_text(RichText::new(s.search_by_name).color(pal.placeholder)),
         );
         ui.horizontal(|ui| {
-            if ui.add(pill_button("Mở thư mục lưu")).clicked() {
+            if ui.add(pill_button(s.open_library_folder)).clicked() {
                 paths::open_dir(&self.output_dir);
             }
-            if ui.add(pill_button("Xoá lịch sử…"))
-                .on_hover_text("Làm trống danh sách này, file trên máy vẫn giữ nguyên")
+            if ui.add(pill_button(s.clear_history))
+                .on_hover_text(s.clear_history_hint)
                 .clicked()
             {
                 self.history_confirm = true;
@@ -81,7 +83,7 @@ impl App {
         };
         if indices.is_empty() {
             ui.label(
-                RichText::new("Không tìm thấy file nào")
+                RichText::new(s.no_files_found)
                     .size(SIZE_SECONDARY)
                     .color(pal.muted),
             );
@@ -105,7 +107,7 @@ impl App {
         match action {
             Some(HistoryAction::Open(path)) => {
                 if let Err(e) = history::open_file(&path) {
-                    self.notice.set(format!("Không mở được file: {e}"), true);
+                    self.notice.set(lang.open_file_failed(e), true);
                 }
             }
             Some(HistoryAction::Reveal(path)) => paths::reveal_in_file_manager(&path),
@@ -118,10 +120,7 @@ impl App {
                     self.remove_cards_with_url(&url);
                     self.fetch_urls(vec![url]);
                 } else {
-                    self.notice.set(
-                        "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
-                        false,
-                    );
+                    self.notice.set(s.fetching_wait_retry, false);
                 }
             }
             Some(HistoryAction::Remove(path)) => {
@@ -149,6 +148,8 @@ impl App {
         pal: &Palette,
         action: &mut Option<HistoryAction>,
     ) {
+        let lang = self.settings.language;
+        let s = lang.strings();
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), HISTORY_ROW_HEIGHT),
             egui::Sense::hover(),
@@ -214,11 +215,11 @@ impl App {
                     if item.size_bytes > 0 {
                         parts.push(format_bytes_short(item.size_bytes as f64));
                     }
-                    parts.push(history::age_label(now, item.finished_at));
+                    parts.push(history::age_label(now, item.finished_at, lang));
                     parts.retain(|p| !p.is_empty());
                     (parts.join(" · "), pal.muted)
                 } else {
-                    ("Không còn thấy file".to_string(), pal.error)
+                    (s.file_missing.to_string(), pal.error)
                 };
                 ui.add(
                     egui::Label::new(RichText::new(meta).size(12.0).color(color)).truncate(),
@@ -229,34 +230,34 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if exists {
-                if ui.add(pill_button("Mở")).clicked() {
+                if ui.add(pill_button(s.open_file)).clicked() {
                     *action = Some(HistoryAction::Open(item.path.clone()));
                 }
-                if ui.add(pill_button("Thư mục")).clicked() {
+                if ui.add(pill_button(s.folder)).clicked() {
                     *action = Some(HistoryAction::Reveal(item.path.clone()));
                 }
-            } else if ui.add(pill_button("Tải lại")).clicked() {
+            } else if ui.add(pill_button(s.redownload)).clicked() {
                 *action = Some(HistoryAction::Redownload(item.url.clone()));
             }
-            let more = pill_button("Thêm…");
+            let more = pill_button(s.more);
             egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
                 if exists {
-                    if ui.button("Lưu thành…").clicked() {
+                    if ui.button(s.save_as).clicked() {
                         *action = Some(HistoryAction::SaveAs(item.path.clone(), item.file_name()));
                         ui.close();
                     }
-                    if ui.button("Tải lại").clicked() {
+                    if ui.button(s.redownload).clicked() {
                         *action = Some(HistoryAction::Redownload(item.url.clone()));
                         ui.close();
                     }
                 }
-                if ui.button("Chép link").clicked() {
+                if ui.button(s.copy_link).clicked() {
                     ui.ctx().copy_text(item.url.clone());
                     ui.close();
                 }
                 if ui
-                    .button("Bỏ khỏi danh sách")
-                    .on_hover_text("File trên máy vẫn được giữ")
+                    .button(s.remove_from_list)
+                    .on_hover_text(s.file_kept_hint)
                     .clicked()
                 {
                     *action = Some(HistoryAction::Remove(item.path.clone()));
