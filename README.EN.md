@@ -23,9 +23,6 @@ A desktop app for downloading video and audio from over 1,000 websites: YouTube,
 
 ![Video card after fetching info](assets/screenshot-ui.png)
 
-> **Note:** the app's interface is in **Vietnamese**. In this document, buttons and menus are written in English
-> followed by the original Vietnamese label in italics, e.g. **Get info** (*Lấy thông tin*), so you can find them on screen.
-
 ## Table of contents
 
 - [Requirements](#requirements)
@@ -69,24 +66,23 @@ The zip contains:
 
 1. **Paste links** into the input box. If you have several, put one link per line.
 2. **Choose the file type:** **MP4** (video) or **MP3** (audio only). The second button is renamed after the audio
-   format you pick in **Settings** (*Cài đặt*).
-3. **Get info.** The app does this automatically when you paste links. You can also click **Get info**
-   (*Lấy thông tin*).
+   format you pick in **Settings**.
+3. **Get info.** The app does this automatically when you paste links. You can also click **Get info**.
 4. **Choose a quality** if you want, then click the download button on a video, or the **Download … selected**
-   (*Tải … đã chọn*) button at the bottom of the list to download several videos at once.
-5. **Open the file.** When a download finishes, click **Open folder** (*Mở thư mục*) to see the file, or
-   **Save as...** (*Lưu thành...*) to save a copy elsewhere.
+   button at the bottom of the list to download several videos at once.
+5. **Open the file.** When a download finishes, click **Open folder** to see the file, or **Save as…** to save a
+   copy elsewhere.
 
 Videos are saved to your Downloads folder (or to the Desktop if there is none). You can change the save folder in
 **Settings**.
 
-To remove a video from the list, click the X button at its top-right corner. **Clear list** (*Xoá danh sách*) removes
-every video that is not currently downloading.
+To remove a video from the list, click the X button at its top-right corner. **Clear list** removes every video
+that is not currently downloading.
 
 ### Working with the link box
 
-- Use the **Paste link** (*Dán link*), **Clear all** (*Xoá hết*) and **Import .txt file** (*Nhập file .txt*) buttons,
-  or right-click to paste, copy, cut, select all and clear.
+- Use the **Paste link**, **Clear all** and **Import .txt file** buttons, or right-click to paste, copy, cut,
+  select all and clear all.
 - Shortcuts: `Ctrl+V` (paste), `Ctrl+C` (copy), `Ctrl+X` (cut), `Ctrl+A` (select all).
 - `Ctrl+Enter` fetches info manually.
 
@@ -105,10 +101,9 @@ must start with `ytsearch`.
 - **Video resolution:** 2160p, 1440p, 1080p, 720p... Each level shows an estimated file size. Videos at 50 frames per
   second or higher also show the frame rate, e.g. `1080p60`.
 - **Two codec modes:**
-  - *Highest quality* (*Chất lượng cao nhất*): the best picture, but it may use AV1 or VP9, which some devices
-    cannot play.
-  - *Compatibility first (H.264)* (*Ưu tiên tương thích (H.264)*): prefers H.264 and AAC so files play on iPhone,
-    smart TVs, Premiere and so on. In return, YouTube usually only offers H.264 up to 1080p.
+  - *Highest quality:* the best picture, but it may use AV1 or VP9, which some devices cannot play.
+  - *Compatibility first (H.264):* prefers H.264 and AAC so files play on iPhone, smart TVs, Premiere and so on.
+    In return, YouTube usually only offers H.264 up to 1080p.
 
 ### Downloading many videos at once
 
@@ -118,18 +113,18 @@ must start with `ytsearch`.
   individual videos, select all, or select a range (e.g. `2-5` means video 2 to video 5). Each batch fetches at most
   500 videos.
 - There are three ways to handle links (choose in **Settings > Playlist & livestream**):
-  - *Auto by link* (*Tự động theo link*): a single-video link fetches only that video, while a channel or playlist
-    link fetches everything. For a video link that sits inside a playlist, the video card gets an extra
-    **Get whole playlist** (*Lấy cả playlist*) button.
-  - *Download whole playlist/channel* (*Tải cả playlist/kênh*): always fetches the full list.
-  - *Single video only* (*Chỉ một video*): fetches only one video.
+  - *Auto by link:* a single-video link fetches only that video, while a channel or playlist link fetches
+    everything. For a video link that sits inside a playlist, the video card gets an extra
+    **Fetch whole playlist** button.
+  - *Download whole playlist/channel:* always fetches the full list.
+  - *Single video only:* fetches only one video.
 - Up to 3 videos download at the same time. The rest wait in a queue and can still be cancelled.
 
 ### Tracking downloads
 
 - See progress, speed and time remaining.
 - Cancel, retry or re-download each video.
-- Review finished files in the **Downloaded** (*Đã tải*) panel.
+- Review finished files in the **Downloaded** panel.
 
 ## Advanced options
 
@@ -139,11 +134,11 @@ These options are in **Settings**. You do not need to change anything for ordina
 
 | Option | When to use |
 | --- | --- |
-| Cookies from browser | When a site requires login. Supports Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
+| Browser sign-in cookies | When a site requires login. Supports Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
 | `cookies.txt` file | When the app cannot read Chrome or Edge cookies (newer versions may lock them). |
 | Proxy | When you need to go through an intermediate server, e.g. `socks5://127.0.0.1:1080`. |
 | Speed limit | When you do not want downloads to use all your bandwidth, e.g. `2M`. |
-| Concurrent fragments (per video) (*Số mảnh tải cùng lúc (mỗi video)*) | Speeds up videos that are split into many fragments. |
+| Parallel fragments per video | Speeds up videos that are split into many fragments. |
 
 ### Subtitles and file info
 
@@ -157,16 +152,16 @@ These options are in **Settings**. You do not need to change anything for ordina
 
 - **SponsorBlock** (YouTube only, needs ffmpeg): cuts out or marks sponsored segments. To also handle intros and
   outros, enter `sponsor,intro,outro` in the segment-type box.
-- **Download a section:** enter a time range, e.g. `*01:20-03:45` to download from 1 minute 20 seconds to 3 minutes
-  45 seconds (needs ffmpeg). This value applies to every video downloaded afterwards, so remember to clear it when
-  you are done.
+- **Download only one section:** enter a time range, e.g. `*01:20-03:45` to download from 1 minute 20 seconds to
+  3 minutes 45 seconds (needs ffmpeg). This value applies to every video downloaded afterwards, so remember to clear
+  it when you are done.
 - **Split by chapters:** splits a long video into several files, one per chapter (needs ffmpeg).
 
 ### Large playlists and livestreams
 
-- **Skip previously downloaded videos** (*Bỏ qua video đã tải trước đây*): does not re-download old videos when you
-  download the same playlist or channel again.
-- **Video filter:** useful for large playlists.
+- **Skip previously downloaded videos:** does not re-download old videos when you download the same playlist or
+  channel again.
+- **Video filters:** useful for large playlists.
 - **Livestreams:** download from the start of the broadcast (only some sites support this), or wait until the
   broadcast begins (the app retries automatically every 10 to 60 seconds).
 
@@ -190,6 +185,9 @@ Templates with subfolders keep their folder structure when saved.
 Choose a light theme, a dark theme, or follow the system setting. You can also change the text and button size
 (90–150%) or reduce motion effects.
 
+The app has two interface languages: **Vietnamese** and **English**. Click the language button (it shows `EN` or
+`VI`) to switch between them.
+
 ## Bundled tools and how to update them
 
 The app uses a few free tools to do its work:
@@ -198,52 +196,50 @@ The app uses a few free tools to do its work:
 | --- | --- | --- |
 | yt-dlp | Downloads videos from websites | Downloaded automatically if missing |
 | ffmpeg | Merges picture and sound, converts audio formats, embeds subtitles and cover art | Downloaded automatically on first launch (Windows) |
-| Deno (or Node.js, QuickJS, Bun) | Required to download from YouTube | Click **Download Deno** (*Tải Deno*) in Settings if missing |
+| Deno (or Node.js, QuickJS, Bun) | Required to download from YouTube | Click **Download Deno** in Settings if missing |
 
 > **Downloads failing?** Update yt-dlp first. Websites change often, and many errors are only fixed by updating.
 
 ### Updating yt-dlp
 
-1. Go to **Settings > Tools & updates** (*Cài đặt > Công cụ & cập nhật*).
-2. Click **Check for updates** (*Kiểm tra cập nhật*).
-3. If a new version is available, click **Update to …** (*Cập nhật lên …*).
+1. Go to **Settings > Tools & updates**.
+2. Click **Check for updates**.
+3. If a new version is available, click **Update to …**.
 
 On startup the app also checks by itself (at most once a day); if a new version exists it downloads it from GitHub,
 shows the progress and replaces the old one. Automatic updates only apply to the yt-dlp copy the app downloaded.
 
 There are two update channels to choose from in Settings:
 
-- **Stable** (*Ổn định*): official releases, roughly once a month. Suitable for most users.
-- **Nightly** (*Thử nghiệm*): builds made every night, with faster fixes. Use it when YouTube has just changed and
-  the stable version is broken.
+- **Stable:** official releases, roughly once a month. Suitable for most users.
+- **Nightly:** builds made every night, with faster fixes. Use it when YouTube has just changed and the stable
+  version is broken.
 
 ### Setup for YouTube (JavaScript runtime)
 
 YouTube requires a helper program, called a JavaScript runtime, for yt-dlp to read videos. Without it, some videos
 lose their high-quality options or report errors.
 
-If your computer does not have one, just open **Settings** and click **Download Deno** (*Tải Deno*). The app does the
-rest.
+If your computer does not have one, just open **Settings** and click **Download Deno**. The app does the rest.
 
 ### Updating ffmpeg
 
 In **Settings**, under **ffmpeg**:
 
-- When it is missing, click **Download ffmpeg** (*Tải ffmpeg*). If the previous download failed, the button changes
-  to **Retry download** (*Thử tải lại*).
+- When it is missing, click **Download ffmpeg**. If the previous download failed, the button changes to
+  **Try downloading again**.
 - When it is installed, click **Check for updates**. If a new version exists, an **Update to …** button appears.
 
 If ffmpeg is missing, downloads that need it (video downloads, audio conversion, embedding subtitles, cover art or
-file info, cutting sections...) wait in the queue. On Windows, click **Install ffmpeg now** (*Cài ffmpeg ngay*) in
-the notice; once it is installed, the app resumes the downloads by itself.
+file info, cutting sections...) wait in the queue. On Windows, click **Install ffmpeg now** in the notice; once it
+is installed, the app resumes the downloads by itself.
 
 ### Using tools already on your computer
 
-If you want to use a yt-dlp or ffmpeg you already installed, enter the path in **Custom yt-dlp path**
-(*Đường dẫn yt-dlp riêng*; a `pip` install works too) or **Custom ffmpeg path** (*Đường dẫn ffmpeg riêng*) in
-**Settings**. Once a custom path is set, the app no longer downloads or updates that tool. For safety, the app does
-not run files at custom paths on startup: after each launch, click **Verify path** (*Kiểm tra đường dẫn*) before
-downloading.
+If you want to use a yt-dlp or ffmpeg you already installed, enter the path in **Custom yt-dlp path** (a `pip`
+install works too) or **Custom ffmpeg path** in **Settings**. Once a custom path is set, the app no longer downloads
+or updates that tool. For safety, the app does not run files at custom paths on startup: after each launch, click
+**Check path** before downloading.
 
 ## Where your data is stored
 
@@ -259,9 +255,8 @@ and use it right away.
 | `history.json` | List of downloaded files, shown in the **Downloaded** panel |
 
 If the app's folder is not writable (for example inside `Program Files`), data is stored in
-`%APPDATA%\rust-yt-dlp-gui` instead. You can see the path in use under **Settings > Technical info**
-(*Cài đặt > Thông tin kỹ thuật*). If a `settings.json` already exists in `%APPDATA%`, the app copies it to the
-portable folder on first run.
+`%APPDATA%\rust-yt-dlp-gui` instead. You can see the path in use under **Settings > Technical info**. If a
+`settings.json` already exists in `%APPDATA%`, the app copies it to the portable folder on first run.
 
 ## Usage notes
 
@@ -293,9 +288,6 @@ This section is for people who want to explore, modify or package the app themse
 A native desktop app written in Rust and [egui](https://github.com/emilk/egui), using
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) to download content. The project was ported from
 [ReClip](https://github.com/averygan/reclip) (Python/Flask) to Rust.
-
-User-facing text, code comments and docs in this repository are written in **Vietnamese**; this English README is a
-translation of `README.md`. For project conventions, see `AGENTS.md`.
 
 ### Build from source
 
@@ -351,11 +343,11 @@ ytdlp-check.exe --install-ffmpeg             # download ffmpeg (Windows)
 
 | App option | yt-dlp argument |
 | --- | --- |
-| Concurrent fragments (per video) | `-N` |
+| Parallel fragments per video | `-N` |
 | Skip previously downloaded videos | `--download-archive` |
-| Download livestream from the start | `--live-from-start` |
-| Wait if a livestream/premiere has not started | `--wait-for-video` |
-| Video filter | `--match-filters` |
+| Download livestreams from the start | `--live-from-start` |
+| Wait if the livestream/premiere hasn't started | `--wait-for-video` |
+| Video filters | `--match-filters` |
 
 ### Source layout
 
@@ -369,7 +361,7 @@ src/
   app.rs        UI shell (egui): URL input, progress, window, event wiring
   app/
     cards.rs          draws the video card list and the progress area
-    history_panel.rs  the "Đã tải" (Downloaded) panel
+    history_panel.rs  the "Downloaded" panel
     settings_ui.rs    the Settings panel and tool sections
   download.rs   JobManager: builds yt-dlp arguments, reads progress, queue, cancel, moves the output file
   info.rs       fetches metadata (title, thumbnail, quality list), detects playlists/channels, translates error messages
@@ -381,7 +373,9 @@ src/
   paths.rs      data folders, safe file names, opening the file manager
   proc.rs       runs child processes without opening a console window on Windows
   settings.rs   saves and loads user settings (settings.json)
-  selftest.rs   headless self-test logic for the core, used by the command-line tool
+  i18n.rs       interface language (Vietnamese/English): all display strings live here, and every string must
+                exist in both languages (UI-free)
+  selftest.rs   headless self-test logic for the core (metadata, trial download), used by the command-line tool
   history.rs    list of finished downloads (history.json), shown in the left panel
   tools.rs      UI-free status, install and update logic for yt-dlp/ffmpeg/JS runtime, shared by GUI and CLI
   thumb.rs      thumbnail download and cache (external URLs; blocks private/local addresses); partly depends on egui

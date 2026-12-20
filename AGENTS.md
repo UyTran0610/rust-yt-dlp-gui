@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` and `ffmpeg`. Core modules stay UI-free for CLI sharing and planned Android reuse. User-facing text, comments, and docs are **Vietnamese**.
+Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` and `ffmpeg`. Core modules stay UI-free for CLI sharing and planned Android reuse. User-facing text is bilingual (Vietnamese/English, centralized in `src/i18n.rs`); comments and `README.md` are **Vietnamese** (`README.EN.md` is the English translation).
 
 ## Project Map
 
@@ -16,6 +16,7 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 - `src/urls.rs` — UI-free parsing of pasted/imported URLs, playlist detection, range selection.
 - `src/thumb.rs` — thumbnail download/cache (external URLs; blocks private/local addresses); partially depends on `egui` (`egui::Context` for image eviction/repaint).
 - `src/window.rs` — native window centering and title-bar theme (Windows).
+- `src/i18n.rs` — UI-free VI/EN interface language (`Lang`, `Strings`): all user-facing strings live here (static ones in the `VI`/`EN` `Strings` consts, parameterized ones as `Lang` methods), so new text must be added for both languages.
 - `src/{info,ytdlp,ffmpeg,jsruntime,paths,settings,proc}.rs` — probing, tool/JS-runtime management, paths/settings, Windows console hiding.
 
 ## Comment Rules

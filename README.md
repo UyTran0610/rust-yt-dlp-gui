@@ -179,6 +179,9 @@ Mẫu có thư mục con được giữ nguyên cấu trúc thư mục khi lưu.
 Chọn giao diện sáng, tối hoặc theo cài đặt của hệ thống. Bạn cũng có thể đổi cỡ chữ và nút (90–150%) hoặc giảm
 hiệu ứng chuyển động.
 
+Ứng dụng có hai ngôn ngữ giao diện: **tiếng Việt** và **tiếng Anh**. Bấm nút chuyển ngôn ngữ (hiển thị `EN` hoặc
+`VI`) để đổi qua lại.
+
 ## Các công cụ đi kèm và cách cập nhật
 
 Ứng dụng dùng một số công cụ miễn phí để làm việc:
@@ -360,6 +363,8 @@ src/
   paths.rs      thư mục dữ liệu, tên file an toàn, mở trình quản lý file
   proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
   settings.rs   lưu và đọc cấu hình người dùng (settings.json)
+  i18n.rs       ngôn ngữ giao diện (tiếng Việt/tiếng Anh): mọi chuỗi hiển thị tập trung ở đây, mỗi chuỗi phải có đủ
+                cả hai ngôn ngữ (không phụ thuộc giao diện)
   selftest.rs   logic tự kiểm tra phần lõi (metadata, tải thử) không cần giao diện, dùng cho công cụ dòng lệnh
   history.rs    danh sách file đã tải xong (history.json), hiển thị ở panel bên trái
   tools.rs      trạng thái, cài đặt và cập nhật yt-dlp/ffmpeg/JS runtime, không phụ thuộc giao diện, dùng chung GUI/CLI
