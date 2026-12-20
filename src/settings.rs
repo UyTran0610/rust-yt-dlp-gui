@@ -558,6 +558,10 @@ pub struct Settings {
     /// Mốc (giây epoch) lần tự kiểm tra yt-dlp gần nhất — throttle việc hỏi GitHub mỗi lần mở app.
     #[serde(default)]
     pub last_update_check_at: u64,
+    /// Trường lạ do bản mới hơn ghi (bản này chưa biết tên): giữ nguyên khi
+    /// lưu lại để hạ cấp rồi nâng cấp không mất cài đặt mới.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -786,6 +790,36 @@ mod tests {
         assert!(back.reduce_motion);
         assert_eq!(back.ui_scale, UiScale::Larger);
         assert_eq!(back.ui_scale.zoom_factor(), 1.25);
+    }
+
+    #[test]
+    fn unknown_fields_survive_load_and_resave() {
+        // Trường do bản mới hơn ghi: bản cũ đọc rồi lưu lại phải giữ nguyên,
+        // không được âm thầm xoá rồi để lần mở lại dùng mặc định.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-extra-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","future_option":true,"future_obj":{"a":1}}"#,
+        )
+        .unwrap();
+        let (loaded, _) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        loaded.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"future_option\": true"), "{text}");
+        assert!(text.contains("\"future_obj\""), "{text}");
+        let (again, _) = Settings::load_from_report(&path).unwrap();
+        assert_eq!(again.theme, ThemeMode::Dark);
+        again.save_to(&path).unwrap();
+        let text2 = std::fs::read_to_string(&path).unwrap();
+        assert!(text2.contains("\"future_option\": true"), "{text2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

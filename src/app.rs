@@ -677,15 +677,15 @@ impl App {
         let output_dir = settings.output_dir();
         let theme = settings.theme;
 
-        // ffmpeg quản lý/đường dẫn riêng ghi ngay vào cấu hình: tải bấm trước
-        // khi `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
+        // Chỉ bản quản lý/cạnh exe vào cấu hình ngay: tải bấm trước khi
+        // `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
+        // Đường dẫn riêng chỉ vào JobManager sau khi kiểm tra
+        // (`sync_manager_tools` bỏ qua cờ chưa kiểm tra) — settings.json
+        // chép từ nơi lạ không được thành mã chạy ngay qua --ffmpeg-location.
         // Không quét PATH ở luồng UI: PATH có ổ mạng chết làm `is_file` treo
         // tới timeout của OS trước khi cửa sổ đầu tiên hiện — nhánh PATH do
         // `resolve_tools` ở nền lo (xem `spawn_blocking` tại đó).
-        let seeded_ffmpeg = Settings::tool_path(&settings.ffmpeg_path)
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(ffmpeg::find_existing);
+        let seeded_ffmpeg = ffmpeg::find_existing();
         let manager = Arc::new(JobManager::new(
             rt.clone(),
             ToolConfig {
@@ -928,6 +928,7 @@ impl App {
                     };
                     t.ffmpeg_path = ffmpeg;
                     t.ffmpeg_version = version;
+                    t.ffmpeg_custom_unprobed = has_custom;
                 }
                 sync_manager_tools(&tools, &manager);
                 // Lần đầu mở app: tự cài như yt-dlp, người dùng không cần biết
@@ -1002,6 +1003,7 @@ impl App {
                         }
                         t.ytdlp_path = Some(path);
                         t.ytdlp_version = version.clone();
+                        t.ytdlp_custom_unprobed = has_custom;
                         if is_managed && !has_custom {
                             t.ytdlp_channel = effective_channel;
                         }
@@ -1071,6 +1073,7 @@ impl App {
                             if t.ytdlp_gen == gen {
                                 t.ytdlp_status = ToolStatus::Missing;
                                 t.ytdlp_path = None;
+                                t.ytdlp_custom_unprobed = true;
                             }
                         }
                     } else if try_begin_install(&tools, Tool::Ytdlp) {
@@ -1249,20 +1252,30 @@ impl App {
                     Tool::Ffmpeg => t.ffmpeg_gen != gen,
                     Tool::Js => return,
                 };
-                let parts = tool_parts(&mut t, tool);
-                if stale || matches!(&*parts.status, ToolStatus::Working(_, _)) {
-                    return;
+                let probed_ok = result.is_ok();
+                {
+                    let parts = tool_parts(&mut t, tool);
+                    if stale || matches!(&*parts.status, ToolStatus::Working(_, _)) {
+                        return;
+                    }
+                    *parts.path = Some(path);
+                    match result {
+                        Ok(v) => {
+                            *parts.version = Some(v);
+                            *parts.status = ToolStatus::Ready;
+                        }
+                        Err(e) => {
+                            *parts.version = None;
+                            *parts.status = ToolStatus::Failed(e.to_string());
+                        }
+                    }
                 }
-                *parts.path = Some(path);
-                match result {
-                    Ok(v) => {
-                        *parts.version = Some(v);
-                        *parts.status = ToolStatus::Ready;
-                    }
-                    Err(e) => {
-                        *parts.version = None;
-                        *parts.status = ToolStatus::Failed(e.to_string());
-                    }
+                // Đã chạy thử từ đây: thành công thì đường dẫn riêng được vào
+                // JobManager qua sync bên dưới, lỗi thì giữ chặn như chưa kiểm tra.
+                match tool {
+                    Tool::Ytdlp => t.ytdlp_custom_unprobed = !probed_ok,
+                    Tool::Ffmpeg => t.ffmpeg_custom_unprobed = !probed_ok,
+                    Tool::Js => return,
                 }
             }
             sync_manager_tools(&tools, &manager);
@@ -4819,7 +4832,9 @@ async fn resolve_targets(
                     // hàng nghìn playlist không giữ entry trong bộ nhớ chờ splice.
                     if let info::Probe::Playlist(list) = &mut probe {
                         let keep = take_entry_budget(&entry_budget, list.entries.len());
-                        dropped = list.entries.len() - keep;
+                        // Cộng phần bị cắt ở nguồn (`--playlist-items`) để
+                        // thông báo cuối đợt vẫn báo đúng số mục bỏ qua.
+                        dropped = list.dropped + (list.entries.len() - keep);
                         list.entries.truncate(keep);
                     }
                     probe

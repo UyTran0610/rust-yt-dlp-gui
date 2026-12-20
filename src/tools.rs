@@ -164,6 +164,9 @@ pub struct ToolState {
     /// Thế hệ dò yt-dlp/ffmpeg: probe cũ về trễ không được đè đường dẫn mới
     /// (exe treo tới timeout 15 giây, người dùng đã sửa đường dẫn trong lúc chờ).
     pub ytdlp_gen: u64,
+    /// Đường dẫn yt-dlp riêng chưa chạy thử lần nào trong phiên này: không
+    /// đẩy vào JobManager, job xếp hàng sẽ chạy nó ở lượt tới (xem sync).
+    pub ytdlp_custom_unprobed: bool,
     /// Kênh của bản yt-dlp quản lý đang cài (để UI lưu vào settings).
     pub ytdlp_channel: Option<UpdateChannel>,
     /// Mốc lần tự kiểm tra yt-dlp thành công gần nhất (để UI lưu vào settings).
@@ -173,6 +176,8 @@ pub struct ToolState {
     pub ffmpeg_status: ToolStatus,
     pub ffmpeg_update: UpdateCheck,
     pub ffmpeg_gen: u64,
+    /// Như `ytdlp_custom_unprobed`, cho ffmpeg riêng chưa kiểm tra.
+    pub ffmpeg_custom_unprobed: bool,
     /// JS runtime đang dùng cho yt-dlp.
     pub js_path: Option<PathBuf>,
     pub js_kind: Option<jsruntime::JsRuntimeKind>,
@@ -189,6 +194,7 @@ impl Default for ToolState {
             ytdlp_status: ToolStatus::Unknown,
             ytdlp_update: UpdateCheck::Idle,
             ytdlp_gen: 0,
+            ytdlp_custom_unprobed: false,
             ytdlp_channel: None,
             ytdlp_last_check_at: 0,
             ffmpeg_path: None,
@@ -196,6 +202,7 @@ impl Default for ToolState {
             ffmpeg_status: ToolStatus::Unknown,
             ffmpeg_update: UpdateCheck::Idle,
             ffmpeg_gen: 0,
+            ffmpeg_custom_unprobed: false,
             js_path: None,
             js_kind: None,
             js_version: None,
@@ -259,6 +266,7 @@ pub fn finish_ytdlp_install(
         match result {
             Ok(version) => {
                 t.ytdlp_path = Some(ytdlp::managed_path());
+                t.ytdlp_custom_unprobed = false;
                 t.ytdlp_channel = Some(channel);
                 t.ytdlp_version = Some(version);
                 t.ytdlp_status = ToolStatus::Ready;
@@ -297,6 +305,7 @@ pub async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobMana
         match result {
             Ok(_) => {
                 t.ffmpeg_path = Some(path);
+                t.ffmpeg_custom_unprobed = false;
                 t.ffmpeg_version = version;
                 t.ffmpeg_status = ToolStatus::Ready;
                 t.ffmpeg_update = UpdateCheck::UpToDate;
@@ -308,15 +317,21 @@ pub async fn run_ffmpeg_install(tools: &Arc<Mutex<ToolState>>, manager: &JobMana
 }
 
 /// Báo đường dẫn công cụ hiện tại cho bộ quản lý tải (giữ nguyên thư mục lưu).
+/// Đường dẫn riêng chưa kiểm tra KHÔNG vào JobManager: job đã xếp hàng đọc
+/// config lúc bắt đầu chạy nên sẽ chạy file đó mà không qua bước kiểm tra.
 pub fn sync_manager_tools(tools: &Arc<Mutex<ToolState>>, manager: &JobManager) {
     // Giữ khoá trong lúc cập nhật để hai tác vụ (yt-dlp, ffmpeg) xong cùng lúc
     // không ghi đè nhau bằng dữ liệu cũ.
     if let Ok(t) = tools.lock() {
-        manager.set_tools(
-            t.ytdlp_path.clone().unwrap_or_else(ytdlp::managed_path),
-            t.ffmpeg_path.clone(),
-        );
-        manager.set_ytdlp_version(t.ytdlp_version.clone());
+        if !t.ytdlp_custom_unprobed {
+            manager.set_ytdlp_path(
+                t.ytdlp_path.clone().unwrap_or_else(ytdlp::managed_path),
+            );
+            manager.set_ytdlp_version(t.ytdlp_version.clone());
+        }
+        if !t.ffmpeg_custom_unprobed {
+            manager.set_ffmpeg_path(t.ffmpeg_path.clone());
+        }
     }
 }
 
@@ -532,6 +547,46 @@ mod tests {
         assert!(!ffmpeg_ready(&s));
         s.ffmpeg_version = Some("7.1".into());
         assert!(ffmpeg_ready(&s));
+    }
+
+    #[test]
+    fn sync_manager_tools_keeps_probed_paths_while_custom_unprobed() {
+        // Đường dẫn riêng chưa được kiểm tra không được vào JobManager:
+        // job đã xếp hàng sẽ chạy bản đó ở lượt tới mà không qua bước kiểm tra.
+        let manager = JobManager::new_current(crate::download::ToolConfig {
+            ytdlp: PathBuf::from("probed-yt-dlp.exe"),
+            ffmpeg: Some(PathBuf::from("probed-ffmpeg.exe")),
+            ytdlp_version: Some("2026.01.01".into()),
+            output_dir: PathBuf::from("."),
+        });
+        let tools = Arc::new(Mutex::new(ToolState {
+            ytdlp_path: Some(PathBuf::from("custom-yt-dlp.exe")),
+            ytdlp_custom_unprobed: true,
+            ffmpeg_path: Some(PathBuf::from("custom-ffmpeg.exe")),
+            ffmpeg_custom_unprobed: true,
+            ..Default::default()
+        }));
+        sync_manager_tools(&tools, &manager);
+        assert_eq!(manager.ytdlp_path(), PathBuf::from("probed-yt-dlp.exe"));
+        assert_eq!(
+            manager.ffmpeg_path(),
+            Some(PathBuf::from("probed-ffmpeg.exe"))
+        );
+        // Kiểm tra xong (probe_custom_tool đặt cờ false + version): đường dẫn
+        // riêng được dùng từ lúc đó.
+        {
+            let mut t = tools.lock().unwrap();
+            t.ytdlp_custom_unprobed = false;
+            t.ytdlp_version = Some("2026.02.02".into());
+            t.ffmpeg_custom_unprobed = false;
+            t.ffmpeg_version = Some("7.1".into());
+        }
+        sync_manager_tools(&tools, &manager);
+        assert_eq!(manager.ytdlp_path(), PathBuf::from("custom-yt-dlp.exe"));
+        assert_eq!(
+            manager.ffmpeg_path(),
+            Some(PathBuf::from("custom-ffmpeg.exe"))
+        );
     }
 
     #[test]

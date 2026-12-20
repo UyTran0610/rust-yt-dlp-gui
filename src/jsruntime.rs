@@ -97,13 +97,8 @@ pub fn managed_deno_path() -> PathBuf {
 /// Thứ tự dò: thư mục `tools` (bản app quản lý) → cạnh file .exe → PATH.
 pub fn find_kind(kind: JsRuntimeKind) -> Option<PathBuf> {
     for name in exe_names(kind) {
-        let managed = paths::tools_dir().join(&name);
-        if managed.is_file() {
-            return Some(managed);
-        }
-        let sidecar = paths::app_data_dir().join(&name);
-        if sidecar.is_file() {
-            return Some(sidecar);
+        if let Some(p) = paths::find_tool_binary(&name) {
+            return Some(p);
         }
     }
     for name in exe_names(kind) {
@@ -258,14 +253,14 @@ pub async fn install_deno(
     .context(lang.strings().deno_build_download_failed)?;
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
-    let ver = match version(&tmp_target, lang).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_target);
-            return Err(e).context(lang.strings().deno_downloaded_unrunnable);
-        }
-    };
-    crate::ytdlp::replace_file(&tmp_target, &target, lang)?;
+    let ver = crate::ytdlp::test_and_replace_tool(
+        tmp_target,
+        &target,
+        lang,
+        lang.strings().deno_downloaded_unrunnable,
+        |p: PathBuf, l: Lang| async move { version(&p, l).await },
+    )
+    .await?;
     // Runtime vừa xuất hiện: bỏ cache dò cũ để lượt tải/probe kế tiếp thấy ngay.
     clear_resolve_cache();
     Ok(ver)

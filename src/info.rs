@@ -84,6 +84,10 @@ pub enum Probe {
 pub struct PlaylistInfo {
     pub title: String,
     pub entries: Vec<PlaylistEntry>,
+    /// Số mục bị cắt ở nguồn (`--playlist-items`): `playlist_count` trừ số
+    /// mục thật sự trả về. 0 khi nguồn không báo tổng. Để nơi gọi báo đúng
+    /// số mục bị bỏ qua thay vì chỉ đếm phần ngân sách của app cắt.
+    pub dropped: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -328,10 +332,12 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> 
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let items = entries.iter().filter_map(parse_entry).collect();
+        let items: Vec<PlaylistEntry> = entries.iter().filter_map(parse_entry).collect();
+        let dropped = playlist_source_dropped(&json, items.len());
         return Ok(Probe::Playlist(PlaylistInfo {
             title,
             entries: items,
+            dropped,
         }));
     }
 
@@ -358,6 +364,15 @@ pub async fn fetch(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> 
             }
         }
     }
+}
+
+/// Số mục playlist bị cắt ở nguồn: tổng `playlist_count` trừ số mục yt-dlp
+/// trả về sau `--playlist-items`. Thiếu tổng thì 0 (không đoán số bị bỏ qua).
+fn playlist_source_dropped(json: &serde_json::Value, returned: usize) -> usize {
+    json.get("playlist_count")
+        .and_then(|v| v.as_u64())
+        .map(|total| total.saturating_sub(returned as u64) as usize)
+        .unwrap_or(0)
 }
 
 fn parse_entry(entry: &serde_json::Value) -> Option<PlaylistEntry> {
@@ -897,5 +912,15 @@ fn main() {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].url, "https://www.youtube.com/watch?v=a");
         assert_eq!(items[1].title, "B");
+    }
+
+    #[test]
+    fn playlist_source_dropped_counts_items_cut_at_source() {
+        // --playlist-items cắt ở yt-dlp: playlist_count cho tổng thật để báo
+        // số mục bị bỏ qua, thay vì chỉ đếm phần ngân sách của app cắt.
+        let json = serde_json::json!({"playlist_count": 5000});
+        assert_eq!(playlist_source_dropped(&json, 500), 4500);
+        assert_eq!(playlist_source_dropped(&json, 5000), 0);
+        assert_eq!(playlist_source_dropped(&serde_json::json!({}), 3), 0);
     }
 }

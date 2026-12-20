@@ -492,12 +492,33 @@ impl JobManager {
         }
     }
 
-    /// Chỉ đổi đường dẫn công cụ, giữ nguyên thư mục lưu.
-    pub fn set_tools(&self, ytdlp: PathBuf, ffmpeg: Option<PathBuf>) {
+    /// Chỉ đổi đường dẫn yt-dlp, giữ nguyên ffmpeg và thư mục lưu. Đường dẫn
+    /// riêng chưa kiểm tra không bao giờ vào đây (xem `sync_manager_tools`):
+    /// job đã xếp hàng đọc config lúc bắt đầu chạy, không phải lúc bấm tải.
+    pub fn set_ytdlp_path(&self, ytdlp: PathBuf) {
         if let Ok(mut cur) = self.config.lock() {
             cur.ytdlp = ytdlp;
+        }
+    }
+
+    /// Chỉ đổi đường dẫn ffmpeg (`None` = chưa có), giữ nguyên yt-dlp/thư mục lưu.
+    pub fn set_ffmpeg_path(&self, ffmpeg: Option<PathBuf>) {
+        if let Ok(mut cur) = self.config.lock() {
             cur.ffmpeg = ffmpeg;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ytdlp_path(&self) -> PathBuf {
+        self.config
+            .lock()
+            .map(|c| c.ytdlp.clone())
+            .unwrap_or_else(|_| crate::ytdlp::managed_path())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ffmpeg_path(&self) -> Option<PathBuf> {
+        self.config.lock().ok().and_then(|c| c.ffmpeg.clone())
     }
 
     pub fn set_ytdlp_version(&self, version: Option<String>) {

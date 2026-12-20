@@ -272,11 +272,14 @@ async fn download_and_install(
     .await
     .with_context(|| lang.ffmpeg_build_download_failed(url))?;
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
-    if let Err(e) = version(&tmp_target, lang).await {
-        let _ = std::fs::remove_file(&tmp_target);
-        return Err(e).context(lang.strings().ffmpeg_downloaded_unrunnable);
-    }
-    crate::ytdlp::replace_file(&tmp_target, &target, lang)?;
+    let _ = crate::ytdlp::test_and_replace_tool(
+        tmp_target,
+        &target,
+        lang,
+        lang.strings().ffmpeg_downloaded_unrunnable,
+        |p: PathBuf, l: Lang| async move { version(&p, l).await },
+    )
+    .await?;
     Ok(())
 }
 

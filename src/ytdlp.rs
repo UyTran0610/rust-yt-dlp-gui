@@ -147,7 +147,9 @@ pub(crate) async fn verify_and_extract_exe(
     // Giải nén đồng bộ (ffmpeg ~114MB) phải chạy ở blocking pool, không chặn worker của tokio.
     let zip_path = zip_path.to_path_buf();
     let exe_name = exe_name.to_string();
-    tokio::task::spawn_blocking(move || extract_exe_sync(&zip_path, &exe_name, lang))
+    tokio::task::spawn_blocking(move || {
+        extract_exe_capped(&zip_path, &exe_name, MAX_EXTRACTED_EXE_BYTES, lang)
+    })
         .await
         .context(lang.strings().extract_stream_cancelled)?
 }
@@ -182,10 +184,6 @@ pub(crate) async fn download_verify_extract(
 /// Trần dung lượng đã giải nén của một exe trong zip công cụ: zip tải về
 /// đã bị chặn theo dung lượng nén, nhưng entry vẫn nở ra không giới hạn.
 const MAX_EXTRACTED_EXE_BYTES: u64 = 512 * 1024 * 1024;
-
-fn extract_exe_sync(zip_path: &Path, exe_name: &str, lang: Lang) -> Result<PathBuf> {
-    extract_exe_capped(zip_path, exe_name, MAX_EXTRACTED_EXE_BYTES, lang)
-}
 
 fn extract_exe_capped(zip_path: &Path, exe_name: &str, max_bytes: u64, lang: Lang) -> Result<PathBuf> {
     use std::io::Read as _;
@@ -614,6 +612,31 @@ pub(crate) fn replace_file(new_path: &Path, target: &Path, lang: Lang) -> Result
     Ok(())
 }
 
+/// Chạy thử file vừa tải/giải nén rồi thay bản đang dùng; chạy thử lỗi thì
+/// xoá file tạm và giữ bản cũ. Dùng chung cho yt-dlp/ffmpeg/Deno — ba luồng
+/// cài cùng một trình tự này, chỉ khác hàm đọc phiên bản và câu chữ lỗi.
+pub(crate) async fn test_and_replace_tool<F, Fut>(
+    tmp_target: PathBuf,
+    target: &Path,
+    lang: Lang,
+    unrunnable_context: &'static str,
+    version_of: F,
+) -> Result<String>
+where
+    F: FnOnce(PathBuf, Lang) -> Fut,
+    Fut: std::future::Future<Output = Result<String>> + Send,
+{
+    let ver = match version_of(tmp_target.clone(), lang).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_target);
+            return Err(e).context(unrunnable_context);
+        }
+    };
+    replace_file(&tmp_target, target, lang)?;
+    Ok(ver)
+}
+
 /// Trả về phiên bản sau khi cập nhật.
 pub async fn install_latest(
     channel: UpdateChannel,
@@ -651,16 +674,10 @@ pub async fn install_latest(
     }
 
     // Chạy thử từ file tạm trước khi thay bản đang dùng.
-    let ver = match version(&tmp, lang).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).context(lang.strings().ytdlp_downloaded_unrunnable);
-        }
-    };
-
-    replace_file(&tmp, &target, lang)?;
-    Ok(ver)
+    test_and_replace_tool(tmp, &target, lang, lang.strings().ytdlp_downloaded_unrunnable, |p: PathBuf, l: Lang| async move {
+        version(&p, l).await
+    })
+    .await
 }
 
 pub fn source_label(path: &Path) -> &'static str {
@@ -867,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_exe_sync_removes_zip_on_bad_archive() {
+    fn extract_exe_capped_removes_zip_on_bad_archive() {
         let dir = std::env::temp_dir().join(format!(
             "rust-yt-dlp-gui-extract-{}",
             std::process::id()
@@ -876,7 +893,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let zip_path = dir.join("ffmpeg-build.zip");
         std::fs::write(&zip_path, b"not a zip").unwrap();
-        assert!(extract_exe_sync(&zip_path, "ffmpeg.exe", Lang::Vi).is_err());
+        assert!(
+            extract_exe_capped(&zip_path, "ffmpeg.exe", MAX_EXTRACTED_EXE_BYTES, Lang::Vi).is_err()
+        );
         assert!(!zip_path.exists(), "zip hỏng phải bị xoá");
         let _ = std::fs::remove_dir_all(&dir);
     }

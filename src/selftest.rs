@@ -135,11 +135,21 @@ async fn run_download(
     let job_id = manager.start(url.to_string(), "selftest".to_string(), FormatMode::Video, None);
     println!("job id        : {job_id}");
 
+    // yt-dlp treo mạng (không byte nào chảy, ống stdout vẫn mở) khiến vòng
+    // đọc tiến trình chờ vô hạn: CLI không có nút Huỷ như GUI nên phải tự
+    // chốt hạn không tiến triển để lệnh kiểm tra kết thúc được.
+    let mut last_sig: Option<(JobStatus, u64, u64)> = None;
+    let mut last_change = std::time::Instant::now();
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let Some(job) = manager.find(&job_id) else {
             anyhow::bail!("job không còn tồn tại");
         };
+        let sig = (job.status, job.downloaded, job.total);
+        if last_sig != Some(sig) {
+            last_sig = Some(sig);
+            last_change = std::time::Instant::now();
+        }
         println!(
             "  {:<12} {:>6}%  {:>10} bytes  {}",
             job.status.label(Lang::Vi),
@@ -168,6 +178,9 @@ async fn run_download(
             }
             JobStatus::Cancelled => anyhow::bail!("đã bị hủy"),
             _ => {}
+        }
+        if last_change.elapsed() > std::time::Duration::from_secs(300) {
+            anyhow::bail!("tải đứng quá lâu không tiến triển (300 giây), yt-dlp có thể đã treo");
         }
     }
 
