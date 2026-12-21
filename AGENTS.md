@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` and `ffmpeg`. Core modules stay UI-free for CLI sharing and planned Android reuse. User-facing text is bilingual (Vietnamese/English; most static strings centralized in `src/i18n.rs`, enum/status labels next to their types); comments and `README.md` are **Vietnamese** (`README.EN.md` is the English translation).
+Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` and `ffmpeg`. Core modules stay UI-free for CLI sharing and planned Android reuse. User-facing text is bilingual (Vietnamese/English; most static strings centralized in `src/i18n.rs`, enum/status labels next to their types); comments are **Vietnamese**; `README.md` is English (`README.VI.md` is the Vietnamese translation).
 
 ## Project Map
 
