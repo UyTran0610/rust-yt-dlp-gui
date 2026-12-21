@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use crate::download::FormatMode;
-use crate::i18n::Lang;
+use crate::i18n::{Lang, plural_s};
 use crate::settings::{AudioFormat, PlaylistMode};
 
 /// Các tiền tố tìm kiếm mà yt-dlp hiểu (không phải URL).
@@ -202,9 +202,10 @@ pub fn should_offer_playlist(url: &str, mode: PlaylistMode) -> bool {
 
 /// Nhãn nút tải hàng loạt theo chế độ đang chọn.
 pub fn batch_download_label(mode: FormatMode, audio: AudioFormat, count: usize, lang: Lang) -> String {
+    let s = plural_s(&count.to_string());
     match (mode, lang) {
         (FormatMode::Video, Lang::Vi) => format!("⬇  Tải {count} video đã chọn"),
-        (FormatMode::Video, Lang::En) => format!("⬇  Download {count} selected videos"),
+        (FormatMode::Video, Lang::En) => format!("⬇  Download {count} selected video{s}"),
         (FormatMode::Audio, Lang::Vi) => format!(
             "⬇  Tải âm thanh {} ({count} mục đã chọn)",
             audio.short_label(lang)
@@ -408,6 +409,10 @@ mod tests {
         assert_eq!(
             batch_download_label(FormatMode::Audio, AudioFormat::Mp3, 5, Lang::En),
             "⬇  Download audio MP3 (5 selected)"
+        );
+        assert_eq!(
+            batch_download_label(FormatMode::Video, AudioFormat::Mp3, 1, Lang::En),
+            "⬇  Download 1 selected video"
         );
     }
 

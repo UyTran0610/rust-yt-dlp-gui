@@ -22,6 +22,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item 'target\release\rust-yt-dlp-gui.exe' $stage
 Copy-Item 'target\release\ytdlp-check.exe' $stage
 Copy-Item 'README.md' $stage
+Copy-Item 'README.EN.md' $stage
 Copy-Item 'LICENSE' $stage
 
 # Thư mục tools/ nằm cạnh file .exe — app tải yt-dlp.exe và ffmpeg.exe vào đây.

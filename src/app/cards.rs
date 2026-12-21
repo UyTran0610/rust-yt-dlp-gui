@@ -265,7 +265,7 @@ impl App {
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut self.range_input)
                             .desired_width(96.0)
-                            .hint_text(example_hint("2-5", pal)),
+                            .hint_text(example_hint("2-5", pal, lang)),
                     );
                     let entered =
                         field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

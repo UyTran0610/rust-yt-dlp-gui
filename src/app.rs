@@ -4333,9 +4333,9 @@ fn segmented_toggle(
     changed
 }
 
-/// Chữ gợi ý (placeholder) mờ, có "VD:" ở đầu để không nhầm với giá trị đã điền.
-fn example_hint(example: &str, pal: &Palette) -> RichText {
-    RichText::new(format!("VD: {example}")).color(pal.placeholder)
+/// Chữ gợi ý (placeholder) mờ, có tiền tố ví dụ theo ngôn ngữ UI để không nhầm với giá trị đã điền.
+fn example_hint(example: &str, pal: &Palette, lang: Lang) -> RichText {
+    RichText::new(format!("{}{example}", lang.strings().example_prefix)).color(pal.placeholder)
 }
 
 /// ComboBox chọn một giá trị enum. Trả về giá trị mới nếu người dùng chọn.
@@ -4398,11 +4398,11 @@ fn checkbox(
 ///
 /// Trả về `Response` để người gọi tự quyết định khi nào áp dụng (ví dụ chỉ
 /// dò lại công cụ khi người dùng rời ô nhập, tránh chạy lại mỗi ký tự).
-fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str, pal: &Palette) -> egui::Response {
+fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str, pal: &Palette, lang: Lang) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
             .desired_width(f32::INFINITY)
-            .hint_text(example_hint(hint, pal)),
+            .hint_text(example_hint(hint, pal, lang)),
     )
 }
 
@@ -4457,9 +4457,10 @@ fn opt_text_field(
     value: &mut Option<String>,
     hint: &str,
     pal: &Palette,
+    lang: Lang,
 ) -> egui::Response {
     let mut text = value.clone().unwrap_or_default();
-    let resp = text_field(ui, &mut text, hint, pal);
+    let resp = text_field(ui, &mut text, hint, pal, lang);
     if resp.changed() {
         *value = Some(text);
     }
@@ -4500,7 +4501,7 @@ fn path_field(
             }
         }
     }
-    let resp = text_field(ui, &mut text, hint, pal);
+    let resp = text_field(ui, &mut text, hint, pal, lang);
     edit.changed |= resp.changed();
     edit.committed |= resp.lost_focus();
     if ui.add(pill_button(lang.strings().choose_file)).clicked() {

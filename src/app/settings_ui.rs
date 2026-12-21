@@ -348,7 +348,7 @@ impl App {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut template)
                     .desired_width(f32::INFINITY)
-                    .hint_text(example_hint(crate::download::DEFAULT_FILENAME_TEMPLATE, pal)),
+                    .hint_text(example_hint(crate::download::DEFAULT_FILENAME_TEMPLATE, pal, lang)),
             );
             if resp.changed() {
                 self.settings.filename_template = Some(template);
@@ -435,7 +435,7 @@ impl App {
 
             setting_label(ui, s.video_filters_label, pal);
             d.changed |=
-                opt_text_field(ui, &mut self.settings.match_filters, "!is_live", pal).lost_focus();
+                opt_text_field(ui, &mut self.settings.match_filters, "!is_live", pal, lang).lost_focus();
             setting_hint(ui, s.video_filters_hint, pal);
 
             setting_label(ui, "Livestream", pal);
@@ -460,7 +460,8 @@ impl App {
     /// Nhóm 3 — Phụ đề và thông tin nhúng vào file. Tuỳ chọn phụ đề chi tiết
     /// chỉ hiện khi đã bật nhúng hoặc lưu phụ đề.
     fn settings_subtitles(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
-        let s = self.settings.language.strings();
+        let lang = self.settings.language;
+        let s = lang.strings();
         settings_section(ui, s.subs_section, pal.fg, false, None, |ui| {
             d.changed |= checkbox(
                 ui,
@@ -488,12 +489,12 @@ impl App {
 
                 setting_label(ui, s.subtitle_langs_label, pal);
                 d.changed |=
-                    opt_text_field(ui, &mut self.settings.subtitle_langs, "vi,en.*", pal).lost_focus();
+                    opt_text_field(ui, &mut self.settings.subtitle_langs, "vi,en.*", pal, lang).lost_focus();
                 setting_hint(ui, s.subtitle_langs_hint, pal);
 
                 setting_label(ui, s.convert_subs_label, pal);
                 d.changed |=
-                    opt_text_field(ui, &mut self.settings.convert_subs, "srt", pal).lost_focus();
+                    opt_text_field(ui, &mut self.settings.convert_subs, "srt", pal, lang).lost_focus();
                 setting_hint(ui, s.convert_subs_hint, pal);
             }
 
@@ -541,6 +542,7 @@ impl App {
                     &mut self.settings.sponsorblock_categories,
                     "sponsor,intro,outro",
                     pal,
+                    lang,
                 )
                 .lost_focus();
                 setting_hint(ui, s.sponsorblock_cats_hint, pal);
@@ -548,7 +550,7 @@ impl App {
 
             setting_label(ui, s.download_section_label, pal);
             d.changed |=
-                opt_text_field(ui, &mut self.settings.download_sections, "*01:20-03:45", pal)
+                opt_text_field(ui, &mut self.settings.download_sections, "*01:20-03:45", pal, lang)
                     .lost_focus();
             setting_hint(ui, s.download_section_hint, pal);
 
@@ -594,7 +596,10 @@ impl App {
                 ui,
                 &mut self.settings.cookies_file,
                 "cookies_file",
-                r"C:\Users\ten\cookies.txt",
+                match lang {
+                    crate::i18n::Lang::Vi => r"C:\Users\ten\cookies.txt",
+                    crate::i18n::Lang::En => r"C:\Users\name\cookies.txt",
+                },
                 "cookies.txt",
                 &["txt"],
                 pal,
@@ -608,13 +613,13 @@ impl App {
 
             setting_label(ui, "Proxy", pal);
             d.changed |=
-                opt_text_field(ui, &mut self.settings.proxy, "socks5://127.0.0.1:1080", pal)
+                opt_text_field(ui, &mut self.settings.proxy, "socks5://127.0.0.1:1080", pal, lang)
                     .lost_focus();
             setting_hint(ui, s.proxy_hint, pal);
 
             setting_label(ui, s.rate_limit_label, pal);
             d.changed |=
-                opt_text_field(ui, &mut self.settings.rate_limit, "2M", pal).lost_focus();
+                opt_text_field(ui, &mut self.settings.rate_limit, "2M", pal, lang).lost_focus();
             setting_hint(ui, s.rate_limit_hint, pal);
 
             setting_label(ui, s.concurrent_fragments_label, pal);

@@ -60,7 +60,7 @@ Trong gói zip có:
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | Ứng dụng chính |
 | `ytdlp-check.exe` | Công cụ kiểm tra chạy bằng dòng lệnh (người dùng thông thường không cần dùng) |
-| `README.md`, `LICENSE` | Hướng dẫn và giấy phép |
+| `README.md`, `README.EN.md`, `LICENSE` | Hướng dẫn (tiếng Việt, tiếng Anh) và giấy phép |
 
 ## Cách sử dụng
 
@@ -81,7 +81,7 @@ không còn đang tải.
 ### Thao tác với ô nhập link
 
 - Dùng các nút **Dán link**, **Xoá hết**, **Nhập file .txt**, hoặc bấm chuột phải để dán, chép, cắt, chọn tất cả
-  và xóa hết.
+  và xoá hết.
 - Phím tắt: `Ctrl+V` (dán), `Ctrl+C` (chép), `Ctrl+X` (cắt), `Ctrl+A` (chọn tất cả).
 - `Ctrl+Enter` để lấy thông tin thủ công.
 
@@ -241,7 +241,7 @@ sang máy khác và dùng ngay.
 | Tên | Nội dung |
 | --- | --- |
 | `tools\` | yt-dlp, ffmpeg và Deno do ứng dụng tải về |
-| `tmp\` | File đang tải dở, tự xóa sau khi chuyển sang thư mục lưu. File chuyển thất bại được giữ ở `tmp\recovered\` |
+| `tmp\` | File đang tải dở, tự xoá sau khi chuyển sang thư mục lưu. File chuyển thất bại được giữ ở `tmp\recovered\` |
 | `download-archive.txt` | Danh sách video đã tải (khi bật "Bỏ qua video đã tải trước đây") |
 | `settings.json` | Các tùy chọn của bạn |
 | `history.json` | Danh sách file đã tải, hiển thị trong bảng **Đã tải** |
@@ -363,8 +363,9 @@ src/
   paths.rs      thư mục dữ liệu, tên file an toàn, mở trình quản lý file
   proc.rs       chạy tiến trình con không bật cửa sổ console trên Windows
   settings.rs   lưu và đọc cấu hình người dùng (settings.json)
-  i18n.rs       ngôn ngữ giao diện (tiếng Việt/tiếng Anh): mọi chuỗi hiển thị tập trung ở đây, mỗi chuỗi phải có đủ
-                cả hai ngôn ngữ (không phụ thuộc giao diện)
+  i18n.rs       ngôn ngữ giao diện (tiếng Việt/tiếng Anh): phần lớn chuỗi tĩnh tập trung ở đây (hằng VI/EN);
+                nhãn enum/trạng thái nằm cạnh type trong settings.rs, download.rs, tools.rs, urls.rs,
+                history.rs, info.rs — mọi chuỗi hiển thị phải có đủ cả hai ngôn ngữ (không phụ thuộc giao diện)
   selftest.rs   logic tự kiểm tra phần lõi (metadata, tải thử) không cần giao diện, dùng cho công cụ dòng lệnh
   history.rs    danh sách file đã tải xong (history.json), hiển thị ở panel bên trái
   tools.rs      trạng thái, cài đặt và cập nhật yt-dlp/ffmpeg/JS runtime, không phụ thuộc giao diện, dùng chung GUI/CLI

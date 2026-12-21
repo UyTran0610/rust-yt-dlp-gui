@@ -157,8 +157,8 @@ impl Lang {
 
     pub fn downloaded_too_big(self, total: impl Display, max: impl Display) -> String {
         match self {
-            Lang::Vi => format!("File tải về quá lớn ({total} byte, giới hạn {max})"),
-            Lang::En => format!("Downloaded file is too large ({total} bytes, limit {max})"),
+            Lang::Vi => format!("File tải về quá lớn ({total} byte, giới hạn {max} byte)"),
+            Lang::En => format!("Downloaded file is too large ({total} bytes, limit {max} bytes)"),
         }
     }
 
@@ -269,8 +269,8 @@ impl Lang {
 
     pub fn download_dir_create_failed(self, e: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Không tạo được thư mục tải về: {e}"),
-            Lang::En => format!("Couldn't create the download folder: {e}"),
+            Lang::Vi => format!("Không tạo được thư mục lưu: {e}"),
+            Lang::En => format!("Couldn't create the save folder: {e}"),
         }
     }
 
@@ -482,10 +482,12 @@ impl Lang {
 
     pub fn fetched_mixed(self, ok: impl Display, failed: impl Display, note: impl Display) -> String {
         let ok = ok.to_string();
+        let failed = failed.to_string();
         let s = plural_s(&ok);
+        let sf = plural_s(&failed);
         match self {
             Lang::Vi => format!("Đã lấy thông tin {ok} video, {failed} video lỗi{note}"),
-            Lang::En => format!("Fetched info for {ok} video{s}, {failed} failed{note}"),
+            Lang::En => format!("Fetched info for {ok} video{s}, {failed} video{sf} failed{note}"),
         }
     }
 
@@ -539,9 +541,11 @@ impl Lang {
     }
 
     pub fn ffmpeg_queue_suffix(self, waiting: impl Display) -> String {
+        let waiting = waiting.to_string();
+        let s = plural_s(&waiting);
         match self {
             Lang::Vi => format!(" {waiting} mục sẽ tự tải khi cài xong."),
-            Lang::En => format!(" {waiting} item(s) will download automatically once installed."),
+            Lang::En => format!(" {waiting} item{s} will download automatically once installed."),
         }
     }
 
@@ -628,7 +632,7 @@ impl Lang {
 }
 
 // Tiếng Anh cần số ít/số nhiều; số đến dưới dạng Display nên so theo chuỗi.
-fn plural_s(n: &str) -> &'static str {
+pub(crate) fn plural_s(n: &str) -> &'static str {
     if n == "1" { "" } else { "s" }
 }
 
@@ -856,6 +860,7 @@ pub struct Strings {
     pub deno_downloaded_unrunnable: &'static str,
     pub deno_asset_not_found: &'static str,
     pub app_already_running_notice: &'static str,
+    pub example_prefix: &'static str,
 }
 
 const VI: Strings = Strings {
@@ -1049,12 +1054,12 @@ const VI: Strings = Strings {
     save_file_temp_replace_failed: "Không lưu được file: không thay được file tạm vào đích",
     dest_same_as_source: "File đích trùng với file nguồn",
     probe_queue_timeout: "Quá 120 giây chờ tới lượt lấy thông tin. Hãy thử lại sau",
-    probe_slot_failed: "Không dành được ô chạy tiến trình",
+    probe_slot_failed: "Không lấy được lượt lấy thông tin. Hãy thử lại sau",
     ytdlp_no_response_120: "yt-dlp không phản hồi trong 120 giây",
     ytdlp_bad_json: "Không đọc được dữ liệu JSON từ yt-dlp",
     playlist_single_failed: "URL này là playlist, không tải được video đơn",
     downloaded_sha_mismatch: "File vừa tải không khớp SHA-256",
-    extract_stream_cancelled: "Luồng giải nén bị huỷ",
+    extract_stream_cancelled: "Luồng giải nén bị hủy",
     invalid_zip: "File tải về không phải zip hợp lệ",
     ytdlp_no_version: "yt-dlp không trả về phiên bản",
     github_unreachable: "Không kết nối được GitHub",
@@ -1081,6 +1086,7 @@ const VI: Strings = Strings {
     deno_downloaded_unrunnable: "File Deno vừa tải không chạy được",
     deno_asset_not_found: "Không tìm thấy asset Deno trong release",
     app_already_running_notice: "Ứng dụng có vẻ đang chạy (hoặc thư mục tạm không dùng được). Hãy dùng cửa sổ đang mở thay vì mở thêm bản nữa.",
+    example_prefix: "VD: ",
 };
 
 const EN: Strings = Strings {
@@ -1221,7 +1227,7 @@ const EN: Strings = Strings {
     reduce_motion_hint: "Disables slide/fade animations and the loading spinner. The UI switches instantly.",
     show_hide_downloaded: "Show/hide downloaded files",
     app_title: "Download video & audio",
-    app_subtitle: "Supports 1000+ sources",
+    app_subtitle: "Supports 1,000+ sources",
     ytdlp_missing_label: "yt-dlp: not installed",
     settings_button: "⚙  Settings",
     url_placeholder: "Paste URLs or search keywords (ytsearch5:…). One per line",
@@ -1274,7 +1280,7 @@ const EN: Strings = Strings {
     save_file_temp_replace_failed: "Couldn't save the file: couldn't replace the destination with the temp file",
     dest_same_as_source: "Destination is the same as the source file",
     probe_queue_timeout: "Timed out after 120s waiting to fetch info. Try again later",
-    probe_slot_failed: "Couldn't get a process slot",
+    probe_slot_failed: "Couldn't start fetching info. Try again later",
     ytdlp_no_response_120: "yt-dlp didn't respond within 120 seconds",
     ytdlp_bad_json: "Couldn't read yt-dlp's JSON data",
     playlist_single_failed: "This URL is a playlist; can't download a single video",
@@ -1306,6 +1312,7 @@ const EN: Strings = Strings {
     deno_downloaded_unrunnable: "Downloaded Deno doesn't run",
     deno_asset_not_found: "Deno asset not found in the release",
     app_already_running_notice: "The app appears to be already running (or the temp folder is unusable). Use the open window instead of opening another copy.",
+    example_prefix: "E.g.: ",
 };
 
 #[cfg(test)]
@@ -1329,6 +1336,8 @@ mod tests {
         assert_eq!(Lang::Vi.code(), "VI");
         assert_eq!(Lang::En.strings().switch_language, "Switch to Vietnamese");
         assert_eq!(Lang::Vi.strings().switch_language, "Chuyển sang tiếng Anh");
+        assert_eq!(Lang::En.strings().example_prefix, "E.g.: ");
+        assert_eq!(Lang::Vi.strings().example_prefix, "VD: ");
     }
 
     #[test]
@@ -1341,5 +1350,9 @@ mod tests {
         assert_eq!(Lang::En.imported_urls(1), "Imported 1 URL from the file");
         assert_eq!(Lang::En.imported_urls(2), "Imported 2 URLs from the file");
         assert_eq!(Lang::Vi.list_status(10, 2, 8, None), "10 trong danh sách · 2 đang tải · 8 chờ");
+        assert_eq!(Lang::En.ffmpeg_queue_suffix(1), " 1 item will download automatically once installed.");
+        assert_eq!(Lang::En.ffmpeg_queue_suffix(2), " 2 items will download automatically once installed.");
+        assert_eq!(Lang::En.fetched_mixed(1, 1, ""), "Fetched info for 1 video, 1 video failed");
+        assert_eq!(Lang::En.fetched_mixed(2, 3, ""), "Fetched info for 2 videos, 3 videos failed");
     }
 }

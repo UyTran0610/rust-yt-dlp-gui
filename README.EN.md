@@ -60,7 +60,7 @@ The zip contains:
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | The main app |
 | `ytdlp-check.exe` | Command-line check tool (regular users do not need it) |
-| `README.md`, `LICENSE` | Guide and license |
+| `README.md`, `README.EN.md`, `LICENSE` | Guide (Vietnamese and English) and license |
 
 ## How to use
 
@@ -373,8 +373,9 @@ src/
   paths.rs      data folders, safe file names, opening the file manager
   proc.rs       runs child processes without opening a console window on Windows
   settings.rs   saves and loads user settings (settings.json)
-  i18n.rs       interface language (Vietnamese/English): all display strings live here, and every string must
-                exist in both languages (UI-free)
+  i18n.rs       interface language (Vietnamese/English): most static strings live here (VI/EN consts);
+                enum/status labels sit next to their types in settings.rs, download.rs, tools.rs, urls.rs,
+                history.rs, info.rs — every display string must exist in both languages (UI-free)
   selftest.rs   headless self-test logic for the core (metadata, trial download), used by the command-line tool
   history.rs    list of finished downloads (history.json), shown in the left panel
   tools.rs      UI-free status, install and update logic for yt-dlp/ffmpeg/JS runtime, shared by GUI and CLI

@@ -40,6 +40,7 @@ Section "Cài đặt" SecMain
   SetOutPath "$INSTDIR"
   File "..\target\release\${APP_EXE}"
   File "..\README.md"
+  File "..\README.EN.md"
   File "..\LICENSE"
 
   CreateDirectory "$SMPROGRAMS\Rust yt-dlp GUI"
@@ -78,6 +79,7 @@ Section "Gỡ cài đặt" SecUninstall
 exeDeleted:
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\README.md"
+  Delete "$INSTDIR\README.EN.md"
   Delete "$INSTDIR\LICENSE"
   ; Dữ liệu portable nằm cạnh file .exe: tools (yt-dlp/ffmpeg), tmp, settings.json.
   RMDir /r "$INSTDIR\tools"
