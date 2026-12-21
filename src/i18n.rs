@@ -305,7 +305,7 @@ impl Lang {
     pub fn download_audio_button(self, audio: impl Display) -> String {
         match self {
             Lang::Vi => format!("⬇  Tải âm thanh {audio}"),
-            Lang::En => format!("⬇  Download audio {audio}"),
+            Lang::En => format!("⬇  Download {audio} audio"),
         }
     }
 
@@ -366,9 +366,11 @@ impl Lang {
     }
 
     pub fn fragments_count(self, n: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!("{n} mảnh"),
-            Lang::En => format!("{n} fragments"),
+            Lang::En => format!("{n} fragment{s}"),
         }
     }
 
@@ -443,37 +445,47 @@ impl Lang {
     }
 
     pub fn imported_urls(self, n: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!("Đã nhập {n} URL từ file"),
-            Lang::En => format!("Imported {n} URLs from the file"),
+            Lang::En => format!("Imported {n} URL{s} from the file"),
         }
     }
 
     pub fn skipped_urls_note(self, n: impl Display, limit: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!(", bỏ qua {n} URL vượt giới hạn {limit}"),
-            Lang::En => format!(", skipped {n} URLs over the {limit} limit"),
+            Lang::En => format!(", skipped {n} URL{s} over the {limit} limit"),
         }
     }
 
     pub fn skipped_videos_note(self, n: impl Display, limit: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!(", bỏ qua {n} video vượt giới hạn {limit} thẻ mỗi đợt"),
-            Lang::En => format!(", skipped {n} videos over the {limit} cards-per-batch limit"),
+            Lang::En => format!(", skipped {n} video{s} over the limit of {limit} cards per batch"),
         }
     }
 
     pub fn fetched_ok(self, ok: impl Display, note: impl Display) -> String {
+        let ok = ok.to_string();
+        let s = plural_s(&ok);
         match self {
             Lang::Vi => format!("Đã lấy thông tin {ok} video{note}"),
-            Lang::En => format!("Fetched info for {ok} videos{note}"),
+            Lang::En => format!("Fetched info for {ok} video{s}{note}"),
         }
     }
 
     pub fn fetched_mixed(self, ok: impl Display, failed: impl Display, note: impl Display) -> String {
+        let ok = ok.to_string();
+        let s = plural_s(&ok);
         match self {
             Lang::Vi => format!("Đã lấy thông tin {ok} video, {failed} video lỗi{note}"),
-            Lang::En => format!("Fetched info for {ok} videos, {failed} failed{note}"),
+            Lang::En => format!("Fetched info for {ok} video{s}, {failed} failed{note}"),
         }
     }
 
@@ -485,9 +497,11 @@ impl Lang {
     }
 
     pub fn refresh_formats_failed(self, n: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!("Không làm mới được định dạng cho {n} thẻ theo codec mới"),
-            Lang::En => format!("Couldn't refresh formats for {n} cards with the new codec"),
+            Lang::En => format!("Couldn't refresh formats for {n} card{s} with the new codec"),
         }
     }
 
@@ -501,7 +515,7 @@ impl Lang {
     pub fn list_status(self, total: impl Display, active: impl Display, waiting: impl Display, failed: Option<usize>) -> String {
         let failed_part = match (self, failed) {
             (Lang::Vi, Some(n)) => format!(" · {n} lỗi"),
-            (Lang::En, Some(n)) => format!(" · {n} errors"),
+            (Lang::En, Some(n)) => format!(" · {n} error{}", plural_s(&n.to_string())),
             (_, None) => String::new(),
         };
         match self {
@@ -513,7 +527,7 @@ impl Lang {
     pub fn save_location(self, path: impl Display) -> String {
         match self {
             Lang::Vi => format!("Lưu tại: {path}"),
-            Lang::En => format!("Saved to: {path}"),
+            Lang::En => format!("Save folder: {path}"),
         }
     }
 
@@ -541,7 +555,7 @@ impl Lang {
     pub fn ffmpeg_banner_size(self, mb: impl Display, queued: impl Display) -> String {
         match self {
             Lang::Vi => format!("Bộ ghép hình và tiếng, khoảng {mb} MB, chỉ cài một lần.{queued}"),
-            Lang::En => format!("Video/audio muxer, about {mb} MB, only installed once.{queued}"),
+            Lang::En => format!("Video/audio muxer, about {mb} MB, one-time install.{queued}"),
         }
     }
 
@@ -553,16 +567,20 @@ impl Lang {
     }
 
     pub fn delete_history_confirm(self, n: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!("Xoá {n} mục khỏi danh sách Đã tải? File trên máy vẫn được giữ."),
-            Lang::En => format!("Delete {n} items from Downloaded? Files on disk are kept."),
+            Lang::En => format!("Remove {n} item{s} from Downloaded? Files on disk are kept."),
         }
     }
 
     pub fn delete_list_confirm(self, n: impl Display) -> String {
+        let n = n.to_string();
+        let s = plural_s(&n);
         match self {
             Lang::Vi => format!("Xoá {n} thẻ khỏi danh sách? Thẻ đang tải vẫn được giữ."),
-            Lang::En => format!("Remove {n} cards from the list? Downloading cards are kept."),
+            Lang::En => format!("Remove {n} card{s} from the list? Cards still downloading are kept."),
         }
     }
 
@@ -590,7 +608,7 @@ impl Lang {
     pub fn list_too_many_videos(self, limit: impl Display) -> String {
         match self {
             Lang::Vi => format!("Danh sách vượt giới hạn {limit} video mỗi đợt"),
-            Lang::En => format!("The list exceeds the {limit} videos-per-batch limit"),
+            Lang::En => format!("The list exceeds the limit of {limit} videos per batch"),
         }
     }
 
@@ -607,6 +625,11 @@ impl Lang {
             Lang::En => format!("This batch only fetches info for the first {limit} videos. Narrow the list, then fetch the rest again"),
         }
     }
+}
+
+// Tiếng Anh cần số ít/số nhiều; số đến dưới dạng Display nên so theo chuỗi.
+fn plural_s(n: &str) -> &'static str {
+    if n == "1" { "" } else { "s" }
 }
 
 /// Chuỗi tĩnh (không tham số) cho một ngôn ngữ.
@@ -836,7 +859,7 @@ pub struct Strings {
 }
 
 const VI: Strings = Strings {
-    switch_language: "Chuyển sang Tiếng Anh",
+    switch_language: "Chuyển sang tiếng Anh",
     fetching_wait_retry: "Đang lấy thông tin. Đợi đợt này xong rồi thử lại",
     fetching_wait_continue: "Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp",
     select_all: "Chọn tất cả",
@@ -1075,7 +1098,7 @@ const EN: Strings = Strings {
     no_videos_waiting: "No videos waiting to download",
     step1_paste: "Paste a video or playlist link into the box above",
     step2_format: "Choose MP4 (video) or audio, then click “Get info”",
-    step3_download: "Click “Download”. Finished files are saved under “Downloaded”",
+    step3_download: "Click “Download”. Finished files appear under “Downloaded”",
     supported_sites: "Supports: YouTube · TikTok · Instagram · Facebook · X · SoundCloud",
     fetching_info: "Fetching info…",
     fetch_video_failed: "Couldn't fetch the video",
@@ -1085,7 +1108,7 @@ const EN: Strings = Strings {
     playlist_single_note: "This link is in a playlist; fetching 1 video.",
     fetch_whole_playlist: "Fetch whole playlist",
     only_this_video: "Only this video",
-    wait_ffmpeg_autodownload: "Waiting for ffmpeg, then downloads automatically",
+    wait_ffmpeg_autodownload: "Will download automatically once ffmpeg is ready",
     cancel: "Cancel",
     download_video_mp4: "⬇  Download MP4 video",
     download_video_short: "Download video",
@@ -1136,12 +1159,12 @@ const EN: Strings = Strings {
     filename_template_label: "Filename template",
     filename_template_hint: "Leave empty for the default template. You can use %(title)s, %(uploader)s, %(id)s; keep .%(ext)s at the end.",
     video_codec_hint: "Choose \"Compatibility first\" if videos won't play on a TV or old phone. Trade-off: YouTube usually only has H.264 up to 1080p.",
-    download_section_hint: "A leading * means “from this timestamp”. It applies to every video downloaded afterwards, so remember to clear it. Empty = whole video. Needs ffmpeg.",
+    download_section_hint: "A leading * means the value is a time range. It applies to every video downloaded afterwards, so remember to clear it. Empty = whole video. Needs ffmpeg.",
     cookies_file_hint: "If Chrome/Edge report a locked cookie database, use this file. When set, the app uses the file and ignores the browser.",
-    proxy_hint: "Fill only when your network needs a proxy. Leave empty if unsure. A password in the proxy is stored as plain text in settings.json — don't share this folder.",
+    proxy_hint: "Fill in only if your network needs a proxy. Leave empty if unsure. A password in the proxy is stored as plain text in settings.json — don't share this folder.",
     rate_limit_hint: "Example: 2M = 2 MB/s, 500K = 500 KB/s. A bare number is read as MB/s. Empty = unlimited.",
     concurrent_fragments_hint: "Speeds up fragmented downloads; this is not the number of videos at once. Leave on Default on slow networks.",
-    tools_intro_hint: "yt-dlp downloads video, ffmpeg merges video/audio and converts audio, the runtime gives YouTube all its formats.",
+    tools_intro_hint: "yt-dlp downloads video, ffmpeg merges video/audio and converts audio, the runtime makes all YouTube formats available.",
     video_priority_label: "Priority when downloading video (MP4)",
     audio_format_label: "Audio format",
     audio_button_hint: "Used when you pick the audio button (next to MP4) on the main screen.",
@@ -1149,9 +1172,9 @@ const EN: Strings = Strings {
     playlist_link_label: "When the link is a playlist or channel",
     playlist_auto_hint: "Auto: a video link downloads one video; a playlist/channel link downloads the whole list.",
     skip_downloaded_label: "Skip previously downloaded videos",
-    skip_downloaded_hint: "Use when re-downloading a playlist/channel to fetch only new videos. Removing an item from \"Downloaded\" does not clear this memory.",
+    skip_downloaded_hint: "Use when re-downloading a playlist/channel to fetch only new videos. Removing an item from \"Downloaded\" does not clear this record.",
     video_filters_label: "Video filters",
-    video_filters_hint: "yt-dlp syntax: !is_live = skip live streams; duration > 60 = only videos over 1 minute. Leave empty if unsure.",
+    video_filters_hint: "yt-dlp syntax: !is_live = skip livestreams; duration > 60 = only videos over 1 minute. Leave empty if unsure.",
     live_from_start: "Download livestreams from the start",
     wait_for_video_label: "Wait if the livestream/premiere hasn't started",
     live_from_start_hint: "Downloading from the start only works on some sites, e.g. YouTube, Twitch.",
@@ -1159,11 +1182,11 @@ const EN: Strings = Strings {
     embed_subs: "Embed subtitles in the video (needs ffmpeg)",
     subs_separate: "Save subtitles as a separate file",
     auto_subs: "Also fetch YouTube auto-generated subtitles",
-    subtitle_langs_label: "Subtitle language",
+    subtitle_langs_label: "Subtitle languages",
     subtitle_langs_hint: "Leave empty to fetch Vietnamese and English.",
     convert_subs_label: "Convert subtitles to format",
     convert_subs_hint: "Empty = keep the original format. Converting needs ffmpeg.",
-    side_info_label: "Side info",
+    side_info_label: "Embedded info",
     embed_thumbnail: "Embed cover art in the file (needs ffmpeg)",
     embed_metadata: "Embed info (title, artist, album…) in the file (needs ffmpeg)",
     clip_section: "Clipping & chapters",
@@ -1183,7 +1206,7 @@ const EN: Strings = Strings {
     fragments_default: "Default (1 fragment)",
     tools_section: "Tools & updates",
     ytdlp_channel_label: "yt-dlp update channel",
-    ytdlp_channel_hint: "Change only if YouTube downloads fail. Nightly updates daily.",
+    ytdlp_channel_hint: "Change only if YouTube downloads fail. Nightly builds come out daily.",
     custom_ytdlp_path_label: "Custom yt-dlp path",
     empty_auto_hint: "Empty = auto-detect.",
     custom_ffmpeg_path_label: "Custom ffmpeg path",
@@ -1221,12 +1244,12 @@ const EN: Strings = Strings {
     paste_link: "Paste link",
     import_txt_file: "Import .txt file",
     clear_all_x: "✕  Clear all",
-    file_txt_label: "File .txt",
+    file_txt_label: ".txt file",
     paste_hover: "Paste from clipboard and fetch info automatically",
     import_hover: "Add links from a .txt file (one per line)",
     input_clear_hover: "Clear the whole input box",
     choose_file: "Choose file…",
-    delete_history_title: "Delete download history",
+    delete_history_title: "Clear download history",
     delete: "Delete",
     url_list_filter: "URL list",
     history_save_failed_plain: "Couldn't save the downloaded list",
@@ -1239,7 +1262,7 @@ const EN: Strings = Strings {
     ytdlp_not_ready_install: "yt-dlp isn't ready. Open Settings and click \"Download yt-dlp\"",
     custom_ytdlp_unchecked: "The custom yt-dlp path hasn't been checked. Open Settings and click \"Check path\" first",
     urls_already_in_list: "These URLs are already in the list",
-    list_full_cards_loading: "The list is full and loading cards aren't done yet. Wait for downloads to finish, then fetch more",
+    list_full_cards_loading: "The list is full and some cards are still downloading. Wait for them to finish, then fetch more",
     ytdlp_not_ready_retry: "yt-dlp isn't ready. Try again in a moment",
     invalid_range: "Invalid range. Example: 2-5 (numbered from 1)",
     list_no_videos: "This list has no videos",
@@ -1260,12 +1283,12 @@ const EN: Strings = Strings {
     invalid_zip: "Downloaded file is not a valid zip",
     ytdlp_no_version: "yt-dlp returned no version",
     github_unreachable: "Couldn't connect to GitHub",
-    github_release_error: "GitHub returned an error loading release info",
+    github_release_error: "GitHub returned an error while loading release info",
     release_data_invalid: "Invalid release data",
     github_no_version: "GitHub returned no version number",
     file_download_failed_plain: "Couldn't download the file",
     download_stalled_60: "No data received for 60 seconds while downloading",
-    download_data_error: "Error reading download data",
+    download_data_error: "Error while downloading data",
     ytdlp_sha_mismatch_downloaded: "Downloaded yt-dlp's SHA-256 doesn't match",
     ytdlp_downloaded_unrunnable: "Downloaded yt-dlp doesn't run",
     ffmpeg_no_version: "ffmpeg returned no version",
@@ -1305,7 +1328,7 @@ mod tests {
         assert_eq!(Lang::En.code(), "EN");
         assert_eq!(Lang::Vi.code(), "VI");
         assert_eq!(Lang::En.strings().switch_language, "Switch to Vietnamese");
-        assert_eq!(Lang::Vi.strings().switch_language, "Chuyển sang Tiếng Anh");
+        assert_eq!(Lang::Vi.strings().switch_language, "Chuyển sang tiếng Anh");
     }
 
     #[test]
@@ -1314,7 +1337,9 @@ mod tests {
         assert_eq!(Lang::En.selected_of(2, 5), "Selected 2/5");
         assert_eq!(Lang::Vi.eta_minutes(3), "còn 3 phút");
         assert_eq!(Lang::En.eta_minutes(3), "3 min left");
-        assert_eq!(Lang::En.list_status(10, 2, 8, Some(1)), "10 in list · 2 downloading · 8 waiting · 1 errors");
+        assert_eq!(Lang::En.list_status(10, 2, 8, Some(1)), "10 in list · 2 downloading · 8 waiting · 1 error");
+        assert_eq!(Lang::En.imported_urls(1), "Imported 1 URL from the file");
+        assert_eq!(Lang::En.imported_urls(2), "Imported 2 URLs from the file");
         assert_eq!(Lang::Vi.list_status(10, 2, 8, None), "10 trong danh sách · 2 đang tải · 8 chờ");
     }
 }

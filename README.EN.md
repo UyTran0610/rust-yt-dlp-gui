@@ -65,7 +65,7 @@ The zip contains:
 ## How to use
 
 1. **Paste links** into the input box. If you have several, put one link per line.
-2. **Choose the file type:** **MP4** (video) or **MP3** (audio only). The second button is renamed after the audio
+2. **Choose the file type:** **MP4** (video) or **MP3** (audio only). The second button's label changes to match the audio
    format you pick in **Settings**.
 3. **Get info.** The app does this automatically when you paste links. You can also click **Get info**.
 4. **Choose a quality** if you want, then click the download button on a video, or the **Download … selected**
@@ -103,7 +103,7 @@ must start with `ytsearch`.
 - **Two codec modes:**
   - *Highest quality:* the best picture, but it may use AV1 or VP9, which some devices cannot play.
   - *Compatibility first (H.264):* prefers H.264 and AAC so files play on iPhone, smart TVs, Premiere and so on.
-    In return, YouTube usually only offers H.264 up to 1080p.
+    The trade-off is that YouTube usually only offers H.264 up to 1080p.
 
 ### Downloading many videos at once
 
@@ -130,11 +130,11 @@ must start with `ytsearch`.
 
 These options are in **Settings**. You do not need to change anything for ordinary downloads.
 
-### Login and connection
+### Sign-in and connection
 
 | Option | When to use |
 | --- | --- |
-| Browser sign-in cookies | When a site requires login. Supports Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
+| Browser sign-in cookies | When a site requires you to sign in. Supports Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
 | `cookies.txt` file | When the app cannot read Chrome or Edge cookies (newer versions may lock them). |
 | Proxy | When you need to go through an intermediate server, e.g. `socks5://127.0.0.1:1080`. |
 | Speed limit | When you do not want downloads to use all your bandwidth, e.g. `2M`. |
@@ -249,7 +249,7 @@ and use it right away.
 | Name | Contents |
 | --- | --- |
 | `tools\` | yt-dlp, ffmpeg and Deno downloaded by the app |
-| `tmp\` | Partial downloads, deleted automatically after the move to the save folder. Files that failed to move are kept in `tmp\recovered\` |
+| `tmp\` | Partial downloads, deleted automatically once the file is moved to the save folder. Files that failed to move are kept in `tmp\recovered\` |
 | `download-archive.txt` | List of downloaded videos (when "Skip previously downloaded videos" is on) |
 | `settings.json` | Your options |
 | `history.json` | List of downloaded files, shown in the **Downloaded** panel |
@@ -332,14 +332,14 @@ ytdlp-check.exe --install-ffmpeg             # download ffmpeg (Windows)
 - **Playlists and channels** are detected by asking yt-dlp directly, so detection is not limited to URLs containing
   `list=`.
 - **ffmpeg** is the Windows "essentials" build from gyan.dev; if that source fails, the LGPL build from BtbN on
-  GitHub is used. The app verifies SHA-256, then extracts `ffmpeg.exe` into `tools\`.
-- **JavaScript runtime** is mandatory for YouTube since yt-dlp **2025.11.12**, to decipher video signatures. The app
+  GitHub is used. The app verifies the SHA-256 checksum, then extracts `ffmpeg.exe` into `tools\`.
+- **JavaScript runtime** has been mandatory for YouTube since yt-dlp **2025.11.12**, to decipher video signatures. The app
   probes in yt-dlp's priority order: Deno, Node.js, QuickJS, Bun (in `tools\`, next to the `.exe`, then `PATH`) and
   passes `--js-runtimes` automatically. The flag is only passed for yt-dlp 2025.11.12 or newer, so older versions
   keep working as before. The **Download Deno** button fetches the latest release from GitHub Releases and extracts
   `deno.exe` into `tools\`.
 
-### Matching yt-dlp arguments
+### Corresponding yt-dlp arguments
 
 | App option | yt-dlp argument |
 | --- | --- |
