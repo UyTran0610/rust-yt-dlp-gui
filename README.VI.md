@@ -60,7 +60,7 @@ Trong gói zip có:
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | Ứng dụng chính |
 | `ytdlp-check.exe` | Công cụ kiểm tra chạy bằng dòng lệnh (người dùng thông thường không cần dùng) |
-| `README.md`, `README.EN.md`, `LICENSE` | Hướng dẫn (tiếng Việt, tiếng Anh) và giấy phép |
+| `README.md`, `README.VI.md`, `LICENSE` | Hướng dẫn (tiếng Việt, tiếng Anh) và giấy phép |
 
 ## Cách sử dụng
 

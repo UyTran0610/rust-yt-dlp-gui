@@ -74,7 +74,7 @@ const PANEL_HEADER_HEIGHT: f32 = 26.0;
 /// Chiều cao nút nhỏ hình viên thuốc.
 const PILL_HEIGHT: f32 = 26.0;
 /// Bề rộng cố định của panel "Đã tải".
-const HISTORY_WIDTH: f32 = 280.0;
+const HISTORY_WIDTH: f32 = 300.0;
 /// Cửa sổ hẹp hơn mức này không đủ chỗ cho cả hai panel bên cạnh cột giữa.
 const TWO_PANELS_MIN_WINDOW: f32 = 980.0;
 /// Chiều cao một mục trong panel "Đã tải" (cố định để chỉ vẽ phần đang thấy).

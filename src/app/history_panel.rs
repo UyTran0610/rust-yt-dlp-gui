@@ -44,7 +44,7 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .hint_text(RichText::new(s.search_by_name).color(pal.placeholder)),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add(pill_button(s.open_library_folder)).clicked() {
                 paths::open_dir(&self.output_dir);
             }
