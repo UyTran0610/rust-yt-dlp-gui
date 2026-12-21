@@ -48,7 +48,7 @@ hành này bạn phải tự cài ffmpeg.
 
 ## Cài đặt
 
-1. Vào phần `Releases` và tải file `RustYtDlpGui-0.7.6-win64.zip`.
+1. Vào phần `Releases` và tải file `RustYtDlpGui-1.0.0-win64.zip`.
 2. Giải nén vào một thư mục bất kỳ.
 3. Chạy `rust-yt-dlp-gui.exe`.
 
@@ -289,7 +289,7 @@ Yêu cầu Rust 1.95 trở lên (theo yêu cầu của egui/eframe 0.37).
 git clone <repo>
 cd rust-yt-dlp-gui
 cargo build --release          # tạo target\release\rust-yt-dlp-gui.exe
-pwsh -File build-release.ps1   # tạo dist\RustYtDlpGui-0.7.6-win64.zip
+pwsh -File build-release.ps1   # tạo dist\RustYtDlpGui-1.0.0-win64.zip
 ```
 
 ### Đóng gói installer NSIS (tùy chọn)
@@ -298,7 +298,7 @@ Cần cài [NSIS](https://nsis.sourceforge.io/) trước:
 
 ```bash
 winget install --id NSIS.NSIS -e
-pwsh -File build-installer.ps1     # tạo dist\RustYtDlpGui-0.7.6-setup.exe
+pwsh -File build-installer.ps1     # tạo dist\RustYtDlpGui-1.0.0-setup.exe
 ```
 
 Installer cài theo từng người dùng vào `%LOCALAPPDATA%\Programs\RustYtDlpGui`, tạo shortcut trên Desktop và

@@ -1,6 +1,6 @@
 [package]
 name = "rust-yt-dlp-gui"
-version = "0.7.6"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Native GUI downloader for 1000+ sites, powered by yt-dlp"

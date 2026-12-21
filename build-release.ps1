@@ -2,13 +2,13 @@
 #
 #   pwsh -File build-release.ps1
 #
-# Kết quả: dist\RustYtDlpGui-0.7.6-win64.zip
+# Kết quả: dist\RustYtDlpGui-1.0.0-win64.zip
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$version = '0.7.6'
+$version = '1.0.0'
 $name = "RustYtDlpGui-$version-win64"
 
 Write-Host '==> Đang build release...' -ForegroundColor Cyan
