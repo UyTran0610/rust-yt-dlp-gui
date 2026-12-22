@@ -537,6 +537,9 @@ pub struct App {
     history_save_rx: Option<std::sync::mpsc::Receiver<Result<History, String>>>,
     /// (job ids, thông báo thành công) của lượt ghi đang bay.
     history_save_pending: Option<(HashSet<String>, String)>,
+    /// Đang thoát app (`on_exit`): lượt ghi history nền chờ có hạn thay vì
+    /// vô hạn, và bỏ lượt ghi đồng bộ nối sau để không đua với lượt nền.
+    exiting: bool,
     /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: url → chế độ lúc bấm.
     /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
     /// HashMap để kiểm tra mỗi thẻ là O(1), không quét tuyến tính mỗi frame.
@@ -546,6 +549,61 @@ pub struct App {
     frame_snapshot: Option<FrameSnapshot>,
     /// Hộp thoại file nền: kết quả chờ `logic`/`path_field` tiêu thụ.
     dialogs: Arc<Mutex<DialogSlots>>,
+}
+
+/// Kết quả dò một công cụ lúc khởi động: đường dẫn, phiên bản đọc được
+/// (nếu đã chạy thử) và lỗi đọc phiên bản.
+struct ToolProbe {
+    path: Option<PathBuf>,
+    version: Option<String>,
+    version_err: Option<String>,
+    has_custom: bool,
+}
+
+/// Tìm một công cụ và, trừ đường dẫn riêng, đọc phiên bản của nó. Đường
+/// dẫn riêng không chạy thử lúc mở app (settings.json chép từ nơi lạ
+/// không được thành mã chạy ngay) — chờ người dùng bấm "Kiểm tra đường
+/// dẫn" (`probe_custom_tool`).
+async fn probe_tool_path<F, Fut>(
+    custom: Option<String>,
+    find_existing: F,
+    binary_name: &'static str,
+    lang: Lang,
+    version_of: impl FnOnce(PathBuf, Lang) -> Fut,
+) -> ToolProbe
+where
+    F: FnOnce() -> Option<PathBuf> + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<String>> + Send,
+{
+    let has_custom = custom.is_some();
+    let path = if has_custom {
+        custom.map(PathBuf::from).filter(|p| p.is_file())
+    } else {
+        // Quét PATH có thể treo trên ổ mạng chết — chạy ở blocking pool.
+        tokio::task::spawn_blocking(move || {
+            find_existing().or_else(|| paths::find_in_path(binary_name))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let (version, version_err) = if has_custom {
+        (None, None)
+    } else {
+        match path.as_deref() {
+            Some(p) => match version_of(p.to_path_buf(), lang).await {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            None => (None, None),
+        }
+    };
+    ToolProbe {
+        path,
+        version,
+        version_err,
+        has_custom,
+    }
 }
 
 /// Đọc lại file → thêm các mục → ghi (dùng cho cả đường đồng bộ lẫn blocking
@@ -757,6 +815,7 @@ impl App {
             finished_pending_since: None,
             history_save_rx: None,
             history_save_pending: None,
+            exiting: false,
             waiting_ffmpeg: HashMap::new(),
             frame_snapshot: None,
             dialogs: Arc::default(),
@@ -874,34 +933,19 @@ impl App {
             };
             let lang = self.settings.language;
             self.rt.spawn(async move {
-                // Đường dẫn riêng: không tự chạy thử lúc mở app (settings.json
-                // bị chép từ nơi lạ không được thành mã chạy ngay) — chờ người
-                // dùng bấm "Kiểm tra đường dẫn" trong Cài đặt (`probe_custom_tool`).
-                let has_custom = custom.is_some();
-                let ffmpeg = if has_custom {
-                    custom.map(PathBuf::from).filter(|p| p.is_file())
-                } else {
-                    // Như nhánh JS runtime: quét PATH có thể treo trên ổ mạng
-                    // chết — chạy ở blocking pool, không chặn worker async.
-                    tokio::task::spawn_blocking(|| {
-                        ffmpeg::find_existing()
-                            .or_else(|| paths::find_in_path(ffmpeg::binary_name()))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                };
-                let (version, version_err) = if has_custom {
-                    (None, None)
-                } else {
-                    match ffmpeg.as_ref() {
-                        Some(p) => match ffmpeg::version(p, lang).await {
-                            Ok(v) => (Some(v), None),
-                            Err(e) => (None, Some(e.to_string())),
-                        },
-                        None => (None, None),
-                    }
-                };
+                let ToolProbe {
+                    path: ffmpeg,
+                    version,
+                    version_err,
+                    has_custom,
+                } = probe_tool_path(
+                    custom,
+                    ffmpeg::find_existing,
+                    ffmpeg::binary_name(),
+                    lang,
+                    |p, l| async move { ffmpeg::version(&p, l).await },
+                )
+                .await;
                 let missing = ffmpeg.is_none();
                 if let Ok(mut t) = tools.lock() {
                     // Probe cũ về trễ hơn lần dò mới: bỏ qua, lần mới đã ghi.
@@ -956,30 +1000,21 @@ impl App {
         };
         let lang = self.settings.language;
         self.rt.spawn(async move {
-            let has_custom = custom_ytdlp.is_some();
-            // Đường dẫn riêng: không tự chạy thử lúc mở app (xem nhánh ffmpeg).
-            let resolved = if has_custom {
-                custom_ytdlp.map(PathBuf::from).filter(|p| p.is_file())
-            } else {
-                // Blocking pool như nhánh ffmpeg: xem chú thích tại đó.
-                tokio::task::spawn_blocking(|| {
-                    ytdlp::find_existing()
-                        .or_else(|| paths::find_in_path(ytdlp::binary_name()))
-                })
-                .await
-                .ok()
-                .flatten()
-            };
+            let ToolProbe {
+                path: resolved,
+                version,
+                version_err,
+                has_custom,
+            } = probe_tool_path(
+                custom_ytdlp,
+                ytdlp::find_existing,
+                ytdlp::binary_name(),
+                lang,
+                |p, l| async move { ytdlp::version(&p, l).await },
+            )
+            .await;
             match resolved {
                 Some(path) => {
-                    let (version, version_err) = if has_custom {
-                        (None, None)
-                    } else {
-                        match ytdlp::version(&path, lang).await {
-                            Ok(v) => (Some(v), None),
-                            Err(e) => (None, Some(e.to_string())),
-                        }
-                    };
                     let is_managed = path == ytdlp::managed_path();
                     // Probe cũ về trễ hơn lần dò mới: bỏ qua toàn bộ đợt này.
                     if tools.lock().map(|t| t.ytdlp_gen != gen).unwrap_or(false) {
@@ -1073,6 +1108,10 @@ impl App {
                             if t.ytdlp_gen == gen {
                                 t.ytdlp_status = ToolStatus::Missing;
                                 t.ytdlp_path = None;
+                                // Xoá phiên bản của đường dẫn cũ: giữ lại sẽ
+                                // làm chốt chặn "chưa kiểm tra" tưởng đường
+                                // dẫn mới đã chạy thử (như nhánh ffmpeg).
+                                t.ytdlp_version = None;
                                 t.ytdlp_custom_unprobed = true;
                             }
                         }
@@ -1341,8 +1380,12 @@ impl App {
             if force {
                 // Xoá thẻ/thoát app: chờ lượt ghi nền xong rồi mới tiếp tục
                 // ghi đồng bộ phần còn lại — hai lượt ghi song song sẽ đè
-                // mất bản ghi của nhau (xem `write_history_items`).
-                self.finish_history_save_blocking();
+                // mất bản ghi của nhau (xem `write_history_items`). Hết
+                // hạn chờ lúc thoát (false): lượt nền còn chạy nên bỏ luôn
+                // lượt đồng bộ nối sau thay vì đua ghi cùng file.
+                if !self.finish_history_save_blocking() {
+                    return;
+                }
             } else {
                 self.poll_history_save();
                 return;
@@ -1355,12 +1398,12 @@ impl App {
         {
             return;
         }
-        // Gộp các lượt hoàn tất gần nhau: chờ 300ms sau phát hiện đầu tiên rồi
+        // Gộp các lượt hoàn tất gần nhau: chờ 2s sau phát hiện đầu tiên rồi
         // ghi history một lần thay vì đọc/ghi toàn file cho từng file xong.
         // `force` (xoá thẻ/thoát app) bỏ qua chờ đợi để không mất bản ghi.
         if !force {
             if let Some(since) = self.finished_pending_since {
-                if since.elapsed() < std::time::Duration::from_millis(300) {
+                if since.elapsed() < std::time::Duration::from_secs(2) {
                     return;
                 }
             }
@@ -1459,8 +1502,27 @@ impl App {
     }
 
     /// Chờ lượt ghi history nền xong (đường `force`: xoá thẻ/thoát app).
-    fn finish_history_save_blocking(&mut self) {
-        let result = self.history_save_rx.take().and_then(|rx| rx.recv().ok());
+    /// Trả false khi thoát app mà lượt nền quá hạn 2s chưa xong (ổ
+    /// USB/network treo): nơi gọi phải bỏ lượt ghi đồng bộ nối sau để
+    /// không đua ghi cùng file với lượt nền còn chạy. Trong phiên bình
+    /// thường chờ vô hạn như trước để giữ tuần tự ghi.
+    fn finish_history_save_blocking(&mut self) -> bool {
+        let Some(rx) = self.history_save_rx.take() else {
+            return true;
+        };
+        let result = if self.exiting {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.history_save_pending = None;
+                    self.last_finished_failure = Some(std::time::Instant::now());
+                    return false;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        };
         match result {
             Some(result) => self.apply_history_save(result),
             None => {
@@ -1468,6 +1530,7 @@ impl App {
                 self.last_finished_failure = Some(std::time::Instant::now());
             }
         }
+        true
     }
 
     /// Áp kết quả lượt ghi history: cập nhật bản trong RAM, đánh dấu thẻ,
@@ -1539,6 +1602,11 @@ impl App {
             if let Ok(mut thumbs) = self.thumbs.lock() {
                 thumbs.remove(url);
             }
+            // URL không còn được vẽ nữa: bỏ luôn mốc lỗi để map không phình
+            // mãi theo số đợt dò trong suốt phiên.
+            if let Ok(mut failed) = self.thumb_failed.lock() {
+                failed.remove(url.as_str());
+            }
             self.egui_ctx.forget_image(&thumb_uri(url));
         }
     }
@@ -1580,6 +1648,11 @@ impl App {
                 if ok {
                     s.remove(&url);
                 } else {
+                    // Trần cứng phòng URL hỏng từ đợt dò không bao giờ vẽ
+                    // lại: quá lớn thì bỏ toàn bộ mốc lỗi cũ.
+                    if s.len() > 4096 {
+                        s.clear();
+                    }
                     s.insert(url.clone(), std::time::Instant::now());
                 }
             }
@@ -1616,6 +1689,11 @@ impl App {
             self.rt.spawn_blocking(move || {
                 let exists = owned.is_file();
                 if let Ok(mut cache) = cache.lock() {
+                    // Trần cứng: mục lịch sử đã xoá/cắt khỏi top 2000 không
+                    // bao giờ được hỏi lại nên không giữ khoá mãi.
+                    if cache.len() > 4096 {
+                        cache.clear();
+                    }
                     cache.insert(owned.clone(), (exists, std::time::Instant::now()));
                 }
                 if let Ok(mut set) = inflight.lock() {
@@ -1691,15 +1769,18 @@ impl App {
     }
 
     /// Chờ lượt ghi cài đặt nền xong (đường thoát app): đóng app ngay sau khi
-    /// đổi cài đặt không được mất thay đổi vì worker chưa kịp ghi.
+    /// đổi cài đặt không được mất thay đổi vì worker chưa kịp ghi. Chờ có
+    /// hạn 2s: worker treo trên ổ hỏng (hoặc chết mà không hạ cờ) không
+    /// được giữ cửa sổ đóng vô hạn.
     fn flush_settings_save(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let drained = self
                 .settings_save
                 .lock()
                 .map(|s| !s.inflight && s.pending.is_none())
                 .unwrap_or(true);
-            if drained {
+            if drained || std::time::Instant::now() >= deadline {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1737,7 +1818,8 @@ impl App {
         // Lượt ghi nền đang chạy dở sẽ ghi bản chụp trước khi xoá đè lên:
         // chờ nó xong rồi mới sửa, như đường `force` của collect_finished.
         if self.history_save_rx.is_some() {
-            self.finish_history_save_blocking();
+            // Trong phiên (không thoát app) hàm luôn chờ tới khi xong.
+            let _ = self.finish_history_save_blocking();
         }
         match self.history.update(&self.history_path, change) {
             Ok(()) => {
@@ -2055,12 +2137,14 @@ impl App {
         if !has_custom {
             return false;
         }
-        let version = self
+        // Cờ trong ToolState là nguồn chuẩn; phiên bản chỉ là chốt phụ
+        // (phiên bản cũ còn sót không được mở khoá đường dẫn mới).
+        let (flag, version) = self
             .tools
             .lock()
-            .ok()
-            .and_then(|t| t.ytdlp_version.clone());
-        custom_tool_unprobed(true, version.as_deref())
+            .map(|t| (t.ytdlp_custom_unprobed, t.ytdlp_version.clone()))
+            .unwrap_or((true, None));
+        flag || custom_tool_unprobed(true, version.as_deref())
     }
 
     /// Đợt lấy thông tin mới có bắt đầu được ngay không — kiểm tra trước khi
@@ -3442,8 +3526,9 @@ impl eframe::App for App {
     /// `lost_focus`) và huỷ phiên tải đang chạy. `cancel` giết cả cây tiến
     /// trình nên `ffmpeg` con khi ghép file không thành mồ côi.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exiting = true;
         // Ghi nốt lịch sử lượt vừa xong: thoát ngay sau khi tải xong không
-        // được mất bản ghi vì cửa sổ chờ 300 ms chưa trôi qua.
+        // được mất bản ghi vì cửa sổ chờ 2s chưa trôi qua.
         self.collect_finished(true);
         self.fetch_cancel.store(true, Ordering::Relaxed);
         let active_ids: Vec<String> = self
@@ -3576,6 +3661,9 @@ impl eframe::App for App {
                                 .map(|i| i.thumbnail.clone())
                                 .collect();
                             self.update_history(|history| history.items.clear());
+                            if let Ok(mut cache) = self.history_exists.lock() {
+                                cache.clear();
+                            }
                             self.drop_thumbnails(&thumbs);
                             close = true;
                         }
@@ -4352,7 +4440,10 @@ fn enum_combo<T: Copy + PartialEq>(
         .selected_text(label(current))
         .show_ui(ui, |ui| {
             for &option in options {
-                if ui.selectable_label(option == current, label(option)).clicked() {
+                // Bấm lại mục đang chọn không phải thay đổi: trả Some(hiện
+                // tại) sẽ kích hoạt việc thừa ở nơi gọi (dò lại tối đa 500
+                // thẻ khi đổi codec, dò lại công cụ khi đổi kênh...).
+                if ui.selectable_label(option == current, label(option)).clicked() && option != current {
                     picked = Some(option);
                 }
             }

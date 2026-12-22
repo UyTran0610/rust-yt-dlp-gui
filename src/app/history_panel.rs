@@ -131,6 +131,9 @@ impl App {
                     .find(|i| i.path == path)
                     .map(|i| i.thumbnail.clone());
                 self.update_history(|history| history.remove(&path));
+                if let Ok(mut cache) = self.history_exists.lock() {
+                    cache.remove(&path);
+                }
                 if let Some(thumb) = thumb {
                     self.drop_thumbnail(&thumb);
                 }

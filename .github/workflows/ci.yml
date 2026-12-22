@@ -25,7 +25,22 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Kiểm tra tự động
         run: cargo test
+
+  # Chỉ biên dịch: các nhánh cfg(not(windows)) (mở file, giết tiến trình,
+  # tên asset từng nền tảng) không được windows-latest đụng tới, hỏng
+  # trên macOS/Linux sẽ im lặng tới khi người dùng build từ nguồn.
+  check-other-platforms:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Cargo check
+        run: cargo check --all-targets

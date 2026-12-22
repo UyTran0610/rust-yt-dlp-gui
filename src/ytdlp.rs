@@ -358,9 +358,10 @@ pub async fn latest_version(channel: UpdateChannel, lang: Lang) -> Result<String
 /// Tải một URL về file, báo cáo tiến trình (bytes đã tải / tổng).
 ///
 /// `max_bytes` chặn luồng vô hạn ghi đầy đĩa. `total_timeout` bằng ZERO
-/// nghĩa là không có hạn tổng — chỉ còn hạn đứng sóng 60 giây từng chunk:
-/// bản cài công cụ lớn (ffmpeg ~114 MB) tải chậm không được bị cắt giữa
-/// chừng chỉ vì tổng thời gian dài.
+/// nghĩa là không có hạn tổng — chỉ còn hạn đứng sóng 60 giây từng chunk
+/// và hạn tiến triển (mỗi 60 giây phải thêm 256KB): bản cài công cụ lớn
+/// (ffmpeg ~114 MB) tải chậm không được bị cắt giữa chừng chỉ vì tổng
+/// thời gian dài, nhưng tải nhỏ giọt vô hạn thì dừng.
 ///
 /// Lỗi giữa chừng giữ lại file dở dang ở đích để lần tải sau nối tiếp bằng
 /// `Range`. File nối sai (đổi bản giữa chừng) sẽ bị kiểm SHA-256 loại ở
@@ -451,11 +452,24 @@ pub async fn download_file(
         }
     }
 
+    let mut stall_since = tokio::time::Instant::now();
+    let mut stall_mark = written;
     let result: Result<()> = async {
         loop {
             if let Some(deadline) = deadline {
                 if tokio::time::Instant::now() >= deadline {
                     bail!("{}", lang.download_timed_out(total_timeout.as_secs()));
+                }
+            }
+            // Tải nhỏ giọt (1 byte/59s) lách timeout đứng sóng theo chunk:
+            // mỗi 60s phải thêm ít nhất 256KB, không thì coi như treo.
+            // File dở được giữ lại để lần sau tải tiếp (nhánh Err ở dưới).
+            if stall_since.elapsed() >= std::time::Duration::from_secs(60) {
+                if written - stall_mark >= 256 * 1024 {
+                    stall_mark = written;
+                    stall_since = tokio::time::Instant::now();
+                } else {
+                    bail!("{}", lang.strings().download_stalled_60);
                 }
             }
             let chunk = tokio::time::timeout(std::time::Duration::from_secs(60), resp.chunk())

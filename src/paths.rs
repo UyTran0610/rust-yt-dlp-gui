@@ -146,8 +146,10 @@ fn clear_dead_sessions_in(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // Chụp danh sách trước: cất file vào recovered ngay trong vòng lặp sẽ
+    // thêm mục mới vào thư mục đang duyệt.
+    let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    for path in paths {
         // Thư mục recovered giữ file tải xong chờ người dùng tìm lại:
         // không dọn như phiên đã chết, nhưng file quá cũ (người dùng đã bỏ
         // cuộc từ lâu) thì dọn để thư mục này không phình vô hạn.
@@ -158,7 +160,70 @@ fn clear_dead_sessions_in(root: &Path) {
         if !path.is_dir() || SessionLock::is_alive(&path) {
             continue;
         }
+        // Phiên chết giữa lúc chuyển file đã tải xong sang thư mục lưu
+        // (copy khác ổ): file đích ở thư mục tạm vẫn hoàn chỉnh — cất vào
+        // recovered trước khi xoá phiên, nếu không lần mở sau mất luôn
+        // lượt tải đã xong.
+        stash_finished_files(&path, &root.join("recovered"));
         let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// File tải xong (không phải đuôi dở dang) trong thư mục phiên chết.
+fn is_finished_download_file(path: &Path) -> bool {
+    // File khoá phiên không phải kết quả tải.
+    if path.file_name().is_some_and(|n| n == ".lock") {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    !matches!(ext.as_str(), "part" | "ytdl" | "temp")
+}
+
+fn collect_session_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_session_files(&path, out, depth + 1);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Chuyển các file đã tải xong của phiên chết vào recovered (cùng ổ nên
+/// rename được; hỏng thì copy rồi xoá gốc). Tên trùng được thêm " (1)".
+fn stash_finished_files(session_dir: &Path, recovered: &Path) {
+    let mut files = Vec::new();
+    collect_session_files(session_dir, &mut files, 0);
+    let files: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|p| is_finished_download_file(p))
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(recovered).is_err() {
+        return;
+    }
+    for file in files {
+        let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let dest = unique_path(recovered, &name);
+        if std::fs::rename(&file, &dest).is_err()
+            && std::fs::copy(&file, &dest).is_ok()
+        {
+            let _ = std::fs::remove_file(&file);
+        }
     }
 }
 
@@ -539,6 +604,34 @@ mod tests {
         clear_dead_sessions_in(&root);
 
         assert!(root.join("recovered/keep.mp4").is_file());
+        assert!(!root.join("dead-session").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dead_session_finished_files_move_to_recovered() {
+        // App chết giữa lúc chép file đã tải xong sang thư mục lưu: file
+        // hoàn chỉnh trong thư mục phiên phải vào recovered, file dở
+        // (.part) thì không.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-dead-stash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let job = root.join("dead-session/job/Uploader");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("video.mp4"), b"data").unwrap();
+        std::fs::write(job.join("video.mp4.part"), b"partial").unwrap();
+        std::fs::write(root.join("dead-session/job/subs.vi.vtt"), b"s").unwrap();
+
+        clear_dead_sessions_in(&root);
+
+        assert_eq!(
+            std::fs::read(root.join("recovered/video.mp4")).unwrap(),
+            b"data"
+        );
+        assert!(root.join("recovered/subs.vi.vtt").is_file());
+        assert!(!root.join("recovered/video.mp4.part").exists());
         assert!(!root.join("dead-session").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

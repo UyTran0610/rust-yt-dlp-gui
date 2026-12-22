@@ -5,7 +5,7 @@
 //! nối đúng địa chỉ đã kiểm tra, giới hạn kích thước và số byte đọc.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Số ảnh thumbnail giữ trong bộ nhớ đệm (mỗi ảnh tối đa 5 MB).
 pub(crate) const MAX_THUMB_CACHE_ENTRIES: usize = 500;
@@ -198,6 +198,42 @@ fn pinned_client(host: &str, addrs: &[std::net::SocketAddr]) -> Option<reqwest::
         .ok()
 }
 
+/// Dùng lại client đã ghim theo host kèm connection pool của nó: dựng
+/// Client mới mỗi thumbnail bỏ pool (500 thumbnail cùng CDN là 500 lượt
+/// bắt tay TLS). Chỉ dùng lại khi tập địa chỉ vừa phân giải lại khớp
+/// đúng tập đã ghim lúc dựng — DNS đổi đáp án là dựng client mới.
+type PinnedClientCache =
+    Mutex<HashMap<String, (Vec<std::net::SocketAddr>, reqwest::Client)>>;
+
+fn pinned_client_cache() -> &'static PinnedClientCache {
+    static CACHE: OnceLock<PinnedClientCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pinned_client_cached(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Option<reqwest::Client> {
+    let cache = pinned_client_cache();
+    let mut sorted = addrs.to_vec();
+    sorted.sort();
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_addrs, client)) = guard.get(host) {
+            if *cached_addrs == sorted {
+                return Some(client.clone());
+            }
+        }
+    }
+    let client = pinned_client(host, addrs)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(host.to_string(), (sorted, client.clone()));
+    }
+    Some(client)
+}
+
 /// Đích chuyển hướng của một bước tải thumbnail: nối `Location` (kể cả
 /// tương đối) vào URL hiện tại rồi áp chính sách allow/deny (chỉ http/https,
 /// host không thuộc mạng riêng/local). Kiểm tra DNS vẫn chạy ở đầu mỗi vòng
@@ -233,7 +269,9 @@ fn downscale_thumb_bytes(bytes: &[u8]) -> Vec<u8> {
         .with_guessed_format()
     {
         Ok(r) => r,
-        Err(_) => return bytes.to_vec(),
+        // Giải mã hỏng thì loại luôn: trả bản gốc xuống egui sẽ giải mã
+        // lại không qua các trần trên (loader dùng cùng crate image).
+        Err(_) => return Vec::new(),
     };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2000);
@@ -241,7 +279,7 @@ fn downscale_thumb_bytes(bytes: &[u8]) -> Vec<u8> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let Ok(img) = reader.decode() else {
-        return bytes.to_vec();
+        return Vec::new();
     };
     if img.width() <= 240 {
         return bytes.to_vec();
@@ -290,7 +328,7 @@ pub(crate) async fn cache_thumbnail(
             .and_then(|u| u.host_str().map(str::to_string))
         {
             Some(host) if unbracket(&host).parse::<std::net::IpAddr>().is_ok() => client.clone(),
-            Some(host) => match pinned_client(&host, &addrs) {
+            Some(host) => match pinned_client_cached(&host, &addrs) {
                 Some(c) => c,
                 None => return false,
             },
