@@ -71,7 +71,7 @@ impl JobStatus {
             (JobStatus::Done, Lang::En) => "Done",
             (JobStatus::Error, Lang::Vi) => "Lỗi",
             (JobStatus::Error, Lang::En) => "Error",
-            (JobStatus::Cancelled, Lang::Vi) => "Đã hủy",
+            (JobStatus::Cancelled, Lang::Vi) => "Đã huỷ",
             (JobStatus::Cancelled, Lang::En) => "Cancelled",
         }
     }
@@ -376,16 +376,16 @@ fn empty_result_message(options: &Settings) -> String {
     let filtered = Settings::trimmed(&options.match_filters).is_some();
     match (options.language, archive, filtered) {
         (Lang::Vi, true, true) => "Video bị bỏ qua vì đã tải trước đây hoặc không khớp bộ lọc. \
-            Tắt \"Bỏ qua video đã tải trước đây\" hoặc sửa Bộ lọc video trong Cài đặt để tải lại"
+            Tắt “Bỏ qua video đã tải trước đây” hoặc sửa Bộ lọc video trong Cài đặt để tải lại"
             .into(),
         (Lang::En, true, true) => "The video was skipped because it was downloaded before or doesn't match the filter. \
-            Turn off \"Skip previously downloaded videos\" or fix the video filter in Settings to retry"
+            Turn off “Skip previously downloaded videos” or fix the video filter in Settings to retry"
             .into(),
         (Lang::Vi, true, false) => "Video đã có trong danh sách đã tải trước đây nên bị bỏ qua. \
-            Tắt \"Bỏ qua video đã tải trước đây\" trong Cài đặt để tải lại"
+            Tắt “Bỏ qua video đã tải trước đây” trong Cài đặt để tải lại"
             .into(),
         (Lang::En, true, false) => "The video is already in your downloaded list, so it was skipped. \
-            Turn off \"Skip previously downloaded videos\" in Settings to retry"
+            Turn off “Skip previously downloaded videos” in Settings to retry"
             .into(),
         (Lang::Vi, false, true) => "Video không khớp bộ lọc nên bị bỏ qua. \
             Sửa hoặc xoá Bộ lọc video trong Cài đặt để tải lại"
@@ -2809,7 +2809,7 @@ mod tests {
         assert_eq!(JobStatus::Merging.label(Lang::En), "Processing");
         assert_eq!(JobStatus::Done.label(Lang::En), "Done");
         assert_eq!(JobStatus::Error.label(Lang::En), "Error");
-        assert_eq!(JobStatus::Cancelled.label(Lang::Vi), "Đã hủy");
+        assert_eq!(JobStatus::Cancelled.label(Lang::Vi), "Đã huỷ");
         assert_eq!(JobStatus::Cancelled.label(Lang::En), "Cancelled");
     }
 

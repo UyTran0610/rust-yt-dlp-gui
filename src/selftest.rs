@@ -176,7 +176,7 @@ async fn run_download(
             JobStatus::Error => {
                 anyhow::bail!("tải thất bại: {}", job.error.unwrap_or_default())
             }
-            JobStatus::Cancelled => anyhow::bail!("đã bị hủy"),
+            JobStatus::Cancelled => anyhow::bail!("đã bị huỷ"),
             _ => {}
         }
         if last_change.elapsed() > std::time::Duration::from_secs(300) {

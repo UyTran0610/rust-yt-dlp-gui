@@ -60,7 +60,7 @@ The zip contains:
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | The main app |
 | `ytdlp-check.exe` | Command-line check tool (regular users do not need it) |
-| `README.md`, `README.VI.md`, `LICENSE` | Guide (Vietnamese and English) and license |
+| `README.md`, `README.VI.md`, `LICENSE` | Guide (English and Vietnamese) and license |
 
 ## How to use
 

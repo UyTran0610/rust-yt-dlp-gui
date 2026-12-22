@@ -108,7 +108,7 @@ pub fn friendly_error(raw: &str, lang: Lang) -> String {
         }
     };
     if lower.contains("unsupported url") {
-        return t("URL này không được hỗ trợ", "This URL is not supported");
+        return t("Link này không được hỗ trợ", "This link is not supported");
     }
     if lower.contains("video unavailable") {
         return t("Video không khả dụng hoặc đã bị ẩn", "This video is unavailable or hidden");

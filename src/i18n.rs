@@ -130,7 +130,7 @@ impl Lang {
     pub fn release_missing_url(self, name: impl Display) -> String {
         match self {
             Lang::Vi => format!("Release thiếu đường dẫn tải {name}"),
-            Lang::En => format!("Release is missing the download URL for {name}"),
+            Lang::En => format!("Release is missing the download link for {name}"),
         }
     }
 
@@ -178,14 +178,14 @@ impl Lang {
 
     pub fn publisher_sha_mismatch(self, actual: impl Display) -> String {
         match self {
-            Lang::Vi => format!("File tải về không khớp SHA-256 nhà phát hành (đã tải: {actual})"),
+            Lang::Vi => format!("File tải về không khớp SHA-256 do nhà phát hành công bố (nhận được: {actual})"),
             Lang::En => format!("Downloaded file's SHA-256 doesn't match the publisher's (got: {actual})"),
         }
     }
 
     pub fn cannot_overwrite_running(self, path: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Không ghi đè được {path}. Hãy đóng app hoặc tắt tiến trình yt-dlp đang chạy"),
+            Lang::Vi => format!("Không ghi đè được {path}. Hãy đóng ứng dụng hoặc tắt tiến trình yt-dlp đang chạy"),
             Lang::En => format!("Couldn't overwrite {path}. Close the app or stop the running yt-dlp process"),
         }
     }
@@ -248,7 +248,7 @@ impl Lang {
 
     pub fn kept_at(self, base: impl Display, kept: impl Display) -> String {
         match self {
-            Lang::Vi => format!("{base}. File đã tải được giữ tại {kept}"),
+            Lang::Vi => format!("{base}. File đã tải về được giữ tại {kept}"),
             Lang::En => format!("{base}. Downloaded file kept at {kept}"),
         }
     }
@@ -262,7 +262,7 @@ impl Lang {
 
     pub fn output_dir_create_failed_kept(self, e: impl Display, kept: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Không tạo được thư mục lưu: {e}. File đã tải được giữ tại {kept}"),
+            Lang::Vi => format!("Không tạo được thư mục lưu: {e}. File đã tải về được giữ tại {kept}"),
             Lang::En => format!("Couldn't create the save folder: {e}. Downloaded file kept at {kept}"),
         }
     }
@@ -383,7 +383,7 @@ impl Lang {
 
     pub fn ffmpeg_windows_size_hint(self, mb: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Bản cho Windows khoảng {mb} MB. Cần để ghép video và chuyển âm thanh."),
+            Lang::Vi => format!("Bản cho Windows khoảng {mb} MB. Cần để ghép video và đổi định dạng âm thanh."),
             Lang::En => format!("Windows build is about {mb} MB. Needed to merge video and convert audio."),
         }
     }
@@ -411,8 +411,8 @@ impl Lang {
 
     pub fn downloaded_one(self, title: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Đã tải xong \"{title}\". Đã thêm vào mục Đã tải"),
-            Lang::En => format!("Downloaded \"{title}\". Added to Downloaded"),
+            Lang::Vi => format!("Đã tải xong “{title}”. Đã thêm vào mục Đã tải"),
+            Lang::En => format!("Downloaded “{title}”. Added to Downloaded"),
         }
     }
 
@@ -448,8 +448,8 @@ impl Lang {
         let n = n.to_string();
         let s = plural_s(&n);
         match self {
-            Lang::Vi => format!("Đã nhập {n} URL từ file"),
-            Lang::En => format!("Imported {n} URL{s} from the file"),
+            Lang::Vi => format!("Đã nhập {n} link từ file"),
+            Lang::En => format!("Imported {n} link{s} from the file"),
         }
     }
 
@@ -457,8 +457,8 @@ impl Lang {
         let n = n.to_string();
         let s = plural_s(&n);
         match self {
-            Lang::Vi => format!(", bỏ qua {n} URL vượt giới hạn {limit}"),
-            Lang::En => format!(", skipped {n} URL{s} over the {limit} limit"),
+            Lang::Vi => format!(", bỏ qua {n} link vượt giới hạn {limit}"),
+            Lang::En => format!(", skipped {n} link{s} over the {limit} limit"),
         }
     }
 
@@ -509,7 +509,7 @@ impl Lang {
 
     pub fn ytdlp_downloading_label(self, done: impl Display, total: impl Display) -> String {
         match self {
-            Lang::Vi => format!("yt-dlp: tải {done}/{total}"),
+            Lang::Vi => format!("yt-dlp: đang tải {done}/{total}"),
             Lang::En => format!("yt-dlp: downloading {done}/{total}"),
         }
     }
@@ -559,7 +559,7 @@ impl Lang {
     pub fn ffmpeg_banner_size(self, mb: impl Display, queued: impl Display) -> String {
         match self {
             Lang::Vi => format!("Bộ ghép hình và tiếng, khoảng {mb} MB, chỉ cài một lần.{queued}"),
-            Lang::En => format!("Video/audio muxer, about {mb} MB, one-time install.{queued}"),
+            Lang::En => format!("Merges video and audio, about {mb} MB, one-time install.{queued}"),
         }
     }
 
@@ -590,7 +590,7 @@ impl Lang {
 
     pub fn eta_seconds(self, n: impl Display) -> String {
         match self {
-            Lang::Vi => format!("còn {n}s"),
+            Lang::Vi => format!("còn {n} giây"),
             Lang::En => format!("{n}s left"),
         }
     }
@@ -625,8 +625,8 @@ impl Lang {
 
     pub fn batch_limit_card_error(self, limit: impl Display) -> String {
         match self {
-            Lang::Vi => format!("Đợt này chỉ lấy thông tin {limit} video đầu. Hãy thu hẹp danh sách rồi lấy lại phần còn lại"),
-            Lang::En => format!("This batch only fetches info for the first {limit} videos. Narrow the list, then fetch the rest again"),
+            Lang::Vi => format!("Đợt này chỉ lấy thông tin {limit} video đầu. Hãy thu hẹp danh sách rồi lấy tiếp phần còn lại"),
+            Lang::En => format!("This batch only fetches info for the first {limit} videos. Narrow the list, then fetch the rest"),
         }
     }
 }
@@ -869,7 +869,7 @@ const VI: Strings = Strings {
     fetching_wait_continue: "Đang lấy thông tin. Đợi đợt này xong rồi lấy tiếp",
     select_all: "Chọn tất cả",
     deselect: "Bỏ chọn",
-    clear_done: "Dọn đã xong",
+    clear_done: "Xoá mục đã xong",
     clear_list: "Xoá danh sách",
     advanced_select: "Chọn nâng cao…",
     only_by_number_hint: "Chỉ chọn video theo số thứ tự",
@@ -888,8 +888,8 @@ const VI: Strings = Strings {
     playlist_single_note: "Link này nằm trong một playlist, đang lấy 1 video.",
     fetch_whole_playlist: "Lấy cả playlist",
     only_this_video: "Chỉ video này",
-    wait_ffmpeg_autodownload: "Chờ có ffmpeg rồi tự tải",
-    cancel: "Hủy",
+    wait_ffmpeg_autodownload: "Sẽ tự động tải khi có ffmpeg",
+    cancel: "Huỷ",
     download_video_mp4: "⬇  Tải video MP4",
     download_video_short: "Tải video",
     preparing: "Đang chuẩn bị…",
@@ -897,10 +897,10 @@ const VI: Strings = Strings {
     save_as: "Lưu thành…",
     redownload_other: "Tải bản khác",
     choose_quality_again: "Chọn lại chất lượng hoặc đổi MP4/âm thanh rồi tải",
-    cancelled: "Đã hủy",
+    cancelled: "Đã huỷ",
     redownload: "Tải lại",
     downloaded: "Đã tải",
-    hide_panel_hint: "Ẩn panel (bấm \"Đã tải\" để mở lại)",
+    hide_panel_hint: "Ẩn panel (bấm “Đã tải” để mở lại)",
     history_empty_hint: "File tải xong sẽ nằm ở đây.",
     search_by_name: "Tìm theo tên…",
     open_library_folder: "Mở thư mục lưu",
@@ -910,19 +910,19 @@ const VI: Strings = Strings {
     file_missing: "Không còn thấy file",
     open_file: "Mở",
     folder: "Thư mục",
-    more: "Thêm…",
+    more: "Khác…",
     copy_link: "Chép link",
     remove_from_list: "Bỏ khỏi danh sách",
     file_kept_hint: "File trên máy vẫn được giữ",
     installed: "Đã cài",
     checking: "Đang kiểm tra…",
     node_missing_hint: "Chưa tìm thấy Node.js. Cài từ nodejs.org hoặc chọn Tự động",
-    custom_path_missing_hint: "Không tìm thấy file ở đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải",
-    custom_path_used_hint: "Đang dùng đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để app tự tải",
+    custom_path_missing_hint: "Không tìm thấy file ở đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để ứng dụng tự tải",
+    custom_path_used_hint: "Đang dùng đường dẫn riêng. Sửa hoặc xoá đường dẫn đó để ứng dụng tự tải",
     check_path: "Kiểm tra đường dẫn",
     retry_download_tool: "Thử tải lại",
     download_deno: "Tải Deno",
-    custom_path_missing_found_hint: "Không tìm thấy file ở đường dẫn riêng; đang dùng bản tự tìm",
+    custom_path_missing_found_hint: "Không tìm thấy file ở đường dẫn riêng; đang dùng bản ứng dụng tự tìm thấy",
     custom_path_used_manual_hint: "Đang dùng đường dẫn riêng. Hãy tự cập nhật file đó",
     check_updates: "Kiểm tra cập nhật",
     up_to_date: "✓ Đang dùng bản mới nhất",
@@ -938,13 +938,13 @@ const VI: Strings = Strings {
     choose_folder: "Chọn thư mục…",
     filename_template_label: "Mẫu đặt tên file",
     filename_template_hint: "Để trống dùng mẫu mặc định. Có thể dùng %(title)s, %(uploader)s, %(id)s; nên giữ .%(ext)s ở cuối.",
-    video_codec_hint: "Chọn \"Ưu tiên tương thích\" nếu video không mở được trên TV hoặc điện thoại cũ. Đổi lại, YouTube thường chỉ có H.264 tới 1080p.",
+    video_codec_hint: "Chọn “Ưu tiên tương thích” nếu video không mở được trên TV hoặc điện thoại cũ. Đổi lại, YouTube thường chỉ có H.264 tới 1080p.",
     download_section_hint: "Dấu * ở đầu nghĩa là khoảng thời gian. Áp dụng cho mọi video tải sau đó nên nhớ xoá khi xong. Để trống = tải cả video. Cần ffmpeg.",
-    cookies_file_hint: "Nếu Chrome/Edge báo khoá cookie, hãy dùng file này. Có file thì app dùng file, bỏ qua trình duyệt.",
+    cookies_file_hint: "Nếu Chrome/Edge báo khoá cookie, hãy dùng file này. Có file thì ứng dụng dùng file, bỏ qua trình duyệt.",
     proxy_hint: "Chỉ điền khi mạng cần proxy. Để trống nếu không rõ. Mật khẩu trong proxy được lưu dạng văn bản thường trong settings.json — đừng chia sẻ thư mục này.",
     rate_limit_hint: "Ví dụ 2M = 2 MB/giây, 500K = 500 KB/giây. Chỉ điền số thì hiểu là MB/giây. Để trống = không giới hạn.",
-    concurrent_fragments_hint: "Tăng tốc video chia mảnh, không phải số video tải cùng lúc. Để Mặc định nếu mạng yếu.",
-    tools_intro_hint: "yt-dlp tải video, ffmpeg ghép hình và chuyển âm thanh, runtime giúp YouTube tải đủ định dạng.",
+    concurrent_fragments_hint: "Tải nhanh hơn với video được chia mảnh, không phải số video tải cùng lúc. Để Mặc định nếu mạng yếu.",
+    tools_intro_hint: "yt-dlp tải video, ffmpeg ghép hình và đổi định dạng âm thanh, runtime giúp lấy đủ định dạng từ YouTube.",
     video_priority_label: "Ưu tiên khi tải video (MP4)",
     audio_format_label: "Định dạng âm thanh",
     audio_button_hint: "Dùng khi chọn nút âm thanh (bên cạnh MP4) ở màn hình chính.",
@@ -952,7 +952,7 @@ const VI: Strings = Strings {
     playlist_link_label: "Khi link là playlist hoặc kênh",
     playlist_auto_hint: "Tự động: link video tải một video, link playlist/kênh tải cả danh sách.",
     skip_downloaded_label: "Bỏ qua video đã tải trước đây",
-    skip_downloaded_hint: "Dùng để tải lại playlist/kênh mà chỉ lấy video mới. Bỏ mục khỏi danh sách \"Đã tải\" không xoá ghi nhớ này.",
+    skip_downloaded_hint: "Dùng để tải lại playlist/kênh mà chỉ lấy video mới. Bỏ mục khỏi danh sách “Đã tải” không xoá ghi nhớ này.",
     video_filters_label: "Bộ lọc video",
     video_filters_hint: "Cú pháp yt-dlp: !is_live = bỏ qua livestream đang phát; duration > 60 = chỉ video dài hơn 1 phút. Để trống nếu không rõ.",
     live_from_start: "Tải livestream từ đầu buổi phát",
@@ -969,14 +969,14 @@ const VI: Strings = Strings {
     side_info_label: "Thông tin đi kèm",
     embed_thumbnail: "Nhúng ảnh bìa vào file (cần ffmpeg)",
     embed_metadata: "Nhúng thông tin (tên, tác giả, album…) vào file (cần ffmpeg)",
-    clip_section: "Cắt đoạn & chapter",
-    sponsorblock_label: "Đoạn quảng cáo (SponsorBlock)",
+    clip_section: "Cắt đoạn & chương",
+    sponsorblock_label: "Đoạn tài trợ (SponsorBlock)",
     sponsorblock_hint: "Chỉ áp dụng cho YouTube, theo dữ liệu do cộng đồng đóng góp. Cần ffmpeg.",
     sponsorblock_cats_label: "Loại đoạn cần xử lý",
     sponsorblock_cats_hint: "Cách nhau bằng dấu phẩy. Để trống = chỉ đoạn tài trợ (sponsor).",
     download_section_label: "Chỉ tải một đoạn",
-    keep_chapters: "Giữ các mốc chapter trong file (cần ffmpeg)",
-    split_chapters: "Tách thành nhiều file theo chapter (cần ffmpeg)",
+    keep_chapters: "Giữ các mốc chương trong file (cần ffmpeg)",
+    split_chapters: "Tách thành nhiều file theo chương (cần ffmpeg)",
     network_section: "Mạng & đăng nhập",
     browser_cookies_label: "Cookie đăng nhập từ trình duyệt",
     browser_cookies_hint: "Dùng cho video cần đăng nhập. Chọn trình duyệt bạn đang đăng nhập.",
@@ -1000,11 +1000,11 @@ const VI: Strings = Strings {
     reduce_motion: "Giảm hiệu ứng chuyển động",
     reduce_motion_hint: "Tắt hiệu ứng trượt, mờ dần và vòng xoay chờ. Giao diện đổi ngay lập tức.",
     show_hide_downloaded: "Hiện/ẩn các file đã tải",
-    app_title: "Tải video & audio",
+    app_title: "Tải video & âm thanh",
     app_subtitle: "Hỗ trợ 1000+ nguồn",
     ytdlp_missing_label: "yt-dlp: chưa có",
     settings_button: "⚙  Cài đặt",
-    url_placeholder: "Dán URL, từ khoá tìm kiếm (ytsearch5:…). Mỗi dòng một mục",
+    url_placeholder: "Dán link hoặc gõ ytsearch5:từ khoá… Mỗi dòng một mục",
     fetching: "Đang lấy…",
     fetch_info: "Lấy thông tin",
     fetch_info_hint: "Hỗ trợ kênh, playlist, album và tìm kiếm (ytsearch5:…) · Ctrl+Enter để lấy thông tin",
@@ -1031,35 +1031,35 @@ const VI: Strings = Strings {
     choose_file: "Chọn file…",
     delete_history_title: "Xoá lịch sử tải",
     delete: "Xoá",
-    url_list_filter: "Danh sách URL",
+    url_list_filter: "Danh sách link",
     history_save_failed_plain: "Không lưu được danh sách đã tải",
     save_file_failed_plain: "Không lưu được file",
     url_list_too_big: "File danh sách quá lớn (tối đa 2 MB)",
-    url_list_unreadable: "Không đọc được file danh sách URL",
-    no_valid_url_in_file: "File không chứa URL nào hợp lệ",
-    no_valid_url: "Chưa nhập URL nào hợp lệ",
+    url_list_unreadable: "Không đọc được file danh sách link",
+    no_valid_url_in_file: "File không chứa link nào hợp lệ",
+    no_valid_url: "Chưa nhập link nào hợp lệ",
     preparing_ytdlp_wait: "Đang chuẩn bị yt-dlp. Vui lòng đợi vài giây rồi thử lại",
-    ytdlp_not_ready_install: "yt-dlp chưa sẵn sàng. Mở Cài đặt và bấm \"Tải yt-dlp\"",
-    custom_ytdlp_unchecked: "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm \"Kiểm tra đường dẫn\" trước",
-    urls_already_in_list: "Những URL này đã có trong danh sách",
+    ytdlp_not_ready_install: "yt-dlp chưa sẵn sàng. Mở Cài đặt và bấm “Tải yt-dlp”",
+    custom_ytdlp_unchecked: "Đường dẫn yt-dlp riêng chưa được kiểm tra. Mở Cài đặt và bấm “Kiểm tra đường dẫn” trước",
+    urls_already_in_list: "Những link này đã có trong danh sách",
     list_full_cards_loading: "Danh sách đã đầy và các thẻ đang tải vẫn chưa xong. Đợi tải xong rồi lấy tiếp",
     ytdlp_not_ready_retry: "yt-dlp chưa sẵn sàng. Thử lại sau giây lát",
     invalid_range: "Phạm vi không hợp lệ. Ví dụ: 2-5 (đánh số từ 1)",
     list_no_videos: "Danh sách này không có video nào",
     added_none_from_list: "Không thêm được video nào từ danh sách này (đã có sẵn hoặc vượt giới hạn)",
     download_failed: "Tải thất bại",
-    ffmpeg_needed_merge_mp3: "Cần ffmpeg để ghép video hoặc chuyển MP3. Hãy cài ffmpeg trong phần Cài đặt",
+    ffmpeg_needed_merge_mp3: "Cần ffmpeg để ghép video hoặc đổi định dạng âm thanh. Hãy cài ffmpeg trong phần Cài đặt",
     ffmpeg_missing_merge: "Video và âm thanh chưa được ghép vì thiếu ffmpeg. Hãy cài ffmpeg trong phần Cài đặt.",
     result_not_found: "Tải xong nhưng không tìm thấy file kết quả",
-    save_file_temp_replace_failed: "Không lưu được file: không thay được file tạm vào đích",
+    save_file_temp_replace_failed: "Không lưu được file: không chuyển được file tạm vào vị trí đích",
     dest_same_as_source: "File đích trùng với file nguồn",
-    probe_queue_timeout: "Quá 120 giây chờ tới lượt lấy thông tin. Hãy thử lại sau",
+    probe_queue_timeout: "Đã chờ quá 120 giây mà chưa tới lượt lấy thông tin. Hãy thử lại sau",
     probe_slot_failed: "Không lấy được lượt lấy thông tin. Hãy thử lại sau",
     ytdlp_no_response_120: "yt-dlp không phản hồi trong 120 giây",
     ytdlp_bad_json: "Không đọc được dữ liệu JSON từ yt-dlp",
-    playlist_single_failed: "URL này là playlist, không tải được video đơn",
+    playlist_single_failed: "Link này là playlist, không tải được video đơn",
     downloaded_sha_mismatch: "File vừa tải không khớp SHA-256",
-    extract_stream_cancelled: "Luồng giải nén bị hủy",
+    extract_stream_cancelled: "Luồng giải nén bị huỷ",
     invalid_zip: "File tải về không phải zip hợp lệ",
     ytdlp_no_version: "yt-dlp không trả về phiên bản",
     github_unreachable: "Không kết nối được GitHub",
@@ -1126,7 +1126,7 @@ const EN: Strings = Strings {
     cancelled: "Cancelled",
     redownload: "Download again",
     downloaded: "Downloaded",
-    hide_panel_hint: "Hide panel (click \"Downloaded\" to reopen)",
+    hide_panel_hint: "Hide panel (click “Downloaded” to reopen)",
     history_empty_hint: "Finished downloads will appear here.",
     search_by_name: "Search by name…",
     open_library_folder: "Open save folder",
@@ -1164,7 +1164,7 @@ const EN: Strings = Strings {
     choose_folder: "Choose folder…",
     filename_template_label: "Filename template",
     filename_template_hint: "Leave empty for the default template. You can use %(title)s, %(uploader)s, %(id)s; keep .%(ext)s at the end.",
-    video_codec_hint: "Choose \"Compatibility first\" if videos won't play on a TV or old phone. Trade-off: YouTube usually only has H.264 up to 1080p.",
+    video_codec_hint: "Choose “Compatibility first” if videos won't play on a TV or old phone. Trade-off: YouTube usually only has H.264 up to 1080p.",
     download_section_hint: "A leading * means the value is a time range. It applies to every video downloaded afterwards, so remember to clear it. Empty = whole video. Needs ffmpeg.",
     cookies_file_hint: "If Chrome/Edge report a locked cookie database, use this file. When set, the app uses the file and ignores the browser.",
     proxy_hint: "Fill in only if your network needs a proxy. Leave empty if unsure. A password in the proxy is stored as plain text in settings.json — don't share this folder.",
@@ -1178,7 +1178,7 @@ const EN: Strings = Strings {
     playlist_link_label: "When the link is a playlist or channel",
     playlist_auto_hint: "Auto: a video link downloads one video; a playlist/channel link downloads the whole list.",
     skip_downloaded_label: "Skip previously downloaded videos",
-    skip_downloaded_hint: "Use when re-downloading a playlist/channel to fetch only new videos. Removing an item from \"Downloaded\" does not clear this record.",
+    skip_downloaded_hint: "Use when re-downloading a playlist/channel to fetch only new videos. Removing an item from “Downloaded” does not clear this record.",
     video_filters_label: "Video filters",
     video_filters_hint: "yt-dlp syntax: !is_live = skip livestreams; duration > 60 = only videos over 1 minute. Leave empty if unsure.",
     live_from_start: "Download livestreams from the start",
@@ -1230,12 +1230,12 @@ const EN: Strings = Strings {
     app_subtitle: "Supports 1,000+ sources",
     ytdlp_missing_label: "yt-dlp: not installed",
     settings_button: "⚙  Settings",
-    url_placeholder: "Paste URLs or search keywords (ytsearch5:…). One per line",
+    url_placeholder: "Paste links or type ytsearch5:keywords. One per line",
     fetching: "Fetching…",
     fetch_info: "Get info",
     fetch_info_hint: "Supports channels, playlists, albums and search (ytsearch5:…) · Ctrl+Enter to fetch info",
     hide_notice: "Dismiss notification",
-    installing_ffmpeg_banner: "Installing ffmpeg (video/audio muxer)…",
+    installing_ffmpeg_banner: "Installing ffmpeg (merges video and audio)…",
     ffmpeg_install_failed_short: "ffmpeg couldn't be installed",
     need_ffmpeg_to_download: "Install ffmpeg to download",
     need_ffmpeg_short: "ffmpeg needed to download",
@@ -1256,25 +1256,25 @@ const EN: Strings = Strings {
     input_clear_hover: "Clear the whole input box",
     choose_file: "Choose file…",
     delete_history_title: "Clear download history",
-    delete: "Delete",
-    url_list_filter: "URL list",
+    delete: "Remove",
+    url_list_filter: "Link list",
     history_save_failed_plain: "Couldn't save the downloaded list",
     save_file_failed_plain: "Couldn't save the file",
     url_list_too_big: "The list file is too large (max 2 MB)",
-    url_list_unreadable: "Couldn't read the URL list file",
-    no_valid_url_in_file: "The file contains no valid URL",
-    no_valid_url: "No valid URL entered yet",
+    url_list_unreadable: "Couldn't read the link list file",
+    no_valid_url_in_file: "The file contains no valid link",
+    no_valid_url: "No valid link entered yet",
     preparing_ytdlp_wait: "Preparing yt-dlp. Please wait a few seconds, then try again",
-    ytdlp_not_ready_install: "yt-dlp isn't ready. Open Settings and click \"Download yt-dlp\"",
-    custom_ytdlp_unchecked: "The custom yt-dlp path hasn't been checked. Open Settings and click \"Check path\" first",
-    urls_already_in_list: "These URLs are already in the list",
+    ytdlp_not_ready_install: "yt-dlp isn't ready. Open Settings and click “Download yt-dlp”",
+    custom_ytdlp_unchecked: "The custom yt-dlp path hasn't been checked. Open Settings and click “Check path” first",
+    urls_already_in_list: "These links are already in the list",
     list_full_cards_loading: "The list is full and some cards are still downloading. Wait for them to finish, then fetch more",
     ytdlp_not_ready_retry: "yt-dlp isn't ready. Try again in a moment",
     invalid_range: "Invalid range. Example: 2-5 (numbered from 1)",
     list_no_videos: "This list has no videos",
     added_none_from_list: "No videos were added from this list (already present or over the limit)",
     download_failed: "Download failed",
-    ffmpeg_needed_merge_mp3: "ffmpeg is needed to merge video or convert to MP3. Install ffmpeg in Settings",
+    ffmpeg_needed_merge_mp3: "ffmpeg is needed to merge video or convert audio. Install ffmpeg in Settings",
     ffmpeg_missing_merge: "Video and audio weren't merged because ffmpeg is missing. Install ffmpeg in Settings.",
     result_not_found: "Download finished but no result file was found",
     save_file_temp_replace_failed: "Couldn't save the file: couldn't replace the destination with the temp file",
@@ -1283,7 +1283,7 @@ const EN: Strings = Strings {
     probe_slot_failed: "Couldn't start fetching info. Try again later",
     ytdlp_no_response_120: "yt-dlp didn't respond within 120 seconds",
     ytdlp_bad_json: "Couldn't read yt-dlp's JSON data",
-    playlist_single_failed: "This URL is a playlist; can't download a single video",
+    playlist_single_failed: "This link is a playlist; can't download a single video",
     downloaded_sha_mismatch: "Downloaded file's SHA-256 doesn't match",
     extract_stream_cancelled: "Extraction was cancelled",
     invalid_zip: "Downloaded file is not a valid zip",
@@ -1347,8 +1347,8 @@ mod tests {
         assert_eq!(Lang::Vi.eta_minutes(3), "còn 3 phút");
         assert_eq!(Lang::En.eta_minutes(3), "3 min left");
         assert_eq!(Lang::En.list_status(10, 2, 8, Some(1)), "10 in list · 2 downloading · 8 waiting · 1 error");
-        assert_eq!(Lang::En.imported_urls(1), "Imported 1 URL from the file");
-        assert_eq!(Lang::En.imported_urls(2), "Imported 2 URLs from the file");
+        assert_eq!(Lang::En.imported_urls(1), "Imported 1 link from the file");
+        assert_eq!(Lang::En.imported_urls(2), "Imported 2 links from the file");
         assert_eq!(Lang::Vi.list_status(10, 2, 8, None), "10 trong danh sách · 2 đang tải · 8 chờ");
         assert_eq!(Lang::En.ffmpeg_queue_suffix(1), " 1 item will download automatically once installed.");
         assert_eq!(Lang::En.ffmpeg_queue_suffix(2), " 2 items will download automatically once installed.");

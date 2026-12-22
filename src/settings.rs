@@ -584,11 +584,11 @@ impl SponsorBlockMode {
                 Lang::En => "Off",
             },
             SponsorBlockMode::Remove => match lang {
-                Lang::Vi => "Cắt bỏ đoạn quảng cáo",
+                Lang::Vi => "Cắt bỏ đoạn tài trợ",
                 Lang::En => "Remove sponsor segments",
             },
             SponsorBlockMode::Mark => match lang {
-                Lang::Vi => "Đánh dấu thành chapter",
+                Lang::Vi => "Đánh dấu thành chương",
                 Lang::En => "Mark as chapters",
             },
         }

@@ -29,7 +29,7 @@
 - [Cài đặt](#cài-đặt)
 - [Cách sử dụng](#cách-sử-dụng)
 - [Tính năng](#tính-năng)
-- [Tùy chọn nâng cao](#tùy-chọn-nâng-cao)
+- [Tuỳ chọn nâng cao](#tuỳ-chọn-nâng-cao)
 - [Các công cụ đi kèm và cách cập nhật](#các-công-cụ-đi-kèm-và-cách-cập-nhật)
 - [Dữ liệu được lưu ở đâu](#dữ-liệu-được-lưu-ở-đâu)
 - [Lưu ý sử dụng](#lưu-ý-sử-dụng)
@@ -60,7 +60,7 @@ Trong gói zip có:
 | --- | --- |
 | `rust-yt-dlp-gui.exe` | Ứng dụng chính |
 | `ytdlp-check.exe` | Công cụ kiểm tra chạy bằng dòng lệnh (người dùng thông thường không cần dùng) |
-| `README.md`, `README.VI.md`, `LICENSE` | Hướng dẫn (tiếng Việt, tiếng Anh) và giấy phép |
+| `README.md`, `README.VI.md`, `LICENSE` | Hướng dẫn (tiếng Anh, tiếng Việt) và giấy phép |
 
 ## Cách sử dụng
 
@@ -76,7 +76,7 @@ Video được lưu vào thư mục Downloads (nếu không có thì lưu ra Des
 **Cài đặt**.
 
 Muốn bỏ một video khỏi danh sách, bấm nút X ở góc phải của video đó. Nút **Xoá danh sách** dọn tất cả video
-không còn đang tải.
+không đang tải.
 
 ### Thao tác với ô nhập link
 
@@ -116,24 +116,24 @@ một dòng riêng, dòng nào cũng phải bắt đầu bằng `ytsearch`.
     video nằm trong playlist, thẻ video có thêm nút **Lấy cả playlist**.
   - *Tải cả playlist/kênh:* luôn lấy toàn bộ danh sách.
   - *Chỉ một video:* chỉ lấy một video.
-- Tải cùng lúc tối đa 3 video. Các video còn lại xếp hàng chờ và vẫn hủy được.
+- Tải cùng lúc tối đa 3 video. Các video còn lại xếp hàng chờ và vẫn huỷ được.
 
 ### Theo dõi quá trình tải
 
 - Xem tiến trình, tốc độ và thời gian còn lại.
-- Hủy, thử lại hoặc tải lại từng video.
+- Huỷ, thử lại hoặc tải lại từng video.
 - Xem lại các file đã tải trong bảng **Đã tải**.
 
-## Tùy chọn nâng cao
+## Tuỳ chọn nâng cao
 
-Các tùy chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổi gì nếu chỉ tải video thông thường.
+Các tuỳ chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổi gì nếu chỉ tải video thông thường.
 
 ### Đăng nhập và kết nối
 
-| Tùy chọn | Khi nào dùng |
+| Tuỳ chọn | Khi nào dùng |
 | --- | --- |
 | Cookie từ trình duyệt | Khi trang web yêu cầu đăng nhập. Hỗ trợ Firefox, Chrome, Edge, Chromium, Brave, Opera, Vivaldi. |
-| File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khóa cookie). |
+| File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khoá cookie). |
 | Proxy | Khi cần đi qua máy chủ trung gian, ví dụ `socks5://127.0.0.1:1080`. |
 | Giới hạn tốc độ | Khi không muốn việc tải chiếm hết đường truyền, ví dụ `2M`. |
 | Số mảnh tải cùng lúc (mỗi video) | Tăng tốc với những video được chia thành nhiều mảnh. |
@@ -243,7 +243,7 @@ sang máy khác và dùng ngay.
 | `tools\` | yt-dlp, ffmpeg và Deno do ứng dụng tải về |
 | `tmp\` | File đang tải dở, tự xoá sau khi chuyển sang thư mục lưu. File chuyển thất bại được giữ ở `tmp\recovered\` |
 | `download-archive.txt` | Danh sách video đã tải (khi bật "Bỏ qua video đã tải trước đây") |
-| `settings.json` | Các tùy chọn của bạn |
+| `settings.json` | Các tuỳ chọn của bạn |
 | `history.json` | Danh sách file đã tải, hiển thị trong bảng **Đã tải** |
 
 Nếu thư mục chứa ứng dụng không cho phép ghi (ví dụ đặt trong `Program Files`), dữ liệu sẽ được lưu ở
@@ -292,7 +292,7 @@ cargo build --release          # tạo target\release\rust-yt-dlp-gui.exe
 pwsh -File build-release.ps1   # tạo dist\RustYtDlpGui-0.7.6-win64.zip
 ```
 
-### Đóng gói installer NSIS (tùy chọn)
+### Đóng gói installer NSIS (tuỳ chọn)
 
 Cần cài [NSIS](https://nsis.sourceforge.io/) trước:
 
@@ -331,7 +331,7 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 
 ### Tham số yt-dlp tương ứng
 
-| Tùy chọn trong ứng dụng | Tham số yt-dlp |
+| Tuỳ chọn trong ứng dụng | Tham số yt-dlp |
 | --- | --- |
 | Số mảnh tải cùng lúc (mỗi video) | `-N` |
 | Bỏ qua video đã tải trước đây | `--download-archive` |
@@ -353,7 +353,7 @@ src/
     cards.rs          vẽ danh sách thẻ video và vùng tiến trình
     history_panel.rs  panel "Đã tải"
     settings_ui.rs    panel Cài đặt và các mục công cụ
-  download.rs   quản lý phiên tải: dựng tham số yt-dlp, đọc tiến trình, hàng chờ, hủy, chuyển file kết quả
+  download.rs   quản lý phiên tải: dựng tham số yt-dlp, đọc tiến trình, hàng chờ, huỷ, chuyển file kết quả
   info.rs       lấy metadata (tiêu đề, thumbnail, danh sách chất lượng), dò playlist/kênh, dịch thông báo lỗi
   ytdlp.rs      tìm, tải và cập nhật binary yt-dlp từ GitHub Releases (kênh stable/nightly)
   ffmpeg.rs     phát hiện, tải và cập nhật ffmpeg
@@ -375,7 +375,7 @@ assets/
   fonts/        Inter (Regular, Bold) và DejaVu Sans (Regular, Bold, Mono), nhúng sẵn
                 để hiển thị đúng dấu tiếng Việt và các ký hiệu
   icon.ico      icon của ứng dụng (sinh bằng assets/make-icon.ps1)
-installer/      script NSIS cho bản cài Windows (tùy chọn)
+installer/      script NSIS cho bản cài Windows (tuỳ chọn)
 ```
 
 Mã nguồn có nhánh xử lý cho macOS và Linux (tên file binary, mở trình quản lý file), nhưng bản dựng chính thức và

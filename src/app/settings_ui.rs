@@ -554,7 +554,14 @@ impl App {
                     .lost_focus();
             setting_hint(ui, s.download_section_hint, pal);
 
-            setting_label(ui, "Chapter", pal);
+            setting_label(
+                ui,
+                match lang {
+                    Lang::Vi => "Chương",
+                    Lang::En => "Chapter",
+                },
+                pal,
+            );
             d.changed |= checkbox(
                 ui,
                 &mut self.settings.embed_chapters,

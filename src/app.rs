@@ -5101,7 +5101,7 @@ mod tests {
     #[test]
     fn format_eta_is_human_readable() {
         assert_eq!(format_eta(0, Lang::Vi), "");
-        assert_eq!(format_eta(45, Lang::Vi), "còn 45s");
+        assert_eq!(format_eta(45, Lang::Vi), "còn 45 giây");
         assert_eq!(format_eta(120, Lang::Vi), "còn 2 phút");
         assert_eq!(format_eta(3660, Lang::Vi), "còn 1 giờ 1 phút");
         assert_eq!(format_eta(120, Lang::En), "2 min left");
