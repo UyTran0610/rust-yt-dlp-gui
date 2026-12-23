@@ -21,7 +21,7 @@ pub async fn run(
 ) -> Result<()> {
     paths::ensure_dirs()?;
     // Giữ khoá phiên suốt lúc chạy: GUI mở sau đó sẽ thấy phiên này còn sống
-    // và không xoá thư mục tạm đang tải dở (xem `clear_dead_sessions`).
+    // và không xoá thư mục tạm đang tải dở (xem `clear_dead_sessions_for`).
     // Lấy khoá trước khi dọn thư mục tạm để GUI không xoá giữa chừng.
     let _session_lock = paths::SessionLock::session_only().ok();
     paths::clear_tmp_dir();

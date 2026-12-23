@@ -647,12 +647,12 @@ impl App {
                 std::process::exit(0);
             }
         };
-        let session_lock = Some(session_lock);
-        // Dọn thư mục tạm của các phiên đã chết ở nền: phiên trước tắt đột ngột
-        // giữa lúc tải dở có thể để lại hàng GB, xoá đồng bộ sẽ treo khởi động.
-        // Không clear_tmp_dir() ở đây: chạy sau clear_dead_sessions chậm sẽ xoá
-        // trúng thư mục tmp của lượt tải vừa bắt đầu ngay sau khi mở app.
-        rt.spawn_blocking(paths::clear_dead_sessions);
+        let mut session_lock = Some(session_lock);
+        // Dọn thư mục tạm của các phiên đã chết ở nền (spawn sau khi biết
+        // thư mục lưu, xem dưới): phiên trước tắt đột ngột có thể để lại
+        // hàng GB, xoá đồng bộ sẽ treo khởi động. Không clear_tmp_dir() ở
+        // đây: chạy sau khi dọn chậm sẽ xoá trúng thư mục tmp của lượt tải
+        // vừa bắt đầu ngay sau khi mở app.
         // File dự phòng yt-dlp.exe.<pid>.old sót của lần cập nhật trước:
         // tiến trình giữ nó đã chết nên giờ xoá được.
         rt.spawn_blocking(ytdlp::cleanup_stale_backups);
@@ -734,6 +734,14 @@ impl App {
         };
         let output_dir = settings.output_dir();
         let theme = settings.theme;
+        // Giữ khoá phiên ở gốc tạm của thư mục lưu trước khi dọn, để lượt
+        // quét nền không xoá nhầm thư mục của job bắt đầu ngay sau mở app.
+        if let Some(lock) = session_lock.as_mut() {
+            lock.lock_output(&output_dir);
+        }
+        // Dọn cả gốc tạm trong thư mục lưu khi khác ổ với app.
+        let cleanup_output_dir = output_dir.clone();
+        rt.spawn_blocking(move || paths::clear_dead_sessions_for(&cleanup_output_dir));
 
         // Chỉ bản quản lý/cạnh exe vào cấu hình ngay: tải bấm trước khi
         // `ffmpeg -version` ở nền xong vẫn được truyền --ffmpeg-location.
@@ -1986,10 +1994,21 @@ impl App {
             Err(_) => return,
         };
         if let Some(dir) = output_dir {
+            let old_dir = self.output_dir.clone();
             self.output_dir = dir;
             self.settings.set_output_dir(self.output_dir.clone());
             self.save_settings();
             self.manager.set_output_dir(self.output_dir.clone());
+            if self.output_dir != old_dir {
+                // Giữ khoá gốc mới suốt phiên và dọn gốc cũ ở nền: khoá cũ
+                // còn trong SessionLock nên lượt dọn không xoá nhầm job
+                // đang tải vào thư mục lưu cũ.
+                if let Some(lock) = self._session_lock.as_mut() {
+                    lock.lock_output(&self.output_dir);
+                }
+                self.rt
+                    .spawn_blocking(move || paths::clear_dead_sessions_for(&old_dir));
+            }
         }
         match import {
             Some(Ok(urls)) => self.merge_imported_urls(urls),

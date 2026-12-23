@@ -101,7 +101,9 @@ impl History {
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self)?;
+        // Ghi lại toàn bộ mỗi đợt hoàn tất: JSON gọn một dòng thay vì định
+        // dạng đẹp để file (tối đa 2.000 mục) nhỏ hơn mỗi lượt ghi.
+        let text = serde_json::to_string(self)?;
         paths::write_file_atomic(path, text.as_bytes())?;
         Ok(())
     }
@@ -257,6 +259,20 @@ mod tests {
         assert_eq!(history.items[0].title, "A");
         assert!(path.is_file(), "file còn lành phải giữ nguyên");
         assert!(!dir.join("history.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_saves_compact_json() {
+        // Ghi lặp toàn file mỗi đợt: bỏ định dạng đẹp để file nhỏ hơn.
+        let dir = temp_dir("compact");
+        let path = dir.join("history.json");
+        let mut history = History::default();
+        history.add(item("a.mp4", "A"));
+        history.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\n'), "history phải lưu JSON gọn một dòng: {text}");
+        assert_eq!(History::load_from(&path).unwrap().items.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

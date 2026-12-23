@@ -881,15 +881,6 @@ async fn run_job(
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
         return;
     }
-    let tmp_dir = paths::session_tmp_dir().join(&id);
-    if let Err(e) = tokio::fs::create_dir_all(&tmp_dir).await {
-        ctx.patch(&id, |j| {
-            j.status = JobStatus::Error;
-            j.error = Some(lang.download_dir_create_failed(e));
-        });
-        return;
-    }
-
     let config = ctx
         .config
         .lock()
@@ -900,6 +891,24 @@ async fn run_job(
             ytdlp_version: None,
             output_dir: paths::default_output_dir(),
         });
+
+    // Thư mục tạm cùng ổ với thư mục lưu: khác ổ với app thì nằm trong thư
+    // mục lưu để chuyển file ra chỉ là rename, không chép lại hàng GB.
+    // Thư mục lưu chỉ-đọc/thiếu quyền: lùi về tmp cạnh exe như trước để job
+    // vẫn tải được và cất recovered ở đó thay vì chết trước khi tải.
+    let primary_root = paths::tmp_root_for(&config.output_dir);
+    let fallback_root = (primary_root != paths::tmp_dir()).then(paths::tmp_dir);
+    let (tmp_dir, recovered_dir) =
+        match prepare_job_tmp(&primary_root, fallback_root.as_deref(), &id).await {
+            Ok(v) => v,
+            Err(e) => {
+                ctx.patch(&id, |j| {
+                    j.status = JobStatus::Error;
+                    j.error = Some(lang.download_dir_create_failed(e));
+                });
+                return;
+            }
+        };
     let mut cmd = Command::new(&config.ytdlp);
     // Cấu hình người dùng bị bỏ qua: cài đặt trong app là nguồn sự thật duy
     // nhất — dùng chung thiết lập với `info::probe` (`apply_base`).
@@ -1145,8 +1154,8 @@ async fn run_job(
     let (media, extra) = produced;
     if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
         // File đã tải xong không được xoá vì lỗi thư mục lưu: đưa vào
-        // tmp\recovered (cleanup bỏ qua) và chỉ rõ đường dẫn trong lỗi.
-        let kept = stash_recovered(&media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(), lang)
+        // recovered của gốc tạm (cleanup bỏ qua) và chỉ rõ đường dẫn trong lỗi.
+        let kept = stash_recovered(&media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(), &recovered_dir, lang)
             .await
             .unwrap_or_else(|| tmp_dir.clone());
         ctx.patch(&id, |j| {
@@ -1177,7 +1186,7 @@ async fn run_job(
         // Chuyển file vào recovered để phiên sau không xoá mất, và ghi đường
         // dẫn vào lỗi — trước đây chỉ giữ ở tmp\<pid> rồi bị dọn lúc mở lại.
         let remaining = existing_files(&media).await;
-        let kept = stash_recovered(&remaining, lang)
+        let kept = stash_recovered(&remaining, &recovered_dir, lang)
             .await
             .unwrap_or_else(|| tmp_dir.clone());
         let base =
@@ -1215,7 +1224,7 @@ async fn run_job(
                 &media.iter().chain(extra.iter()).cloned().collect::<Vec<_>>(),
             )
             .await;
-            match stash_recovered(&remaining, lang).await {
+            match stash_recovered(&remaining, &recovered_dir, lang).await {
                 Some(kept) => Some(lang.error_kept_at(error, kept.display())),
                 None => Some(error),
             }
@@ -1259,14 +1268,33 @@ async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Đổi tên các file chưa chuyển được vào `tmp\recovered\` (rename cùng ổ
-/// nên không chép lại hàng GB, kể cả khi ổ đầy). Trả đường dẫn file đầu
-/// tiên đã giữ được; cleanup phiên sau bỏ qua thư mục này.
-async fn stash_recovered(files: &[PathBuf], lang: Lang) -> Option<PathBuf> {
-    stash_recovered_in(files, &paths::recovered_dir(), lang).await
+/// Tạo thư mục tạm của job trong gốc tạm chính; hỏng thì lùi về gốc dự
+/// phòng (kèm `recovered` của gốc đó) nếu có. Trả (thư mục tạm, recovered).
+async fn prepare_job_tmp(
+    primary_root: &Path,
+    fallback_root: Option<&Path>,
+    id: &str,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let tmp_dir = primary_root
+        .join(std::process::id().to_string())
+        .join(id);
+    match tokio::fs::create_dir_all(&tmp_dir).await {
+        Ok(()) => Ok((tmp_dir, primary_root.join("recovered"))),
+        Err(e) => {
+            let Some(root) = fallback_root else {
+                return Err(e);
+            };
+            let tmp_dir = root.join(std::process::id().to_string()).join(id);
+            tokio::fs::create_dir_all(&tmp_dir).await?;
+            Ok((tmp_dir, root.join("recovered")))
+        }
+    }
 }
 
-async fn stash_recovered_in(files: &[PathBuf], dir: &Path, lang: Lang) -> Option<PathBuf> {
+/// Đổi tên các file chưa chuyển được vào `<gốc tạm>\recovered\` (rename cùng
+/// ổ nên không chép lại hàng GB, kể cả khi ổ đầy). Trả đường dẫn file đầu
+/// tiên đã giữ được; cleanup phiên sau bỏ qua thư mục này.
+async fn stash_recovered(files: &[PathBuf], dir: &Path, lang: Lang) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
     }
@@ -2159,7 +2187,7 @@ mod tests {
     #[tokio::test]
     async fn stash_recovered_moves_file_out_of_session_tmp() {
         // File chuyển vào thư mục lưu thất bại phải nằm ở recovered —
-        // nơi clear_dead_sessions bỏ qua — thay vì chết ở tmp\<pid>.
+        // nơi clear_dead_sessions_for bỏ qua — thay vì chết ở tmp\<pid>.
         // Nguồn và đích cùng một cây temp riêng của test: không dùng thư
         // mục recovered thật (chung với test song song) và không đổi ổ.
         let root = std::env::temp_dir().join(format!(
@@ -2173,7 +2201,7 @@ mod tests {
         let src = src_dir.join("video [x].mp4");
         tokio::fs::write(&src, b"data").await.unwrap();
 
-        let kept = stash_recovered_in(std::slice::from_ref(&src), &dest_dir, Lang::Vi)
+        let kept = stash_recovered(std::slice::from_ref(&src), &dest_dir, Lang::Vi)
             .await
             .expect("phải giữ được file");
 
@@ -2202,8 +2230,8 @@ mod tests {
             srcs.push(src);
         }
         let (a, b) = tokio::join!(
-            stash_recovered_in(std::slice::from_ref(&srcs[0]), &dest_dir, Lang::Vi),
-            stash_recovered_in(std::slice::from_ref(&srcs[1]), &dest_dir, Lang::Vi),
+            stash_recovered(std::slice::from_ref(&srcs[0]), &dest_dir, Lang::Vi),
+            stash_recovered(std::slice::from_ref(&srcs[1]), &dest_dir, Lang::Vi),
         );
         let kept_a = a.expect("job1 phải giữ được file");
         let kept_b = b.expect("job2 phải giữ được file");
@@ -2214,6 +2242,54 @@ mod tests {
         ];
         contents.sort();
         assert_eq!(contents, vec![b"hai".to_vec(), b"mot".to_vec()]);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_job_tmp_prefers_primary_root() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-jobtmp-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let primary = root.join("primary");
+        let fallback = root.join("fallback");
+        let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
+            .await
+            .unwrap();
+        assert_eq!(
+            tmp_dir,
+            primary.join(std::process::id().to_string()).join("job1")
+        );
+        assert!(tmp_dir.is_dir());
+        assert_eq!(recovered, primary.join("recovered"));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_job_tmp_falls_back_when_primary_blocked() {
+        // Thư mục lưu chỉ-đọc: đường pid trong gốc tạm là file thường nên
+        // tạo thư mục hỏng — phải lùi về gốc dự phòng cạnh exe như trước.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-jobtmp-fallback-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let primary = root.join("primary");
+        tokio::fs::create_dir_all(&primary).await.unwrap();
+        tokio::fs::write(primary.join(std::process::id().to_string()), b"x")
+            .await
+            .unwrap();
+        let fallback = root.join("fallback");
+        let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
+            .await
+            .unwrap();
+        assert_eq!(
+            tmp_dir,
+            fallback.join(std::process::id().to_string()).join("job1")
+        );
+        assert!(tmp_dir.is_dir());
+        assert_eq!(recovered, fallback.join("recovered"));
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 

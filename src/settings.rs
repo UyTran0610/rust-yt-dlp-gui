@@ -688,6 +688,13 @@ impl Settings {
 
     fn save_to(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)?;
+        // Nội dung không đổi (thoát app, rời ô nhập không sửa) thì bỏ qua
+        // lượt ghi + ép đĩa: đây là chốt duy nhất, mọi nơi gọi đều hưởng lợi.
+        if let Ok(Some(existing)) = paths::read_json_text(path) {
+            if existing == text {
+                return Ok(());
+            }
+        }
         paths::write_file_atomic(path, text.as_bytes())?;
         Ok(())
     }
@@ -1059,6 +1066,41 @@ mod tests {
         assert_eq!(SponsorBlockMode::Off.label(Lang::En), "Off");
         assert_eq!(SponsorBlockMode::Remove.label(Lang::En), "Remove sponsor segments");
         assert_eq!(SponsorBlockMode::Mark.label(Lang::En), "Mark as chapters");
+    }
+
+    #[test]
+    fn save_to_skips_rewrite_when_content_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-dirty-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut s = Settings {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        s.save_to(&path).unwrap();
+        // Đánh mốc cũ: lưu lại cùng nội dung mà ghi đĩa thật thì mốc đổi.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        s.save_to(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            old,
+            "nội dung không đổi phải bỏ qua ghi đĩa"
+        );
+        s.theme = ThemeMode::Light;
+        s.save_to(&path).unwrap();
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            old,
+            "nội dung đổi thì phải ghi lại"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

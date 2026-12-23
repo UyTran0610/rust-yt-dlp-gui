@@ -1,7 +1,7 @@
 //! Đường dẫn thư mục, tên file và tiện ích mở file explorer.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const APP_NAME: &str = "rust-yt-dlp-gui";
@@ -46,11 +46,44 @@ pub fn session_tmp_dir() -> PathBuf {
     tmp_dir().join(std::process::id().to_string())
 }
 
-/// Nơi giữ các file đã tải xong nhưng chuyển vào thư mục lưu thất bại.
-/// `clear_dead_sessions` bỏ qua thư mục này để file không bị xoá ở lần mở sau.
-pub fn recovered_dir() -> PathBuf {
-    tmp_dir().join("recovered")
+/// Phần gốc ổ đĩa của đường dẫn (chữ hoa để `c:` và `C:` bằng nhau).
+fn volume_key(path: &Path) -> String {
+    let mut key = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                key.push_str(&prefix.as_os_str().to_string_lossy().to_uppercase())
+            }
+            Component::RootDir => key.push_str(&component.as_os_str().to_string_lossy()),
+            _ => break,
+        }
+    }
+    key
 }
+
+/// Hai đường dẫn có cùng ổ (rename giữa chúng không phải chép lại toàn bộ file).
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    volume_key(a) == volume_key(b)
+}
+
+/// Gốc thư mục tạm cho các job ghi vào `output_dir`: cùng ổ với app thì cạnh
+/// exe như cũ; khác ổ thì nằm trong thư mục lưu để đổi tên ra đích không
+/// thành chép lại hàng GB. Thư mục tạm của thư mục lưu cũ (đã đổi nơi lưu)
+/// không được dọn ở lần mở sau — chỉ còn thư mục ẩn rỗng/thư mục phiên chết.
+pub fn tmp_root_for(output_dir: &Path) -> PathBuf {
+    if same_volume(output_dir, &app_data_dir()) {
+        tmp_dir()
+    } else {
+        output_dir.join(".yt-dlp-gui-tmp")
+    }
+}
+
+/// Thư mục tạm riêng của tiến trình này trong gốc tạm của `output_dir`.
+pub fn session_tmp_dir_for(output_dir: &Path) -> PathBuf {
+    tmp_root_for(output_dir).join(std::process::id().to_string())
+}
+
+
 
 /// Giữ khoá thư mục tạm của phiên này suốt vòng đời app.
 ///
@@ -64,6 +97,9 @@ pub struct SessionLock {
     /// CLI kiểm tra chỉ giữ khoá phiên (`None` ở đây): GUI vẫn mở được nhưng
     /// lúc dọn phiên chết sẽ thấy CLI còn sống và không xoá thư mục tạm của CLI.
     _instance: Option<std::fs::File>,
+    /// Khoá phiên trong gốc tạm của thư mục lưu khác ổ (xem `lock_output`).
+    /// Giữ mọi khoá tới cuối phiên: đổi thư mục lưu không thả khoá cũ.
+    _output: Vec<std::fs::File>,
 }
 
 impl SessionLock {
@@ -91,6 +127,7 @@ impl SessionLock {
         Ok(Self {
             _file: file,
             _instance: Some(instance),
+            _output: Vec::new(),
         })
     }
 
@@ -104,7 +141,25 @@ impl SessionLock {
         Ok(Self {
             _file: Self::open(&dir.join(".lock"))?,
             _instance: None,
+            _output: Vec::new(),
         })
+    }
+
+    /// Giữ thêm khoá phiên ở gốc tạm của thư mục lưu suốt vòng đời phiên.
+    /// Mỗi lần đổi thư mục lưu giữ thêm một khoá, không thay khoá cũ:
+    /// lượt dọn nền của gốc cũ phải vẫn thấy phiên này sống, nếu không sẽ
+    /// xoá trúng job đang tải vào thư mục lưu cũ. Thất bại thì bỏ qua:
+    /// cùng ổ với app thì khoá phiên chính đã giữ file `.lock` này rồi.
+    pub fn lock_output(&mut self, output_dir: &Path) {
+        self.lock_output_in(&session_tmp_dir_for(output_dir));
+    }
+
+    fn lock_output_in(&mut self, dir: &Path) {
+        if std::fs::create_dir_all(dir).is_ok() {
+            if let Ok(file) = Self::open(&dir.join(".lock")) {
+                self._output.push(file);
+            }
+        }
     }
 
     fn is_alive(dir: &Path) -> bool {
@@ -138,8 +193,17 @@ fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
-pub fn clear_dead_sessions() {
-    clear_dead_sessions_in(&tmp_dir());
+/// Dọn phiên chết ở gốc tạm cạnh exe và, khi khác ổ, gốc tạm trong thư
+/// mục lưu của `output_dir`.
+pub fn clear_dead_sessions_for(output_dir: &Path) {
+    let mut roots = vec![tmp_dir()];
+    let output_root = tmp_root_for(output_dir);
+    if output_root != roots[0] {
+        roots.push(output_root);
+    }
+    for root in &roots {
+        clear_dead_sessions_in(root);
+    }
 }
 
 fn clear_dead_sessions_in(root: &Path) {
@@ -531,6 +595,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_volume_compares_only_the_root() {
+        assert!(same_volume(Path::new(r"C:\Users\a"), Path::new(r"C:\Videos")));
+        assert!(same_volume(Path::new(r"c:\Videos"), Path::new(r"C:\Users\a")));
+        #[cfg(windows)]
+        {
+            assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\b")));
+            assert!(same_volume(
+                Path::new(r"\\SERVER\Share\a"),
+                Path::new(r"\\server\share\b")
+            ));
+            assert!(!same_volume(
+                Path::new(r"\\SERVER\Share\a"),
+                Path::new(r"\\OTHER\Share\a")
+            ));
+        }
+        #[cfg(not(windows))]
+        assert!(same_volume(Path::new("/home/a"), Path::new("/mnt/b")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tmp_root_for_other_drive_lives_in_output_dir() {
+        // Cùng ổ với app: giữ tmp cạnh exe như cũ.
+        assert_eq!(tmp_root_for(&app_data_dir()), tmp_dir());
+        let drive = app_data_dir()
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_uppercase());
+        let other = if drive.as_deref() == Some("C:") {
+            r"D:\Videos"
+        } else {
+            r"C:\Videos"
+        };
+        let out = PathBuf::from(other);
+        assert_eq!(tmp_root_for(&out), out.join(".yt-dlp-gui-tmp"));
+        assert!(session_tmp_dir_for(&out).starts_with(out.join(".yt-dlp-gui-tmp")));
+        assert_eq!(
+            session_tmp_dir_for(&out)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref(),
+            std::process::id().to_string().as_str()
+        );
+    }
+
+    #[test]
+    fn clear_dead_sessions_in_cleans_output_tmp_root() {
+        // Gốc tạm trong thư mục lưu (khác ổ): phiên chết được dọn và file
+        // xong được cất vào recovered cùng gốc, file dở bị bỏ.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-output-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("recovered")).unwrap();
+        std::fs::write(root.join("recovered/keep.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("424242/job")).unwrap();
+        std::fs::write(root.join("424242/job/video.mp4"), b"data").unwrap();
+        std::fs::write(root.join("424242/job/video.mp4.part"), b"partial").unwrap();
+
+        clear_dead_sessions_in(&root);
+
+        assert_eq!(
+            std::fs::read(root.join("recovered/video.mp4")).unwrap(),
+            b"data"
+        );
+        assert!(root.join("recovered/keep.mp4").is_file());
+        assert!(!root.join("424242").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn session_tmp_dir_is_separated_by_process() {
         let session = session_tmp_dir();
         assert!(session.starts_with(tmp_dir()));
@@ -563,6 +700,27 @@ mod tests {
         drop(lock);
         assert!(!SessionLock::is_alive(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_output_keeps_previous_roots_locked() {
+        // Đổi thư mục lưu giữa phiên: khoá gốc cũ phải giữ tới cuối phiên,
+        // nếu không lượt dọn gốc cũ sẽ xoá thư mục của job còn đang chạy.
+        let base = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-lock-output-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut lock = SessionLock::session_only_in(&base.join("main")).unwrap();
+        lock.lock_output_in(&base.join("a"));
+        lock.lock_output_in(&base.join("b"));
+        assert!(SessionLock::is_alive(&base.join("a")));
+        assert!(SessionLock::is_alive(&base.join("b")));
+        drop(lock);
+        assert!(!SessionLock::is_alive(&base.join("a")));
+        assert!(!SessionLock::is_alive(&base.join("b")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
