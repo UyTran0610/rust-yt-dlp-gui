@@ -219,6 +219,8 @@ fn clear_dead_sessions_in(root: &Path) {
         // cuộc từ lâu) thì dọn để thư mục này không phình vô hạn.
         if path.file_name().is_some_and(|n| n == "recovered") {
             prune_recovered(&path);
+            // Rỗng rồi thì bỏ luôn để gốc rỗng dưới đây dọn được.
+            let _ = std::fs::remove_dir(&path);
             continue;
         }
         if !path.is_dir() || SessionLock::is_alive(&path) {
@@ -231,6 +233,10 @@ fn clear_dead_sessions_in(root: &Path) {
         stash_finished_files(&path, &root.join("recovered"));
         let _ = std::fs::remove_dir_all(&path);
     }
+    // Gốc rỗng là rác trong thư mục lưu khi khác ổ (`remove_dir` chỉ thành
+    // công khi rỗng: phiên sống, recovered còn file, hay `.instance.lock`
+    // ở gốc cạnh exe đều chặn lại).
+    let _ = std::fs::remove_dir(root);
 }
 
 /// File tải xong (không phải đuôi dở dang) trong thư mục phiên chết.
@@ -763,6 +769,34 @@ mod tests {
 
         assert!(root.join("recovered/keep.mp4").is_file());
         assert!(!root.join("dead-session").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_dead_sessions_removes_empty_root_but_keeps_recovered_root() {
+        // Gốc không còn gì (phiên chết đã dọn, không có recovered) thì bỏ
+        // luôn — đây là gốc ẩn trong thư mục lưu khi khác ổ. Còn recovered
+        // có file thì gốc phải ở lại.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-dead-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let bare = root.join("bare");
+        std::fs::create_dir_all(bare.join("424242/job")).unwrap();
+        std::fs::write(bare.join("424242/job/x.part"), b"x").unwrap();
+        clear_dead_sessions_in(&bare);
+        assert!(!bare.exists());
+
+        let kept = root.join("kept");
+        std::fs::create_dir_all(kept.join("recovered")).unwrap();
+        std::fs::write(kept.join("recovered/keep.mp4"), b"x").unwrap();
+        std::fs::create_dir_all(kept.join("424242/job")).unwrap();
+        std::fs::write(kept.join("424242/job/x.part"), b"x").unwrap();
+        clear_dead_sessions_in(&kept);
+        assert!(kept.join("recovered/keep.mp4").is_file());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

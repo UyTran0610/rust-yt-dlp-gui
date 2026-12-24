@@ -983,7 +983,7 @@ async fn run_job(
             drop(child);
         }
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        let _ = remove_job_tmp(&tmp_dir).await;
         return;
     }
 
@@ -1101,7 +1101,7 @@ async fn run_job(
 
     if ctx.is_cancelled(&id) {
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        let _ = remove_job_tmp(&tmp_dir).await;
         return;
     }
 
@@ -1121,7 +1121,7 @@ async fn run_job(
             j.status = JobStatus::Error;
             j.error = Some(message);
         });
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        let _ = remove_job_tmp(&tmp_dir).await;
         return;
     }
 
@@ -1132,7 +1132,7 @@ async fn run_job(
                 j.status = JobStatus::Error;
                 j.error = Some(lang.strings().ffmpeg_missing_merge.to_string());
             });
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            let _ = remove_job_tmp(&tmp_dir).await;
             return;
         }
         Produced::Empty => {
@@ -1141,7 +1141,7 @@ async fn run_job(
                 j.status = JobStatus::Error;
                 j.error = Some(message);
             });
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+            let _ = remove_job_tmp(&tmp_dir).await;
             return;
         }
     };
@@ -1173,7 +1173,7 @@ async fn run_job(
                 for done in &moved {
                     let _ = tokio::fs::remove_file(done).await;
                 }
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                let _ = remove_job_tmp(&tmp_dir).await;
                 return;
             }
             MoveProduced::Done {
@@ -1207,7 +1207,7 @@ async fn run_job(
                 for done in moved_media.iter().chain(moved_extra.iter()) {
                     let _ = tokio::fs::remove_file(done).await;
                 }
-                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                let _ = remove_job_tmp(&tmp_dir).await;
                 return;
             }
             MoveProduced::Done {
@@ -1240,7 +1240,7 @@ async fn run_job(
         for done in moved_media.iter().chain(moved_extra.iter()) {
             let _ = tokio::fs::remove_file(done).await;
         }
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        let _ = remove_job_tmp(&tmp_dir).await;
         return;
     }
 
@@ -1255,7 +1255,7 @@ async fn run_job(
         j.error = combined_error;
     });
 
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    let _ = remove_job_tmp(&tmp_dir).await;
 }
 
 async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
@@ -1289,6 +1289,13 @@ async fn prepare_job_tmp(
             Ok((tmp_dir, root.join("recovered")))
         }
     }
+}
+
+/// Xoá thư mục tạm của job. Thư mục phiên/gốc không dọn ở đây: thư mục
+/// phiên chứa `.lock` giữ cả phiên nên `remove_dir` không bao giờ thành
+/// công lúc đang chạy — dọn ở `clear_dead_sessions_in` lúc khởi động.
+async fn remove_job_tmp(tmp_dir: &Path) {
+    let _ = tokio::fs::remove_dir_all(tmp_dir).await;
 }
 
 /// Đổi tên các file chưa chuyển được vào `<gốc tạm>\recovered\` (rename cùng
@@ -2293,6 +2300,32 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
+    #[tokio::test]
+    async fn remove_job_tmp_removes_only_job_dir() {
+        // Thư mục phiên thật chứa `.lock` giữ cả phiên và `recovered` nằm
+        // ở gốc: dọn job chỉ được xoá thư mục của job, giữ nguyên hai thứ đó.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-jobtmp-keep-{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let primary = root.join("primary");
+        let (tmp_dir, recovered) = prepare_job_tmp(&primary, None, "job1").await.unwrap();
+        tokio::fs::create_dir_all(&recovered).await.unwrap();
+        tokio::fs::write(recovered.join("keep.mp4"), b"x").await.unwrap();
+        tokio::fs::write(tmp_dir.parent().unwrap().join(".lock"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp_dir.join("video.mp4"), b"x").await.unwrap();
+
+        remove_job_tmp(&tmp_dir).await;
+
+        assert!(!tmp_dir.exists());
+        assert!(tmp_dir.parent().unwrap().join(".lock").is_file());
+        assert!(recovered.join("keep.mp4").is_file());
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
     #[test]
     fn template_path_cannot_escape_tmp_dir() {
         assert_eq!(
@@ -3083,10 +3116,11 @@ fn main() {
             assert_eq!(wait_terminal(&manager2, &id2).await, JobStatus::Cancelled);
             std::env::remove_var("FAKE_YTDLP_SLEEP");
             assert_eq!(
-                std::fs::read_dir(&out_dir2).unwrap().count(),
+                output_entry_count(&out_dir2),
                 0,
                 "job bị huỷ không được để lại file trong thư mục lưu"
             );
+            assert_no_recovered_in(&out_dir2);
 
             // Pha 3: yt-dlp thoát lỗi sau khi đã ghi file vào thư mục tạm.
             std::env::set_var("FAKE_YTDLP_FAIL", "1");
@@ -3106,8 +3140,9 @@ fn main() {
             );
             assert_eq!(wait_terminal(&manager3, &id3).await, JobStatus::Error);
             std::env::remove_var("FAKE_YTDLP_FAIL");
-            assert_eq!(std::fs::read_dir(&out_dir3).unwrap().count(), 0);
-            wait_path_gone(&paths::session_tmp_dir().join(&id3)).await;
+            assert_eq!(output_entry_count(&out_dir3), 0);
+            assert_no_recovered_in(&out_dir3);
+            wait_path_gone(&paths::session_tmp_dir_for(&out_dir3).join(&id3)).await;
 
             // Pha 4: chỉ có mảnh chưa ghép, thoát 0 nhưng không có kết quả.
             std::env::set_var("FAKE_YTDLP_FRAGMENT", "1");
@@ -3127,8 +3162,9 @@ fn main() {
             );
             assert_eq!(wait_terminal(&manager4, &id4).await, JobStatus::Error);
             std::env::remove_var("FAKE_YTDLP_FRAGMENT");
-            assert_eq!(std::fs::read_dir(&out_dir4).unwrap().count(), 0);
-            wait_path_gone(&paths::session_tmp_dir().join(&id4)).await;
+            assert_eq!(output_entry_count(&out_dir4), 0);
+            assert_no_recovered_in(&out_dir4);
+            wait_path_gone(&paths::session_tmp_dir_for(&out_dir4).join(&id4)).await;
 
             // Pha 5: thoát 0 nhưng không có file nào (bị archive/lọc bỏ qua).
             std::env::set_var("FAKE_YTDLP_EMPTY", "1");
@@ -3148,10 +3184,30 @@ fn main() {
             );
             assert_eq!(wait_terminal(&manager5, &id5).await, JobStatus::Error);
             std::env::remove_var("FAKE_YTDLP_EMPTY");
-            assert_eq!(std::fs::read_dir(&out_dir5).unwrap().count(), 0);
-            wait_path_gone(&paths::session_tmp_dir().join(&id5)).await;
+            assert_eq!(output_entry_count(&out_dir5), 0);
+            assert_no_recovered_in(&out_dir5);
+            wait_path_gone(&paths::session_tmp_dir_for(&out_dir5).join(&id5)).await;
         });
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Entry trong thư mục lưu, bỏ gốc tmp ẩn `.yt-dlp-gui-tmp`: gốc này
+    /// còn sót hợp lệ khi `recovered/` trong đó chưa rỗng.
+    fn output_entry_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name() != ".yt-dlp-gui-tmp")
+            .count()
+    }
+
+    /// Pha huỷ/lỗi ở trên không dính lỗi chuyển file nên không được tạo
+    /// `recovered` trong gốc tmp ẩn (gốc có thể vô hình khi cùng ổ).
+    fn assert_no_recovered_in(dir: &Path) {
+        assert!(
+            !dir.join(".yt-dlp-gui-tmp").join("recovered").exists(),
+            "job này không được tạo recovered trong thư mục lưu"
+        );
     }
 
     async fn wait_path_gone(path: &Path) {
