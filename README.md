@@ -48,7 +48,7 @@ systems you have to install ffmpeg yourself.
 
 ## Installation
 
-1. Go to `Releases` and download `RustYtDlpGui-1.0.0-win64.zip`.
+1. Go to `Releases` and download `RustYtDlpGui-1.0.1-win64.zip`.
 2. Unzip it to any folder.
 3. Run `rust-yt-dlp-gui.exe`.
 
@@ -297,7 +297,7 @@ Requires Rust 1.95 or later (required by egui/eframe 0.37).
 git clone <repo>
 cd rust-yt-dlp-gui
 cargo build --release          # produces target\release\rust-yt-dlp-gui.exe
-pwsh -File build-release.ps1   # produces dist\RustYtDlpGui-1.0.0-win64.zip
+pwsh -File build-release.ps1   # produces dist\RustYtDlpGui-1.0.1-win64.zip
 ```
 
 ### Building an NSIS installer (optional)
@@ -306,7 +306,7 @@ Install [NSIS](https://nsis.sourceforge.io/) first:
 
 ```bash
 winget install --id NSIS.NSIS -e
-pwsh -File build-installer.ps1     # produces dist\RustYtDlpGui-1.0.0-setup.exe
+pwsh -File build-installer.ps1     # produces dist\RustYtDlpGui-1.0.1-setup.exe
 ```
 
 The installer installs per user into `%LOCALAPPDATA%\Programs\RustYtDlpGui`, creates Desktop and Start Menu
