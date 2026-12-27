@@ -373,6 +373,20 @@ impl App {
             }
             setting_hint(ui, s.video_codec_hint, pal);
 
+            setting_label(ui, s.video_container_label, pal);
+            let new_container = enum_combo(
+                ui,
+                "video_container",
+                self.settings.video_container,
+                &VideoContainer::all(),
+                |c| c.label(lang),
+            );
+            if let Some(c) = new_container {
+                self.settings.video_container = c;
+                d.changed = true;
+            }
+            setting_hint(ui, s.video_container_hint, pal);
+
             setting_label(ui, s.audio_format_label, pal);
             let new_audio = enum_combo(
                 ui,
@@ -628,6 +642,17 @@ impl App {
             d.changed |=
                 opt_text_field(ui, &mut self.settings.rate_limit, "2M", pal, lang).lost_focus();
             setting_hint(ui, s.rate_limit_hint, pal);
+
+            setting_label(ui, s.extra_args_label, pal);
+            d.changed |= opt_text_field(
+                ui,
+                &mut self.settings.extra_ytdlp_args,
+                "--impersonate chrome",
+                pal,
+                lang,
+            )
+            .lost_focus();
+            setting_hint(ui, s.extra_args_hint, pal);
 
             setting_label(ui, s.concurrent_fragments_label, pal);
             // 0 (mặc định) đã là 1 mảnh nên không liệt kê thêm lựa chọn "1".

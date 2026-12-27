@@ -28,7 +28,7 @@ use crate::urls::{
 };
 use crate::settings::{
     AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
-    SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
+    SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec, VideoContainer,
 };
 use crate::thumb::{cache_thumbnail, thumb_retry_due, thumb_uri, ThumbCache, ThumbCacheInner};
 #[cfg(test)]
@@ -906,6 +906,7 @@ impl App {
             js_runtime_choice: self.settings.js_runtime,
             ytdlp_version: self.tools.lock().ok().and_then(|t| t.ytdlp_version.clone()),
             playlist_limit: Some(MAX_INFO_PROBES),
+            extra_args: self.settings.extra_args(),
         }
     }
 

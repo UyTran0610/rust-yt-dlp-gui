@@ -223,6 +223,18 @@ fn clear_dead_sessions_in(root: &Path) {
             let _ = std::fs::remove_dir(&path);
             continue;
         }
+        // Thư mục resume giữ file dở dang theo khoá URL+format để tải lại
+        // nối tiếp: không dọn như phiên chết, chỉ bỏ khi quá cũ.
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("resume-"))
+        {
+            if resume_dir_expired(&path) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
         if !path.is_dir() || SessionLock::is_alive(&path) {
             continue;
         }
@@ -303,6 +315,28 @@ const RECOVERED_MAX_AGE_SECS: u64 = 30 * 24 * 3600;
 fn recovered_file_expired(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
     now.duration_since(modified)
         .is_ok_and(|d| d.as_secs() > RECOVERED_MAX_AGE_SECS)
+}
+
+/// Thư mục resume không động tới quá 7 ngày coi như người dùng đã bỏ lượt đó.
+const RESUME_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+fn resume_dir_expired(dir: &Path) -> bool {
+    let now = std::time::SystemTime::now();
+    // Ngày mới nhất trong các file con quyết định; thư mục rỗng mới xét
+    // mtime của chính thư mục.
+    let mut newest: Option<std::time::SystemTime> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                newest = Some(newest.map_or(modified, |n| n.max(modified)));
+            }
+        }
+    }
+    let newest = newest
+        .or_else(|| std::fs::metadata(dir).and_then(|m| m.modified()).ok())
+        .unwrap_or(now);
+    now.duration_since(newest)
+        .is_ok_and(|d| d.as_secs() > RESUME_MAX_AGE_SECS)
 }
 
 fn prune_recovered(dir: &Path) {
@@ -837,6 +871,38 @@ mod tests {
         assert!(recovered_file_expired(stale, now));
         // Mốc tương lai (đồng hồ lệch) không bao giờ hết hạn.
         assert!(!recovered_file_expired(now + std::time::Duration::from_secs(3600), now));
+    }
+
+    #[test]
+    fn resume_dirs_survive_cleanup_until_stale() {
+        // File resume mới phải ở lại để phiên sau nối tiếp; quá 7 ngày thì dọn.
+        let root = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-resume-keep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fresh = root.join("resume-fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("video.mp4.part"), b"x").unwrap();
+        let stale = root.join("resume-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        let stale_file = stale.join("video.mp4.part");
+        std::fs::write(&stale_file, b"x").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(RESUME_MAX_AGE_SECS + 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // Thư mục tự nó không cần già: file con cũ là đủ (xem resume_dir_expired).
+
+        clear_dead_sessions_in(&root);
+
+        assert!(fresh.join("video.mp4.part").is_file());
+        assert!(!stale.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

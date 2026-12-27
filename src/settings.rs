@@ -191,6 +191,43 @@ impl VideoCodec {
     }
 }
 
+/// Container khi ghép video + âm thanh (`--merge-output-format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoContainer {
+    /// MP4 — phổ biến nhất, mặc định như trước đây.
+    #[default]
+    Mp4,
+    /// MKV giữ AV1/VP9 + Opus nguyên bản, tránh remux MP4 kém tương thích.
+    Mkv,
+    Webm,
+}
+
+impl VideoContainer {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            VideoContainer::Mp4 => match lang {
+                Lang::Vi => "MP4 (phổ biến nhất)",
+                Lang::En => "MP4 (most common)",
+            },
+            VideoContainer::Mkv => "MKV",
+            VideoContainer::Webm => "WebM",
+        }
+    }
+
+    pub fn yt_dlp_format(self) -> &'static str {
+        match self {
+            VideoContainer::Mp4 => "mp4",
+            VideoContainer::Mkv => "mkv",
+            VideoContainer::Webm => "webm",
+        }
+    }
+
+    pub fn all() -> [VideoContainer; 3] {
+        [VideoContainer::Mp4, VideoContainer::Mkv, VideoContainer::Webm]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaylistMode {
@@ -472,6 +509,8 @@ pub struct Settings {
     #[serde(default)]
     pub video_codec: VideoCodec,
     #[serde(default)]
+    pub video_container: VideoContainer,
+    #[serde(default)]
     pub cookie_source: CookieSource,
     /// Dùng thay cho cookie trình duyệt (file `cookies.txt` thắng).
     #[serde(default)]
@@ -544,6 +583,9 @@ pub struct Settings {
     /// Bộ lọc video, ví dụ `!is_live` hoặc `duration > 60`.
     #[serde(default)]
     pub match_filters: Option<String>,
+    /// Tham số yt-dlp bổ sung dùng chung dò + tải, ví dụ `--impersonate chrome`.
+    #[serde(default)]
+    pub extra_ytdlp_args: Option<String>,
     #[serde(default)]
     pub playlist_mode: PlaylistMode,
     #[serde(default)]
@@ -731,6 +773,11 @@ impl Settings {
             .filter(|v| !v.is_empty())
     }
 
+    /// Tham số bổ sung đã tách token và lọc cờ xung đột (xem `parse_extra_args`).
+    pub fn extra_args(&self) -> Vec<String> {
+        parse_extra_args(self.extra_ytdlp_args.as_deref().unwrap_or_default())
+    }
+
     /// Danh sách ngôn ngữ phụ đề hiện dùng (mặc định `vi,en.*`).
     pub fn effective_subtitle_langs(&self) -> Option<String> {
         match Self::trimmed(&self.subtitle_langs) {
@@ -741,6 +788,91 @@ impl Settings {
             None => None,
         }
     }
+}
+
+/// Tách ô "tham số yt-dlp bổ sung" thành token (hỗ trợ "..." và '...') và
+/// bỏ cờ app đã sở hữu — output (`-o`/`--output`, `-P`/`--paths`,
+/// `--progress-template`), cách chạy file (`--exec`, `-a`/`--batch-file`) và
+/// in/simulate (`--print`/`-O`, `-s`/`--simulate`/`--skip-download`) — kèm
+/// đúng số giá trị của cờ đó, để giá trị sót lại không thành URL lạ trước `--`.
+/// Trả số token giá trị phải bỏ sau cờ bị chặn, `None` nếu cờ được giữ.
+fn blocked_extra_arg(arg: &str) -> Option<usize> {
+    // Dạng --flag=giá trị: giá trị nằm ngay trong token, trừ --print-to-file
+    // còn nhận FILE ở token kế tiếp.
+    if let Some((flag, _)) = arg.split_once('=') {
+        if flag == "--print-to-file" {
+            return Some(1);
+        }
+        if matches!(
+            flag,
+            "--output"
+                | "--paths"
+                | "--exec"
+                | "--batch-file"
+                | "--print"
+                | "--progress-template"
+        ) {
+            return Some(0);
+        }
+    }
+    match arg {
+        "-s" | "--simulate" | "--skip-download" | "--no-download" => Some(0),
+        "--print-to-file" => Some(2),
+        "-o" | "-O" | "--output" | "-P" | "--paths" | "--exec" | "-a" | "--batch-file"
+        | "--print" | "--progress-template" => Some(1),
+        _ => match arg.as_bytes() {
+            // Cờ ngắn dính giá trị (`-oFILE`) hoặc gộp cờ (`-sx`): không có
+            // token giá trị riêng để bỏ.
+            [b'-', b'o' | b'O' | b'P' | b'a' | b's', ..] if !arg.starts_with("--") => Some(0),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn parse_extra_args(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if quote == Some('"') && ch == '\\' {
+            escaped = true;
+        } else if quote.is_some() {
+            if Some(ch) == quote {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut skip_values = 0usize;
+    for token in tokens {
+        if skip_values > 0 {
+            skip_values -= 1;
+            continue;
+        }
+        match blocked_extra_arg(&token) {
+            Some(values) => skip_values = values,
+            None => out.push(token),
+        }
+    }
+    out
 }
 
 /// Ngôn ngữ phụ đề mặc định khi bật tuỳ chọn phụ đề.
@@ -1101,6 +1233,45 @@ mod tests {
             "nội dung đổi thì phải ghi lại"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_container_maps_to_merge_format() {
+        assert_eq!(VideoContainer::default(), VideoContainer::Mp4);
+        assert_eq!(VideoContainer::Mp4.yt_dlp_format(), "mp4");
+        assert_eq!(VideoContainer::Mkv.yt_dlp_format(), "mkv");
+        assert_eq!(VideoContainer::Webm.yt_dlp_format(), "webm");
+        assert_eq!(VideoContainer::Mkv.label(Lang::En), "MKV");
+        let s: Settings = serde_json::from_str(r#"{"video_container":"webm"}"#).unwrap();
+        assert_eq!(s.video_container, VideoContainer::Webm);
+    }
+
+    #[test]
+    fn extra_args_parse_quotes_and_drop_conflicting_flags() {
+        assert_eq!(
+            parse_extra_args("--impersonate chrome --format-sort \"res,fps\" -N 4"),
+            ["--impersonate", "chrome", "--format-sort", "res,fps", "-N", "4"]
+        );
+        // Cờ xung đột bị bỏ kèm giá trị: giá trị không sót lại thành URL.
+        assert_eq!(
+            parse_extra_args("-o out.mkv --paths /tmp --exec \"echo x\" -a list.txt --print '%(title)s' -s --simulate --progress-template x --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("--output=out.mkv --batch-file=list.txt -oFILE --geo-bypass-country US"),
+            ["--geo-bypass-country", "US"]
+        );
+        // Alias của --print/--simulate và dạng = của --print-to-file cũng bị bỏ.
+        assert_eq!(
+            parse_extra_args("-O %(title)s --skip-download --no-download --print-to-file=T FILE --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(parse_extra_args("  "), Vec::<String>::new());
+        let s = Settings {
+            extra_ytdlp_args: Some("--impersonate chrome".into()),
+            ..Default::default()
+        };
+        assert_eq!(s.extra_args(), ["--impersonate", "chrome"]);
     }
 
     #[test]

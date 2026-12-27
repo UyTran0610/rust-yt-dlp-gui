@@ -201,7 +201,7 @@ impl Settings {
                 args.push("-f".into());
                 args.push(selector);
                 args.push("--merge-output-format".into());
-                args.push("mp4".into());
+                args.push(self.video_container.yt_dlp_format().into());
             }
         }
 
@@ -294,6 +294,7 @@ impl Settings {
             &self.proxy,
             self.js_runtime,
             ytdlp_version,
+            &self.extra_args(),
         ));
         args
     }
@@ -329,6 +330,7 @@ pub fn shared_ytdlp_args(
     proxy: &Option<String>,
     js_choice: JsRuntimeChoice,
     ytdlp_version: Option<&str>,
+    extra: &[String],
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     // File cookies.txt thắng trình duyệt: gửi cả hai thì lỗi trích cookie
@@ -345,6 +347,8 @@ pub fn shared_ytdlp_args(
         args.push(proxy);
     }
     args.extend(js_runtime_args(js_choice, ytdlp_version));
+    // Tham số người dùng tự thêm đi cuối: cờ lặp lại của yt-dlp thắng ở lần cuối.
+    args.extend(extra.iter().cloned());
     args
 }
 
@@ -898,8 +902,33 @@ async fn run_job(
     // vẫn tải được và cất recovered ở đó thay vì chết trước khi tải.
     let primary_root = paths::tmp_root_for(&config.output_dir);
     let fallback_root = (primary_root != paths::tmp_dir()).then(paths::tmp_dir);
+    // Thư mục tạm theo khoá ổn định (URL + format + template) thay vì id job:
+    // tải lại sau lỗi dùng lại file `.part` dở dang để resume. Hai job cùng
+    // khoá chạy song song thì job sau lấy thư mục riêng theo id, tránh hai
+    // yt-dlp cùng ghi một file dở dang.
+    let resume_dir = resume_key(&url, mode, format_id.as_deref(), &options);
+    // Giữ chỗ ngay trong cùng khoá jobs: job xếp sau thấy trạng thái
+    // Downloading của job này và lấy thư mục riêng, kể cả khi job này chưa
+    // tới chỗ đặt Downloading sau khi spawn tiến trình con.
+    let dir_name = if ctx.jobs.lock().is_ok_and(|mut jobs| {
+        let conflict = jobs.iter().any(|j| {
+            j.id != id
+                && matches!(j.status, JobStatus::Downloading | JobStatus::Merging)
+                && resume_key(&j.url, j.mode, j.format_id.as_deref(), &j.options) == resume_dir
+        });
+        if !conflict {
+            if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
+                job.status = JobStatus::Downloading;
+            }
+        }
+        conflict
+    }) {
+        format!("{resume_dir}-{id}")
+    } else {
+        resume_dir
+    };
     let (tmp_dir, recovered_dir) =
-        match prepare_job_tmp(&primary_root, fallback_root.as_deref(), &id).await {
+        match prepare_job_tmp(&primary_root, fallback_root.as_deref(), &dir_name).await {
             Ok(v) => v,
             Err(e) => {
                 ctx.patch(&id, |j| {
@@ -1121,7 +1150,9 @@ async fn run_job(
             j.status = JobStatus::Error;
             j.error = Some(message);
         });
-        let _ = remove_job_tmp(&tmp_dir).await;
+        // Giữ thư mục tạm: tải lại cùng URL/format/template sẽ resume từ
+        // file `.part` dở dang thay vì tải lại từ đầu. Dọn ở lần tải thành
+        // công kế tiếp hoặc khi quá cũ lúc khởi động.
         return;
     }
 
@@ -1132,7 +1163,7 @@ async fn run_job(
                 j.status = JobStatus::Error;
                 j.error = Some(lang.strings().ffmpeg_missing_merge.to_string());
             });
-            let _ = remove_job_tmp(&tmp_dir).await;
+            // Giữ mảnh đã tải: cài ffmpeg xong tải lại sẽ ghép tiếp, khỏi tải lại.
             return;
         }
         Produced::Empty => {
@@ -1268,23 +1299,52 @@ async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Tên thư mục tạm ổn định theo URL + format + template (+ container, codec,
+/// khoảng tải và tham số bổ sung): tải lại sau lỗi tìm lại đúng thư mục
+/// `.part` dở dang để resume,
+/// kể cả sang phiên app khác. Hash FNV sẵn có (`thumb::stable_hash`) — chỉ là
+/// khoá thư mục, không cần mật mã.
+fn resume_key(
+    url: &str,
+    mode: FormatMode,
+    format_id: Option<&str>,
+    options: &Settings,
+) -> String {
+    let template = options
+        .filename_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(DEFAULT_FILENAME_TEMPLATE);
+    let section = Settings::trimmed(&options.download_sections).unwrap_or_default();
+    let mut key = format!(
+        "{url}\u{1f}{mode:?}\u{1f}{}\u{1f}{template}\u{1f}{}\u{1f}{:?}\u{1f}{section}",
+        format_id.unwrap_or_default(),
+        options.video_container.yt_dlp_format(),
+        options.video_codec,
+    );
+    key.push_str(&options.extra_args().join("\u{1f}"));
+    format!("resume-{:016x}", crate::thumb::stable_hash(&key))
+}
+
 /// Tạo thư mục tạm của job trong gốc tạm chính; hỏng thì lùi về gốc dự
 /// phòng (kèm `recovered` của gốc đó) nếu có. Trả (thư mục tạm, recovered).
+/// Tên thư mục là khoá resume ổn định (`resume_key`) nằm thẳng dưới gốc tạm —
+/// không theo pid để phiên sau vẫn resume được; lúc khởi động, thư mục này
+/// được miễn dọn phiên chết (xem `clear_dead_sessions_in`).
 async fn prepare_job_tmp(
     primary_root: &Path,
     fallback_root: Option<&Path>,
-    id: &str,
+    dir_name: &str,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    let tmp_dir = primary_root
-        .join(std::process::id().to_string())
-        .join(id);
+    let tmp_dir = primary_root.join(dir_name);
     match tokio::fs::create_dir_all(&tmp_dir).await {
         Ok(()) => Ok((tmp_dir, primary_root.join("recovered"))),
         Err(e) => {
             let Some(root) = fallback_root else {
                 return Err(e);
             };
-            let tmp_dir = root.join(std::process::id().to_string()).join(id);
+            let tmp_dir = root.join(dir_name);
             tokio::fs::create_dir_all(&tmp_dir).await?;
             Ok((tmp_dir, root.join("recovered")))
         }
@@ -1944,7 +2004,7 @@ pub fn copy_to(source: &Path, dest: &Path, lang: Lang) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{AudioFormat, VideoCodec};
+    use crate::settings::{AudioFormat, VideoCodec, VideoContainer};
 
     fn job(mode: FormatMode) -> Job {
         Job {
@@ -2264,10 +2324,7 @@ mod tests {
         let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
             .await
             .unwrap();
-        assert_eq!(
-            tmp_dir,
-            primary.join(std::process::id().to_string()).join("job1")
-        );
+        assert_eq!(tmp_dir, primary.join("job1"));
         assert!(tmp_dir.is_dir());
         assert_eq!(recovered, primary.join("recovered"));
         let _ = tokio::fs::remove_dir_all(&root).await;
@@ -2284,17 +2341,12 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
         let primary = root.join("primary");
         tokio::fs::create_dir_all(&primary).await.unwrap();
-        tokio::fs::write(primary.join(std::process::id().to_string()), b"x")
-            .await
-            .unwrap();
+        tokio::fs::write(primary.join("job1"), b"x").await.unwrap();
         let fallback = root.join("fallback");
         let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
             .await
             .unwrap();
-        assert_eq!(
-            tmp_dir,
-            fallback.join(std::process::id().to_string()).join("job1")
-        );
+        assert_eq!(tmp_dir, fallback.join("job1"));
         assert!(tmp_dir.is_dir());
         assert_eq!(recovered, fallback.join("recovered"));
         let _ = tokio::fs::remove_dir_all(&root).await;
@@ -2603,6 +2655,65 @@ mod tests {
         };
         let args = options.build_args(FormatMode::Video, None, None);
         assert!(args.iter().any(|a| a == "bestvideo+bestaudio/best"), "{args:?}");
+    }
+
+    #[test]
+    fn video_container_and_extra_args_reach_build_args() {
+        let options = Settings {
+            video_container: VideoContainer::Mkv,
+            extra_ytdlp_args: Some("--impersonate chrome -o evil.mkv".into()),
+            ..Default::default()
+        };
+        let args = options.build_args(FormatMode::Video, None, None);
+        assert!(
+            args.windows(2).any(|w| w == ["--merge-output-format", "mkv"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--impersonate", "chrome"]),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "evil.mkv"), "{args:?}");
+        // Audio không dùng container.
+        let args = options.build_args(FormatMode::Audio, None, None);
+        assert!(!args.iter().any(|a| a == "--merge-output-format"), "{args:?}");
+    }
+
+    #[test]
+    fn resume_key_is_stable_and_differs_by_format() {
+        let s = Settings::default();
+        let a = resume_key("https://x/v", FormatMode::Video, Some("137"), &s);
+        assert_eq!(a, resume_key("https://x/v", FormatMode::Video, Some("137"), &s));
+        assert!(a.starts_with("resume-"), "{a}");
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("248"), &s)
+        );
+        assert_ne!(
+            a,
+            resume_key("https://x/other", FormatMode::Video, Some("137"), &s)
+        );
+        let mkv = Settings {
+            video_container: VideoContainer::Mkv,
+            ..Default::default()
+        };
+        assert_ne!(a, resume_key("https://x/v", FormatMode::Video, Some("137"), &mkv));
+        let section = Settings {
+            download_sections: Some("60-120".into()),
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &section)
+        );
+        let compatible = Settings {
+            video_codec: VideoCodec::Compatible,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &compatible)
+        );
     }
 
     #[test]
