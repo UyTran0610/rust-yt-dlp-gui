@@ -118,7 +118,7 @@ impl App {
                     let rise = ((1.0 - t) * CARD_RISE).round();
                     // Mỗi thẻ phải nằm trong một phạm vi id riêng. `ui.scope` không
                     // tự sinh id khác nhau cho mỗi lần gọi trong vòng lặp, nên nếu
-                    // không đặt id riêng thì chip chất lượng, nút Tải, nút xoá của
+                    // không đặt id riêng thì menu chất lượng, nút Tải, nút xoá của
                     // các thẻ sẽ trùng id — egui chỉ giữ vị trí của thẻ cuối cùng
                     // và bấm vào thẻ khác sẽ không ăn.
                     ui.push_id(("card", card.uid), |ui| {
@@ -559,28 +559,6 @@ impl App {
                                     });
                                 }
 
-                                // Chip chất lượng — ẩn khi job đã bắt đầu vì lúc
-                                // đó đổi chất lượng không còn tác dụng.
-                                if self.mode == FormatMode::Video
-                                    && card.formats.len() > 1
-                                    && card.job.is_none()
-                                {
-                                    ui.add_space(6.0);
-                                    let items: Vec<(String, bool)> = card
-                                        .formats
-                                        .iter()
-                                        .map(|f| {
-                                            let active =
-                                                card.selected.as_deref() == Some(f.id.as_str());
-                                            (format_label(f), active)
-                                        })
-                                        .collect();
-                                    if let Some(picked) = chip_flow(ui, &items, card.uid, pal) {
-                                        actions.select =
-                                            Some((card.uid, card.formats[picked].id.clone()));
-                                    }
-                                }
-
                                 ui.add_space(6.0);
                                 // Checkbox chỉ hiện khi danh sách có nhiều video.
                                 self.render_job_area(ui, card, show_checkbox, pal, jobs, actions);
@@ -603,6 +581,10 @@ impl App {
         let lang = self.settings.language;
         let s = lang.strings();
         if self.waiting_ffmpeg.contains_key(&card.url) {
+            // Vẫn cho đổi chất lượng khi còn đang chờ, chưa có job.
+            if card.job.is_none() {
+                self.quality_menu(ui, card, pal, actions);
+            }
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(s.wait_ffmpeg_autodownload)
@@ -630,14 +612,18 @@ impl App {
                 primary_button(&label, pal)
             }
             .min_size(Vec2::new(150.0, 32.0));
-            if ui.add(button).clicked() {
-                actions.start = Some((
-                    card.uid,
-                    card.url.clone(),
-                    card.title.clone(),
-                    card.selected.clone(),
-                ));
-            }
+            // Cột hẹp thì nút tải tự xuống dòng dưới menu.
+            ui.horizontal_wrapped(|ui| {
+                self.quality_menu(ui, card, pal, actions);
+                if ui.add(button).clicked() {
+                    actions.start = Some((
+                        card.uid,
+                        card.url.clone(),
+                        card.title.clone(),
+                        card.selected.clone(),
+                    ));
+                }
+            });
             return;
         };
 
@@ -782,4 +768,191 @@ impl App {
         });
     }
 
+    /// Menu chọn chất lượng, mỗi dòng có dung lượng. MP3 không có lựa chọn này.
+    fn quality_menu(
+        &self,
+        ui: &mut egui::Ui,
+        card: &Card,
+        pal: &Palette,
+        actions: &mut CardActions,
+    ) {
+        if self.mode != FormatMode::Video || card.formats.len() <= 1 {
+            return;
+        }
+        let Some(current) = card
+            .formats
+            .iter()
+            .find(|f| card.selected.as_deref() == Some(f.id.as_str()))
+            .or_else(|| card.formats.first())
+        else {
+            return;
+        };
+        let label = format!("{}  ·  {}", quality_name(current), size_text(current));
+        // Tự dựng thay cho `ComboBox`: ComboBox cho menu nhảy sang bên cạnh nút
+        // khi trên lẫn dưới đều không đủ chỗ, và không cho tắt việc đó.
+        use egui::AtomExt as _;
+        let arrow = egui::Atom::paint(Vec2::splat(ui.spacing().icon_width), |ui, args| {
+            let r = Rect::from_center_size(args.rect.center(), Vec2::new(10.0, 6.0));
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![r.left_top(), r.right_top(), r.center_bottom()],
+                ui.visuals().widgets.inactive.fg_stroke.color,
+                Stroke::NONE,
+            ));
+        })
+        .atom_grow(true)
+        .atom_align(egui::Align2::RIGHT_CENTER);
+        let button = ui.add(
+            egui::Button::new((label.as_str(), arrow))
+                .min_size(Vec2::new(QUALITY_MENU_WIDTH, 32.0)),
+        );
+        button.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+            info.current_text_value = Some(label.clone());
+            info
+        });
+
+        // Chọn phía rộng hơn và co menu cho vừa, để nó không phải đè lên nút.
+        let screen = ui.ctx().content_rect();
+        let chrome = ui.spacing().menu_margin.sum().y + QUALITY_MENU_GAP + 8.0;
+        let below = screen.bottom() - button.rect.bottom() - chrome;
+        let above = button.rect.top() - screen.top() - chrome;
+        let (align, room) = if below >= QUALITY_MENU_HEIGHT || below >= above {
+            (egui::RectAlign::BOTTOM_START, below)
+        } else {
+            (egui::RectAlign::TOP_START, above)
+        };
+        egui::Popup::menu(&button)
+            .align(align)
+            .align_alternatives(&[])
+            .gap(QUALITY_MENU_GAP)
+            .width(button.rect.width())
+            // Bấm vào vạch ngăn hay thanh cuộn không được đóng menu.
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(room.min(QUALITY_MENU_HEIGHT))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let mut group = None;
+                        for f in &card.formats {
+                            // Độ phân giải chỉ ghi ở dòng đầu nhóm cho dễ quét mắt.
+                            let key = (f.height, f.fps.is_some_and(|fps| fps.round() >= 50.0));
+                            let first = group != Some(key);
+                            if first && group.is_some() {
+                                ui.separator();
+                            }
+                            group = Some(key);
+                            if quality_row(ui, f, first, f.id == current.id, pal).clicked() {
+                                actions.select = Some((card.uid, f.id.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+    }
 }
+
+const QUALITY_MENU_WIDTH: f32 = 260.0;
+const QUALITY_MENU_HEIGHT: f32 = 420.0;
+const QUALITY_MENU_GAP: f32 = 4.0;
+
+/// Một dòng menu ba cột; tự vẽ để các cột thẳng hàng giữa các dòng.
+fn quality_row(
+    ui: &mut egui::Ui,
+    f: &info::FormatOption,
+    show_resolution: bool,
+    selected: bool,
+    pal: &Palette,
+) -> egui::Response {
+    // Rộng theo popup trừ viền/thanh cuộn, để cột dung lượng không bị che.
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().min(QUALITY_MENU_WIDTH), 26.0),
+        egui::Sense::click(),
+    );
+    let name = quality_name(f);
+    let size = size_text(f);
+    // Widget tự vẽ phải tự khai tên cho trình đọc màn hình.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            selected,
+            format!("{name} {size}"),
+        )
+    });
+    if selected {
+        ui.painter().rect_filled(rect, 6.0, pal.accent_soft);
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 6.0, pal.bg);
+    }
+    let font = egui::FontId::proportional(SIZE_SECONDARY);
+    let text = |x: f32, align: egui::Align2, value: &str, color| {
+        ui.painter()
+            .text(pos2(x, rect.center().y), align, value, font.clone(), color);
+    };
+    let (resolution, codec) = name.split_once(" · ").unwrap_or((name.as_str(), ""));
+    if show_resolution {
+        text(rect.left() + 8.0, egui::Align2::LEFT_CENTER, resolution, pal.fg);
+    }
+    text(rect.left() + 92.0, egui::Align2::LEFT_CENTER, codec, pal.muted);
+    text(rect.right() - 8.0, egui::Align2::RIGHT_CENTER, &size, pal.fg);
+    response
+}
+
+/// "2160p60 · VP9 HDR": bỏ đuôi file vì tải về luôn là video MP4.
+fn quality_name(f: &info::FormatOption) -> String {
+    let fps = match f.fps {
+        Some(fps) if fps.round() >= 50.0 => format!("{}", fps.round() as u64),
+        _ => String::new(),
+    };
+    let mut name = format!("{}p{fps}", f.height);
+    if !f.codec.is_empty() {
+        name.push_str(" · ");
+        name.push_str(&f.codec);
+    }
+    if f.hdr {
+        // Không codec thì HDR phải đứng sau " · " để cột thứ hai vẫn thấy được.
+        name.push_str(if f.codec.is_empty() { " · HDR" } else { " HDR" });
+    }
+    name
+}
+
+/// "~" là số yt-dlp báo, "≤" là trần suy từ bitrate, "—" là không tính được.
+fn size_text(f: &info::FormatOption) -> String {
+    let Some(bytes) = f.size_bytes else {
+        return "—".to_string();
+    };
+    let mark = if f.size_is_upper_bound { "≤" } else { "~" };
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 {
+        format!("{mark}{:.2} GB", mb / 1024.0)
+    } else {
+        format!("{mark}{mb:.1} MB")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(codec: &str, hdr: bool, fps: Option<f64>) -> info::FormatOption {
+        info::FormatOption {
+            id: "1".into(),
+            label: String::new(),
+            height: 1080,
+            fps,
+            size_bytes: None,
+            size_is_upper_bound: false,
+            codec: codec.into(),
+            hdr,
+        }
+    }
+
+    #[test]
+    fn quality_name_puts_hdr_in_codec_column_without_codec() {
+        assert_eq!(quality_name(&fmt("", true, None)), "1080p · HDR");
+        assert_eq!(quality_name(&fmt("VP9", true, Some(59.94))), "1080p60 · VP9 HDR");
+        assert_eq!(quality_name(&fmt("AVC", false, Some(49.6))), "1080p50 · AVC");
+    }
+}
+

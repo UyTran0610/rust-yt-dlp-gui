@@ -70,6 +70,11 @@ pub struct FormatOption {
     pub fps: Option<f64>,
     /// Dung lượng ước tính của video + luồng âm thanh tốt nhất.
     pub size_bytes: Option<u64>,
+    /// Suy từ `tbr` (thường là bitrate đỉnh của HLS) nên file thật hay nhỏ hơn.
+    pub size_is_upper_bound: bool,
+    /// Họ codec ("AVC", "VP9"…), rỗng khi JSON không có.
+    pub codec: String,
+    pub hdr: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -448,6 +453,7 @@ fn build_media_info(raw: RawInfo, opts: &FetchOptions) -> MediaInfo {
         uploader: raw.uploader.unwrap_or_default(),
         formats: build_formats(
             raw.formats.unwrap_or_default(),
+            raw.duration,
             opts.vcodec_prefix.as_deref(),
         ),
     }
@@ -469,13 +475,40 @@ struct VideoCandidate {
     height: u64,
     fps: Option<f64>,
     tbr: f64,
-    size: Option<u64>,
+    size: Option<(u64, bool)>,
+    exact_size: bool,
     /// Codec video (ví dụ "avc1.640028", "av01.0.08M.08").
     vcodec: String,
     /// Format này đã có sẵn luồng âm thanh (video + âm thanh chung một file).
     has_audio: bool,
     ext: Option<String>,
     dynamic_range: Option<String>,
+}
+
+/// (số byte, có phải suy từ `tbr` không). yt-dlp không tự điền `filesize_approx`
+/// cho định dạng manifest (m3u8/DASH) nên phải tự tính; `tbr` tính bằng kbit/s.
+fn estimate_size(f: &RawFormat, duration: Option<f64>) -> Option<(u64, bool)> {
+    if let Some(size) = f.filesize.or(f.filesize_approx) {
+        return Some((size, false));
+    }
+    let (tbr, secs) = (f.tbr?, duration?);
+    (tbr > 0.0 && secs > 0.0).then_some(((tbr * 125.0 * secs) as u64, true))
+}
+
+/// Thứ tự codec khi app tự chọn: tới 1080p lấy AVC vì máy nào cũng phát được;
+/// cao hơn thì YouTube không có AVC, lấy VP9 rồi mới tới AV1.
+fn codec_rank(height: u64, codec: &str) -> u8 {
+    let order: [&str; 3] = if height > 1080 {
+        ["VP9", "AV1", "HEVC"]
+    } else {
+        ["AVC", "VP9", "AV1"]
+    };
+    order.iter().position(|c| *c == codec).unwrap_or(order.len()) as u8
+}
+
+fn is_high_fps(fps: Option<f64>) -> bool {
+    // Làm tròn như nhãn hiển thị: 49.6 hiện "50" thì phải xếp nhóm fps cao.
+    fps.is_some_and(|f| f.round() >= 50.0)
 }
 
 /// Giữ lại format tốt nhất cho mỗi độ phân giải, sắp xếp giảm dần.
@@ -485,7 +518,11 @@ struct VideoCandidate {
 ///
 /// `vcodec_prefix` lọc theo codec (ví dụ "avc" để chỉ giữ H.264); nếu không
 /// có định dạng nào khớp thì giữ nguyên danh sách để không bị trống.
-fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<FormatOption> {
+fn build_formats(
+    raw: Vec<RawFormat>,
+    duration: Option<f64>,
+    vcodec_prefix: Option<&str>,
+) -> Vec<FormatOption> {
     let audio_size = raw
         .iter()
         .filter(|f| {
@@ -496,7 +533,7 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
                     .map(|c| c != "none")
                     .unwrap_or(false)
         })
-        .filter_map(|f| f.filesize.or(f.filesize_approx))
+        .filter_map(|f| estimate_size(f, duration))
         .max();
 
     let mut candidates: Vec<VideoCandidate> = Vec::new();
@@ -508,12 +545,14 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         let Some(id) = f.format_id.clone() else {
             continue;
         };
+        let size = estimate_size(&f, duration);
         candidates.push(VideoCandidate {
             id,
             height,
             fps: f.fps,
             tbr: f.tbr.unwrap_or(0.0),
-            size: f.filesize.or(f.filesize_approx),
+            size,
+            exact_size: f.filesize.is_some(),
             vcodec: f.vcodec.clone().unwrap_or_default(),
             has_audio: f
                 .acodec
@@ -542,13 +581,15 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
     for c in candidates {
         let key = (
             c.height,
-            c.fps.is_some_and(|f| f >= 50.0),
+            is_high_fps(c.fps),
             codec_family(&c.vcodec),
             is_hdr(c.dynamic_range.as_deref()),
         );
         match by_height.get_mut(&key) {
             Some(current) => {
-                if c.tbr > current.tbr {
+                // Bản có `filesize` thật (tải trực tiếp) thắng bản HLS cùng
+                // bậc: `tbr` của HLS bị đội lên nên so bitrate không công bằng.
+                if (c.exact_size, c.tbr) > (current.exact_size, current.tbr) {
                     *current = c;
                 }
             }
@@ -558,31 +599,33 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
         }
     }
 
-    // Sắp theo tbr trước khi map: sort ổn định ở dưới chỉ theo chiều cao/fps,
-    // nên cùng một bậc, bản tbr cao nhất đứng đầu (app mặc định chọn bản đầu)
-    // thay vì thứ tự bảng chữ cái của nhãn.
+    // Thứ tự này cũng là thứ tự trong menu; app mặc định chọn bản đầu nên codec
+    // ưu tiên đứng đầu bậc. So fps theo mốc để 29.97 và 30 không phá thứ tự.
     let mut winners: Vec<VideoCandidate> = by_height.into_values().collect();
     winners.sort_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.fps.partial_cmp(&a.fps).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| b.tbr.partial_cmp(&a.tbr).unwrap_or(std::cmp::Ordering::Equal))
+        let key = |c: &VideoCandidate| {
+            (
+                std::cmp::Reverse((c.height, is_high_fps(c.fps))),
+                is_hdr(c.dynamic_range.as_deref()),
+                codec_rank(c.height, &codec_family(&c.vcodec)),
+            )
+        };
+        key(a).cmp(&key(b)).then_with(|| b.tbr.total_cmp(&a.tbr))
     });
-    let mut out: Vec<FormatOption> = winners
+    winners
         .into_iter()
         .map(|c| {
-            let size = c.size.map(|s| {
-                if c.has_audio {
-                    s
-                } else {
-                    s.saturating_add(audio_size.unwrap_or(0))
-                }
-            });
+            let audio = audio_size.filter(|_| !c.has_audio);
+            let size = c
+                .size
+                .map(|(s, _)| s.saturating_add(audio.map_or(0, |a| a.0)));
+            let upper_bound = c.size.is_some_and(|s| s.1) || audio.is_some_and(|a| a.1);
+            let codec = codec_family(&c.vcodec);
             FormatOption {
                 label: format_label(
                     c.height,
                     c.fps,
-                    &codec_family(&c.vcodec),
+                    &codec,
                     c.ext.as_deref(),
                     c.dynamic_range.as_deref(),
                 ),
@@ -590,16 +633,12 @@ fn build_formats(raw: Vec<RawFormat>, vcodec_prefix: Option<&str>) -> Vec<Format
                 height: c.height,
                 fps: c.fps,
                 size_bytes: size,
+                size_is_upper_bound: size.is_some() && upper_bound,
+                codec,
+                hdr: is_hdr(c.dynamic_range.as_deref()),
             }
         })
-        .collect();
-    // Sort ổn định: trong cùng chiều cao/fps giữ thứ tự tbr đã sắp ở trên.
-    out.sort_by(|a, b| {
-        b.height
-            .cmp(&a.height)
-            .then_with(|| b.fps.partial_cmp(&a.fps).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    out
+        .collect()
 }
 
 /// Họ codec rút từ `vcodec` ("avc1.640028" → "AVC", "vp09..." → "VP9").
@@ -841,9 +880,10 @@ fn main() {
                 mk("399", "av01.0.08M.08", 1500.0, "mp4", Some("HDR10")),
             ],
             None,
+            None,
         );
         assert_eq!(formats.len(), 3, "{formats:?}");
-        // Cùng bậc 1080p30: bản đầu (mặc định của app) là tbr cao nhất, không theo nhãn.
+        // Cùng bậc 1080p30 SDR: bản đầu (mặc định của app) là AVC theo codec_rank, không theo nhãn.
         assert_eq!(formats[0].id, "137", "{formats:?}");
         let labels: Vec<&str> = formats.iter().map(|f| f.label.as_str()).collect();
         assert!(labels.contains(&"1080p · AVC · mp4"), "{labels:?}");
@@ -892,7 +932,7 @@ fn main() {
             },
         ];
 
-        let formats = build_formats(raw, None);
+        let formats = build_formats(raw, None, None);
         assert_eq!(formats.len(), 1);
         let f = &formats[0];
         assert_eq!(f.id, "137");
@@ -930,12 +970,23 @@ fn main() {
                 dynamic_range: None,
             },
         ];
-        let formats = build_formats(raw, None);
+        let formats = build_formats(raw, None, None);
         assert_eq!(formats.len(), 2, "{formats:?}");
         assert_eq!(formats[0].id, "299");
         assert_eq!(formats[0].label, "1080p60 · VP9");
         assert_eq!(formats[1].id, "248");
         assert_eq!(formats[1].label, "1080p · VP9");
+    }
+
+    #[test]
+    fn build_formats_groups_49_6fps_as_high_fps() {
+        // 49.6 làm tròn thành nhãn "50" nên không được gộp chung bậc với 30fps.
+        let mut hi = video("299", "avc1", 1080, 1000.0, Some(1));
+        hi.fps = Some(49.6);
+        let formats = build_formats(vec![video("137", "avc1", 1080, 4000.0, Some(1)), hi], None, None);
+        assert_eq!(formats.len(), 2, "{formats:?}");
+        assert_eq!(formats[0].id, "299");
+        assert_eq!(formats[0].label, "1080p50 · AVC");
     }
 
     #[test]
@@ -952,7 +1003,7 @@ fn main() {
             ext: None,
             dynamic_range: None,
         }];
-        let formats = build_formats(raw, None);
+        let formats = build_formats(raw, None, None);
         assert_eq!(formats[0].size_bytes, None);
         assert_eq!(formats[0].label, "720p · AVC");
     }
@@ -987,10 +1038,70 @@ fn main() {
                 dynamic_range: None,
             },
         ];
-        let formats = build_formats(raw, Some("avc"));
+        let formats = build_formats(raw, None, Some("avc"));
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].id, "248");
         assert_eq!(formats[0].size_bytes, Some(30_000_000));
+    }
+
+    fn video(id: &str, vcodec: &str, height: u64, tbr: f64, size: Option<u64>) -> RawFormat {
+        RawFormat {
+            format_id: Some(id.into()),
+            height: Some(height),
+            fps: Some(30.0),
+            vcodec: Some(vcodec.into()),
+            acodec: Some("none".into()),
+            tbr: Some(tbr),
+            filesize: size,
+            filesize_approx: None,
+            ext: None,
+            dynamic_range: None,
+        }
+    }
+
+    #[test]
+    fn build_formats_estimates_missing_size_from_tbr() {
+        // 1000 kbit/s trong 80 giây = 10 MB.
+        let formats = build_formats(
+            vec![video("614", "vp09", 1080, 1000.0, None)],
+            Some(80.0),
+            None,
+        );
+        assert_eq!(formats[0].size_bytes, Some(10_000_000));
+        assert!(formats[0].size_is_upper_bound);
+    }
+
+    #[test]
+    fn build_formats_prefers_exact_size_over_higher_tbr() {
+        let formats = build_formats(
+            vec![
+                video("hls", "vp09", 1080, 5000.0, None),
+                video("248", "vp09", 1080, 2000.0, Some(20_000_000)),
+            ],
+            Some(80.0),
+            None,
+        );
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].id, "248");
+        assert!(!formats[0].size_is_upper_bound);
+    }
+
+    #[test]
+    fn build_formats_lists_every_codec_sorted_by_resolution() {
+        let formats = build_formats(
+            vec![
+                video("136", "avc1", 720, 1000.0, Some(1)),
+                video("399", "av01", 1080, 3000.0, Some(1)),
+                video("401", "av01", 2160, 9000.0, Some(1)),
+                video("248", "vp09", 1080, 4000.0, Some(1)),
+                video("313", "vp09", 2160, 8000.0, Some(1)),
+                video("137", "avc1", 1080, 2000.0, Some(1)),
+            ],
+            None,
+            None,
+        );
+        let ids: Vec<&str> = formats.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["313", "401", "137", "248", "399", "136"]);
     }
 
     #[test]
