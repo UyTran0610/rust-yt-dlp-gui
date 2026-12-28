@@ -11,9 +11,14 @@ use crate::i18n::Lang;
 use crate::info::friendly_error;
 use crate::jsruntime::{self, JsRuntimeKind};
 use crate::paths;
+use crate::paths::split_name;
 use crate::settings::{
     CookieSource, JsRuntimeChoice, Settings, SponsorBlockMode, DEFAULT_SPONSORBLOCK_CATEGORIES,
 };
+
+/// Bộ đếm đặt tên file tạm khi chép file: hai lượt chép song song cùng đích
+/// không được dùng chung một file tạm rồi ghi trộn nội dung vào nhau.
+static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Số phiên tải được chạy đồng thời. Các phiên còn lại giữ trạng thái
 /// "Đang chờ" và vẫn huỷ được.
@@ -1075,6 +1080,16 @@ async fn run_job(
                         }
                         break;
                     }
+                    // Tiến trình cha đã thoát nhưng tiến trình con (ffmpeg)
+                    // giữ pipe stdout mở: EOF không bao giờ tới, vòng đọc phải
+                    // tự thoát theo trạng thái con thay vì chờ vô hạn.
+                    let exited = ctx.children.lock().is_ok_and(|mut map| {
+                        map.get_mut(&id)
+                            .is_some_and(|c| c.try_wait().is_ok_and(|o| o.is_some()))
+                    });
+                    if exited {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -1317,11 +1332,15 @@ fn resume_key(
         .filter(|t| !t.is_empty())
         .unwrap_or(DEFAULT_FILENAME_TEMPLATE);
     let section = Settings::trimmed(&options.download_sections).unwrap_or_default();
+    // Định dạng âm thanh/chất lượng MP3 cũng vào khoá: đổi MP3→FLAC mà dùng lại
+    // thư mục cũ thì file MP3 sót lại bị tính là kết quả của lượt FLAC.
     let mut key = format!(
-        "{url}\u{1f}{mode:?}\u{1f}{}\u{1f}{template}\u{1f}{}\u{1f}{:?}\u{1f}{section}",
+        "{url}\u{1f}{mode:?}\u{1f}{}\u{1f}{template}\u{1f}{}\u{1f}{:?}\u{1f}{section}\u{1f}{:?}\u{1f}{}",
         format_id.unwrap_or_default(),
         options.video_container.yt_dlp_format(),
         options.video_codec,
+        options.audio_format,
+        options.mp3_quality.audio_quality(),
     );
     key.push_str(&options.extra_args().join("\u{1f}"));
     format!("resume-{:016x}", crate::thumb::stable_hash(&key))
@@ -1461,7 +1480,7 @@ async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> 
 
     let media: Vec<PathBuf> = all
         .iter()
-        .filter(|p| !is_fragment(p) && !is_subtitle(p))
+        .filter(|p| !is_fragment(p) && !is_subtitle(p) && !is_sidecar_file(p))
         .cloned()
         .collect();
     let subs: Vec<PathBuf> = all
@@ -1547,6 +1566,24 @@ fn sort_by_preferred(files: &mut [PathBuf], mode: FormatMode) {
             .cmp(&rank(b))
             .then_with(|| a.file_name().cmp(&b.file_name()))
     });
+}
+
+/// File phụ do yt-dlp ghi kèm (`--write-info-json`, `--write-thumbnail`):
+/// không phải kết quả tải, đi vào thư mục lưu chỉ rác thêm mà còn có thể bị
+/// tính là media khi lượt tải bị bỏ qua nhưng vẫn thoát 0.
+fn is_sidecar_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".info.json") {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
 }
 
 fn is_subtitle(path: &Path) -> bool {
@@ -1722,9 +1759,6 @@ async fn copy_to_output(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| clean_name.to_string());
-    // Hai job cùng tên chạy song song dùng chung pid: thiếu bộ đếm thì cả
-    // hai ghi vào một file tạm rồi một job báo Done với nội dung trộn.
-    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_dest = paths::unique_path(
         dest_dir,
@@ -1809,15 +1843,6 @@ fn sanitize_template_path(template: &str) -> String {
     } else {
         parts.join("/")
     }
-}
-
-/// `None` nếu không có đuôi.
-fn split_name(name: &str) -> Option<(String, String)> {
-    let (stem, ext) = name.rsplit_once('.')?;
-    if ext.is_empty() || ext.len() > 5 {
-        return None;
-    }
-    Some((stem.to_string(), ext.to_string()))
 }
 
 /// File trung gian của yt-dlp không phải kết quả cuối.
@@ -1983,9 +2008,6 @@ pub fn copy_to(source: &Path, dest: &Path, lang: Lang) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "video".to_string());
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    // Thêm bộ đếm: hai lần "Lưu thành…" cùng đích trong một tiến trình cùng
-    // pid sẽ dùng chung một file tạm và ghi trộn nội dung vào nhau.
-    static COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = paths::unique_path(
         parent,
@@ -2146,6 +2168,29 @@ mod tests {
             find_produced_files(&dir, FormatMode::Video, false).await,
             Produced::OnlyFragments
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn produced_sidecar_files_are_not_media() {
+        // `--write-info-json`/`--write-thumbnail` để lại `.info.json`/`.jpg`
+        // trong thư mục tạm: không được tính là kết quả (lượt bị archive bỏ
+        // qua nhưng thoát 0 chỉ còn sidecar sẽ báo Done sai), cũng không
+        // được chuyển vào thư mục lưu cùng video thật.
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-sidecar-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("video.info.json"), b"{}").unwrap();
+        std::fs::write(dir.join("video.jpg"), b"x").unwrap();
+        assert!(matches!(
+            find_produced_files(&dir, FormatMode::Video, true).await,
+            Produced::Empty
+        ));
+        std::fs::write(dir.join("video.mp4"), b"y").unwrap();
+        match find_produced_files(&dir, FormatMode::Video, true).await {
+            Produced::Files { media, .. } => assert_eq!(media.len(), 1),
+            other => panic!("kỳ vọng một file media, có {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2714,6 +2759,24 @@ mod tests {
             a,
             resume_key("https://x/v", FormatMode::Video, Some("137"), &compatible)
         );
+        // Đổi định dạng âm thanh phải ra thư mục resume khác: file MP3 của lượt
+        // cũ còn sót trong thư mục cũ không được thành kết quả lượt FLAC.
+        let flac = Settings {
+            audio_format: AudioFormat::Flac,
+            ..Default::default()
+        };
+        assert_ne!(
+            resume_key("https://x/v", FormatMode::Audio, None, &s),
+            resume_key("https://x/v", FormatMode::Audio, None, &flac)
+        );
+        let mp3_128 = Settings {
+            mp3_quality: crate::settings::Mp3Quality::Low128,
+            ..Default::default()
+        };
+        assert_ne!(
+            resume_key("https://x/v", FormatMode::Audio, None, &s),
+            resume_key("https://x/v", FormatMode::Audio, None, &mp3_128)
+        );
     }
 
     #[test]
@@ -3126,8 +3189,8 @@ fn main() {
     let Some(o) = out.as_ref() else { return };
     let dest = std::path::Path::new(o).parent().unwrap();
     if std::env::var("FAKE_YTDLP_FAIL").is_ok() {
-        // Có file hoàn chỉnh trong thư mục tạm rồi thoát lỗi: nhánh lỗi vẫn
-        // phải dọn thư mục đó, không được để người dùng mất dung lượng.
+        // Có file hoàn chỉnh trong thư mục tạm rồi thoát lỗi: nhánh lỗi giữ
+        // thư mục tạm để lượt sau resume từ file dở dang.
         std::fs::write(dest.join("fake.mp4"), b"fake-video").unwrap();
         std::process::exit(1);
     }
@@ -3253,7 +3316,20 @@ fn main() {
             std::env::remove_var("FAKE_YTDLP_FAIL");
             assert_eq!(output_entry_count(&out_dir3), 0);
             assert_no_recovered_in(&out_dir3);
-            wait_path_gone(&paths::session_tmp_dir_for(&out_dir3).join(&id3)).await;
+            // Thư mục resume thật (theo khoá URL+format) phải còn để tải lại
+            // nối tiếp; đường dẫn theo id job cũ không còn tồn tại nên không
+            // kiểm tra bằng nó nữa.
+            let resume3 = paths::tmp_root_for(&out_dir3).join(resume_key(
+                "https://example.com/fake-error",
+                FormatMode::Video,
+                None,
+                &Settings::default(),
+            ));
+            assert!(
+                resume3.join("fake.mp4").is_file(),
+                "lượt lỗi phải giữ thư mục resume: {resume3:?}"
+            );
+            let _ = std::fs::remove_dir_all(&resume3);
 
             // Pha 4: chỉ có mảnh chưa ghép, thoát 0 nhưng không có kết quả.
             std::env::set_var("FAKE_YTDLP_FRAGMENT", "1");
@@ -3275,7 +3351,18 @@ fn main() {
             std::env::remove_var("FAKE_YTDLP_FRAGMENT");
             assert_eq!(output_entry_count(&out_dir4), 0);
             assert_no_recovered_in(&out_dir4);
-            wait_path_gone(&paths::session_tmp_dir_for(&out_dir4).join(&id4)).await;
+            // Chỉ còn mảnh chưa ghép: giữ lại để cài ffmpeg xong ghép tiếp.
+            let resume4 = paths::tmp_root_for(&out_dir4).join(resume_key(
+                "https://example.com/fake-fragment",
+                FormatMode::Video,
+                None,
+                &Settings::default(),
+            ));
+            assert!(
+                resume4.join("fake.f140.mp4").is_file(),
+                "thiếu ffmpeg phải giữ mảnh đã tải: {resume4:?}"
+            );
+            let _ = std::fs::remove_dir_all(&resume4);
 
             // Pha 5: thoát 0 nhưng không có file nào (bị archive/lọc bỏ qua).
             std::env::set_var("FAKE_YTDLP_EMPTY", "1");
@@ -3297,7 +3384,15 @@ fn main() {
             std::env::remove_var("FAKE_YTDLP_EMPTY");
             assert_eq!(output_entry_count(&out_dir5), 0);
             assert_no_recovered_in(&out_dir5);
-            wait_path_gone(&paths::session_tmp_dir_for(&out_dir5).join(&id5)).await;
+            wait_path_gone(
+                &paths::tmp_root_for(&out_dir5).join(resume_key(
+                    "https://example.com/fake-empty",
+                    FormatMode::Video,
+                    None,
+                    &Settings::default(),
+                )),
+            )
+            .await;
         });
         let _ = std::fs::remove_dir_all(&base);
     }

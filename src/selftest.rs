@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::download::{FormatMode, JobManager, JobStatus, ToolConfig};
 use crate::i18n::Lang;
-use crate::settings::{CookieSource, Settings, UpdateChannel};
+use crate::settings::{JsRuntimeChoice, Settings, UpdateChannel};
 use crate::{ffmpeg, info, jsruntime, paths, ytdlp};
 
 pub async fn run(
@@ -28,8 +28,18 @@ pub async fn run(
     println!("== Rust yt-dlp GUI: self test ==");
     println!("thư mục dữ liệu : {}", paths::app_data_dir().display());
 
-    let ytdlp = ytdlp::find_existing()
-        .or_else(|| paths::find_in_path(ytdlp::binary_name()))
+    // Đọc settings như GUI: CLI mà bỏ qua proxy/cookie/đường dẫn riêng sẽ báo
+    // lỗi mạng oan trên máy chỉ ra được mạng qua proxy.
+    let settings = match Settings::load_with_notice() {
+        Ok((s, Some(notice))) => {
+            println!("cảnh báo settings: {notice}");
+            s
+        }
+        Ok((s, None)) => s,
+        Err(_) => Settings::default(),
+    };
+
+    let ytdlp = resolve_tool_path(&settings.ytdlp_path, ytdlp::find_existing, ytdlp::binary_name())
         .unwrap_or_else(ytdlp::managed_path);
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
@@ -40,32 +50,46 @@ pub async fn run(
     }
     println!("yt-dlp version : {}", ytdlp::version(&ytdlp, Lang::Vi).await?);
 
-    if install_ffmpeg {
+    if install_ffmpeg && Settings::tool_path(&settings.ffmpeg_path).is_none() {
         println!("ffmpeg         : đang tải bản dựng mới nhất…");
         ffmpeg::install_latest(None, Lang::Vi).await?;
         println!("ffmpeg         : đã cài vào {}", ffmpeg::managed_path().display());
     }
-    match ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())) {
+    let ffmpeg_path = resolve_tool_path(
+        &settings.ffmpeg_path,
+        ffmpeg::find_existing,
+        ffmpeg::binary_name(),
+    );
+    match &ffmpeg_path {
         Some(p) => println!("ffmpeg         : {}", p.display()),
         None => println!("ffmpeg         : chưa cài (cần cho ghép video / MP3)"),
     }
 
     // 3. JavaScript runtime (Deno/Node) — cần cho YouTube từ yt-dlp 2025.11.12.
-    match jsruntime::resolve(crate::settings::JsRuntimeChoice::Auto) {
-        Some(rt) => println!(
-            "js runtime     : {} ({})",
-            rt.kind.label(),
-            rt.path.display()
-        ),
-        None => println!(
-            "js runtime     : chưa có (YouTube có thể thiếu định dạng chất lượng cao)"
-        ),
+    if settings.js_runtime == JsRuntimeChoice::None {
+        println!("js runtime     : tắt trong cài đặt");
+    } else {
+        match jsruntime::resolve(settings.js_runtime) {
+            Some(rt) => println!(
+                "js runtime     : {} ({})",
+                rt.kind.label(),
+                rt.path.display()
+            ),
+            None => println!(
+                "js runtime     : chưa có (YouTube có thể thiếu định dạng chất lượng cao)"
+            ),
+        }
     }
 
     if let Some(url) = url {
         println!("\n-- đọc metadata: {url}");
         let opts = info::FetchOptions {
-            cookie_source: CookieSource::None,
+            cookie_source: settings.cookie_source,
+            cookies_file: Settings::trimmed(&settings.cookies_file),
+            vcodec_prefix: settings.video_codec.vcodec_prefix().map(str::to_string),
+            proxy: Settings::trimmed(&settings.proxy),
+            js_runtime_choice: settings.js_runtime,
+            extra_args: settings.extra_args(),
             ytdlp_version: ytdlp::version(&ytdlp, Lang::Vi).await.ok(),
             // Trần như GUI: kênh lớn không tải+parse toàn bộ JSON phẳng.
             playlist_limit: Some(500),
@@ -103,17 +127,33 @@ pub async fn run(
             anyhow::bail!("--download cần một URL");
         };
         println!("\n-- tải thử: {url}");
-        run_download(&ytdlp, url, template).await?;
+        run_download(&ytdlp, ffmpeg_path, url, settings, template).await?;
     }
 
     println!("\nOK");
     Ok(())
 }
 
+/// Đường dẫn công cụ như GUI: riêng trong settings (chỉ khi có file thật) →
+/// bản app quản lý/cạnh exe → `PATH`.
+fn resolve_tool_path(
+    custom: &Option<String>,
+    managed: fn() -> Option<std::path::PathBuf>,
+    name: &str,
+) -> Option<std::path::PathBuf> {
+    Settings::tool_path(custom)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(managed)
+        .or_else(|| paths::find_in_path(name))
+}
+
 /// Chạy thử luồng tải đầy đủ: tiến trình → file tạm → đổi tên → chuyển sang thư mục lưu.
 async fn run_download(
     ytdlp: &std::path::Path,
+    ffmpeg_path: Option<std::path::PathBuf>,
     url: &str,
+    settings: Settings,
     template: Option<String>,
 ) -> Result<()> {
     let output_dir = paths::session_tmp_dir().join("selftest-output");
@@ -122,14 +162,14 @@ async fn run_download(
     let version = ytdlp::version(ytdlp, Lang::Vi).await.ok();
     let manager = Arc::new(JobManager::new_current(ToolConfig {
         ytdlp: ytdlp.to_path_buf(),
-        ffmpeg: ffmpeg::find_existing().or_else(|| paths::find_in_path(ffmpeg::binary_name())),
+        ffmpeg: ffmpeg_path,
         ytdlp_version: version,
         output_dir: output_dir.clone(),
     }));
     manager.set_options(Settings {
-        filename_template: template,
+        filename_template: template.or_else(|| settings.filename_template.clone()),
         language: Lang::Vi,
-        ..Default::default()
+        ..settings
     });
 
     let job_id = manager.start(url.to_string(), "selftest".to_string(), FormatMode::Video, None);

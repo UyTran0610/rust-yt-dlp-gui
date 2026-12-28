@@ -570,11 +570,20 @@ pub fn sanitize_filename_limit(name: &str, max_chars: usize) -> String {
     out
 }
 
+/// `None` nếu không có đuôi hợp lệ (rỗng hoặc dài hơn 5 ký tự).
+pub(crate) fn split_name(name: &str) -> Option<(String, String)> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() || ext.len() > 5 {
+        return None;
+    }
+    Some((stem.to_string(), ext.to_string()))
+}
+
 /// Trả về đường dẫn chưa tồn tại, tự thêm hậu tố " (1)", " (2)"...
 pub fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
-    let (stem, ext) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !e.is_empty() && e.len() <= 5 => (s.to_string(), format!(".{e}")),
-        _ => (file_name.to_string(), String::new()),
+    let (stem, ext) = match split_name(file_name) {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (file_name.to_string(), String::new()),
     };
     let mut candidate = dir.join(format!("{stem}{ext}"));
     let mut n = 1;

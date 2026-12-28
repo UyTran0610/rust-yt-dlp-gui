@@ -742,10 +742,12 @@ impl Settings {
     }
 
     pub fn output_dir(&self) -> PathBuf {
+        // Không kiểm tra is_dir ở đây: hàm này chạy trên luồng UI lúc mở app,
+        // thư mục lưu trên ổ mạng chết sẽ treo khởi động tới timeout của OS.
+        // Thư mục thiếu được tạo lại lúc tải (`create_dir_all` ở đường tải).
         self.output_dir
             .as_ref()
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
             .unwrap_or_else(paths::default_output_dir)
     }
 
@@ -796,37 +798,82 @@ impl Settings {
 /// in/simulate (`--print`/`-O`, `-s`/`--simulate`/`--skip-download`) — kèm
 /// đúng số giá trị của cờ đó, để giá trị sót lại không thành URL lạ trước `--`.
 /// Trả số token giá trị phải bỏ sau cờ bị chặn, `None` nếu cờ được giữ.
+///
+/// Chặn cả cờ chạy chương trình tùy ý (`--config-locations` nạp file cấu hình
+/// chứa `--exec` dù có `--ignore-config`, `--netrc-cmd`, `--ffmpeg-location`,
+/// `--js-runtimes`) và dạng viết tắt không mơ hồ của yt-dlp (`--config-loc`,
+/// `--js-runt` đều được yt-dlp chấp nhận) — khớp đúng tên thôi là lọt. Cờ ngắn
+/// gộp (`-xoFILE`, `-sx`) quét mọi ký tự trong cụm, không chỉ ký tự đầu.
 fn blocked_extra_arg(arg: &str) -> Option<usize> {
+    // (cờ dài, số token giá trị đi kèm khi không dùng dạng `=`)
+    const BLOCKED_LONG: &[(&str, usize)] = &[
+        ("--output", 1),
+        ("--paths", 1),
+        ("--exec", 1),
+        ("--batch-file", 1),
+        ("--print", 1),
+        ("--progress-template", 1),
+        ("--print-to-file", 2),
+        ("--config-locations", 1),
+        ("--netrc-cmd", 1),
+        ("--ffmpeg-location", 1),
+        ("--js-runtimes", 1),
+        ("--no-js-runtimes", 0),
+        ("--download-archive", 1),
+        ("--no-download-archive", 0),
+        ("--simulate", 0),
+        ("--skip-download", 0),
+        ("--no-download", 0),
+    ];
     // Dạng --flag=giá trị: giá trị nằm ngay trong token, trừ --print-to-file
     // còn nhận FILE ở token kế tiếp.
-    if let Some((flag, _)) = arg.split_once('=') {
-        if flag == "--print-to-file" {
-            return Some(1);
+    let skip_for = |blocked: &str, values: usize, has_eq: bool| {
+        if has_eq {
+            if blocked == "--print-to-file" {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        } else {
+            Some(values)
         }
-        if matches!(
-            flag,
-            "--output"
-                | "--paths"
-                | "--exec"
-                | "--batch-file"
-                | "--print"
-                | "--progress-template"
-        ) {
-            return Some(0);
+    };
+    if arg.starts_with("--") {
+        let (flag, has_eq) = match arg.split_once('=') {
+            Some((f, _)) => (f, true),
+            None => (arg, false),
+        };
+        for (blocked, values) in BLOCKED_LONG {
+            if flag == *blocked {
+                return skip_for(blocked, *values, has_eq);
+            }
+        }
+        // Viết tắt không mơ hồ (`--config-loc`): token là tiền tố của cờ bị chặn.
+        if flag.len() > 2 {
+            for (blocked, values) in BLOCKED_LONG {
+                if blocked.starts_with(flag) {
+                    return skip_for(blocked, *values, has_eq);
+                }
+            }
+        }
+        return None;
+    }
+    // Cờ ngắn, kể cả gộp cụm: gặp o/O/P/a thì phần còn lại của token là giá trị
+    // dính, đứng cuối cụm thì giá trị nằm ở token kế tiếp. `s` (simulate) không
+    // có giá trị.
+    if let Some(cluster) = arg.strip_prefix('-') {
+        let chars: Vec<char> = cluster.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            match c {
+                's' => return Some(0),
+                'o' | 'O' | 'P' | 'a' => {
+                    return Some(if i + 1 == chars.len() { 1 } else { 0 });
+                }
+                _ => {}
+            }
         }
     }
-    match arg {
-        "-s" | "--simulate" | "--skip-download" | "--no-download" => Some(0),
-        "--print-to-file" => Some(2),
-        "-o" | "-O" | "--output" | "-P" | "--paths" | "--exec" | "-a" | "--batch-file"
-        | "--print" | "--progress-template" => Some(1),
-        _ => match arg.as_bytes() {
-            // Cờ ngắn dính giá trị (`-oFILE`) hoặc gộp cờ (`-sx`): không có
-            // token giá trị riêng để bỏ.
-            [b'-', b'o' | b'O' | b'P' | b'a' | b's', ..] if !arg.starts_with("--") => Some(0),
-            _ => None,
-        },
-    }
+    None
 }
 
 pub(crate) fn parse_extra_args(text: &str) -> Vec<String> {
@@ -1264,6 +1311,20 @@ mod tests {
         // Alias của --print/--simulate và dạng = của --print-to-file cũng bị bỏ.
         assert_eq!(
             parse_extra_args("-O %(title)s --skip-download --no-download --print-to-file=T FILE --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        // Cờ chạy chương trình tùy ý bị chặn ở mọi dạng: đủ tên, `=`, viết tắt
+        // không mơ hồ và cụm ngắn (`-xo...` = `-x` + `-o`).
+        assert_eq!(
+            parse_extra_args("--config-locations x.conf --netrc-cmd id --ffmpeg-location /bin/x --js-runtimes deno:/bin/x --download-archive a.txt --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("--config-locations=x.conf --js-runtimes=deno:/bin/x --ffmpeg-loc /bin/x --config-loc y.conf --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("-xo out.mkv -sx --impersonate chrome"),
             ["--impersonate", "chrome"]
         );
         assert_eq!(parse_extra_args("  "), Vec::<String>::new());

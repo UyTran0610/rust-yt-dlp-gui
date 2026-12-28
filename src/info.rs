@@ -4,6 +4,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -208,10 +210,13 @@ fn playlist_items_arg(opts: &FetchOptions) -> Option<String> {
 const MAX_PROBE_STDOUT: usize = 32 * 1024 * 1024;
 
 /// Đọc stdout tới hạn `max`: vượt hạn thì bỏ, tránh giữ cả JSON khổng lồ.
+/// `cap_hit` báo cho vòng chờ ở `probe` giết tiến trình ngay: chỉ bail ở đây
+/// mà không giết thì `join!` vẫn chờ child thoát/hết 120 giây.
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     mut pipe: R,
     max: usize,
     lang: Lang,
+    cap_hit: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -222,6 +227,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.len() > max {
+            cap_hit.store(true, Ordering::Relaxed);
             bail!("{}", lang.probe_data_too_big(max / (1024 * 1024)));
         }
     }
@@ -280,9 +286,11 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> 
     // 120 giây chờ, không được để RAM phình theo.
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+    let cap_hit = Arc::new(AtomicBool::new(false));
+    let cap_hit_stdout = Arc::clone(&cap_hit);
     let read_stdout = async move {
         match stdout_pipe.as_mut() {
-            Some(pipe) => read_capped(pipe, MAX_PROBE_STDOUT, lang).await,
+            Some(pipe) => read_capped(pipe, MAX_PROBE_STDOUT, lang, &cap_hit_stdout).await,
             None => Ok(Vec::new()),
         }
     };
@@ -306,20 +314,39 @@ pub async fn probe(ytdlp: &Path, url: &str, opts: &FetchOptions, lang: Lang) -> 
         buf
     };
     let joined_fut = async { tokio::join!(read_stdout, read_stderr, child.wait()) };
-    let out = tokio::select! {
-        joined = joined_fut => {
-            let (stdout_res, stderr, status_res) = joined;
-            let stdout = stdout_res?;
-            let status = status_res
-                .with_context(|| lang.cannot_run(ytdlp.display()))?;
-            std::process::Output { status, stdout, stderr }
-        }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(120)) => {
-            if let Some(pid) = pid {
-                crate::proc::kill_tree_async(pid).await;
+    tokio::pin!(joined_fut);
+    // Hạn 120 giây giữ nguyên qua các nhịp poll 50ms ở dưới (sleep tạo lại mỗi
+    // vòng lặp sẽ tự lùi hạn mãi).
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(120));
+    tokio::pin!(deadline);
+    let mut cap_killed = false;
+    let out = loop {
+        tokio::select! {
+            joined = &mut joined_fut => {
+                let (stdout_res, stderr, status_res) = joined;
+                let stdout = stdout_res?;
+                let status = status_res
+                    .with_context(|| lang.cannot_run(ytdlp.display()))?;
+                break std::process::Output { status, stdout, stderr };
             }
-            guard.disarm();
-            bail!("{}", lang.strings().ytdlp_no_response_120);
+            _ = &mut deadline => {
+                if let Some(pid) = pid {
+                    crate::proc::kill_tree_async(pid).await;
+                }
+                guard.disarm();
+                bail!("{}", lang.strings().ytdlp_no_response_120);
+            }
+            // Trần stdout đã chạm: giết cây ngay thay vì chờ child tự thoát
+            // tới hết hạn. Lỗi trần vẫn về qua `stdout_res` ở nhánh trên.
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                if cap_hit.load(Ordering::Relaxed) && !cap_killed {
+                    cap_killed = true;
+                    if let Some(pid) = pid {
+                        crate::proc::kill_tree_async(pid).await;
+                    }
+                    guard.disarm();
+                }
+            }
         }
     };
     guard.disarm();
@@ -656,19 +683,31 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(8);
         writer.write_all(b"{}").await.unwrap();
         drop(writer);
-        assert_eq!(read_capped(reader, 32, Lang::Vi).await.unwrap(), b"{}");
+        let cap_hit = AtomicBool::new(false);
+        assert_eq!(
+            read_capped(reader, 32, Lang::Vi, &cap_hit).await.unwrap(),
+            b"{}"
+        );
+        assert!(!cap_hit.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
     async fn probe_stdout_over_cap_is_rejected() {
         // Extractor hỏng phun JSON khổng lồ: phải dừng đọc, không giữ hết RAM.
+        // Cờ chạm trần phải bật để `probe` giết tiến trình ngay thay vì chờ.
         let (mut writer, reader) = tokio::io::duplex(8);
         let write = async {
             let _ = writer.write_all(b"0123456789").await;
         };
-        let (read, ()) = tokio::join!(read_capped(reader, 4, Lang::Vi), write);
+        let cap_hit = Arc::new(AtomicBool::new(false));
+        let cap_hit_read = Arc::clone(&cap_hit);
+        let (read, ()) = tokio::join!(
+            read_capped(reader, 4, Lang::Vi, &cap_hit_read),
+            write
+        );
         let err = read.unwrap_err();
         assert!(err.to_string().contains("quá lớn"), "{err}");
+        assert!(cap_hit.load(Ordering::Relaxed));
     }
 
     #[cfg(windows)]

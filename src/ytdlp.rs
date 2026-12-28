@@ -158,6 +158,19 @@ pub(crate) async fn verify_and_extract_exe(
 /// `tools\<exe_name>.new`. Dùng chung cho ffmpeg/Deno để hai luồng cài
 /// không lệch nhau ở khâu tải-kiểm-giải nén; người gọi tự chạy thử và
 /// thay bản đang dùng bằng `replace_file`.
+/// Mười ký tự đầu của SHA-256 đã lọc ký tự lạ: hậu tố tên file tải dở để phần
+/// nối tiếp bằng `Range` chỉ nối vào đúng bản đang tải. Thiếu nó, bản dự phòng
+/// (ffmpeg BtbN) nối tiếp phần dở của bản chính (gyan.dev) thành file hỏng
+/// rồi trật SHA-256 — đúng lúc cần đường dự phòng nhất.
+fn digest_tag(digest: &str) -> String {
+    let trimmed = digest.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    hex.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_verify_extract(
     url: &str,
@@ -169,12 +182,19 @@ pub(crate) async fn download_verify_extract(
     progress: Option<&tokio::sync::mpsc::UnboundedSender<(u64, u64)>>,
     lang: Lang,
 ) -> Result<PathBuf> {
-    // Tên zip theo pid: GUI và ytdlp-check có thể cài cùng một công cụ song
-    // song (CLI chỉ giữ khoá phiên, xem `SessionLock::session_only`) — tên
-    // cố định sẽ bị hai tiến trình ghi cùng một file.
+    // Tên zip theo pid + thẻ digest: GUI và ytdlp-check có thể cài cùng một
+    // công cụ song song (CLI chỉ giữ khoá phiên, xem
+    // `SessionLock::session_only`) — tên cố định sẽ bị hai tiến trình ghi
+    // cùng một file. Thẻ digest tách phần dở của hai bản khác nhau.
+    let tag = digest_tag(digest);
+    let suffix = if tag.is_empty() {
+        std::process::id().to_string()
+    } else {
+        format!("{}-{tag}", std::process::id())
+    };
     let pid_zip = match zip_name.rsplit_once('.') {
-        Some((stem, ext)) => format!("{stem}-{}.{ext}", std::process::id()),
-        None => format!("{zip_name}-{}", std::process::id()),
+        Some((stem, ext)) => format!("{stem}-{suffix}.{ext}"),
+        None => format!("{zip_name}-{suffix}"),
     };
     let zip_path = paths::tools_dir().join(pid_zip);
     download_file(url, &zip_path, max_bytes, total_timeout, progress, lang).await?;
@@ -537,9 +557,13 @@ fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    // Hậu tố `<pid>` hoặc `<pid>-<digest-tag>` (file tải dở từ đợt đổi bản).
     let pid_suffix = |stem: &str, sep: char| {
         stem.rsplit_once(sep)
-            .map(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, pid)| {
+                let digits = pid.split_once('-').map(|(d, _)| d).unwrap_or(pid);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
             .unwrap_or(false)
     };
     for entry in entries.flatten() {
@@ -550,9 +574,19 @@ fn cleanup_stale_backups_in(dir: &Path, max_age: std::time::Duration) {
         let partial = name
             .strip_suffix(".new")
             .is_some_and(|stem| pid_suffix(stem, '.'));
-        let partial_zip = name
-            .strip_suffix(".zip")
-            .is_some_and(|stem| pid_suffix(stem, '-'));
+        // Zip dở mang thẻ digest sau pid (`<tên>-<pid>-<tag>.zip`): segment
+        // cuối là thẻ, segment trước nữa phải là pid toàn chữ số.
+        let partial_zip = name.strip_suffix(".zip").is_some_and(|stem| {
+            pid_suffix(stem, '-')
+                || match stem.rsplit_once('-') {
+                    Some((head, tag)) => {
+                        !tag.is_empty()
+                            && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+                            && pid_suffix(head, '-')
+                    }
+                    None => false,
+                }
+        });
         if backup.is_none() && !partial && !partial_zip {
             continue;
         }
@@ -660,8 +694,14 @@ pub async fn install_latest(
     paths::ensure_dirs()?;
     let release = latest_release(channel, lang).await?;
     let target = managed_path();
-    // Theo pid: xem `download_verify_extract`.
-    let tmp = paths::tools_dir().join(format!("{}.{}.new", binary_name(), std::process::id()));
+    // Theo pid + thẻ digest: xem `download_verify_extract`.
+    let tag = digest_tag(&release.digest);
+    let suffix = if tag.is_empty() {
+        std::process::id().to_string()
+    } else {
+        format!("{}-{tag}", std::process::id())
+    };
+    let tmp = paths::tools_dir().join(format!("{}.{suffix}.new", binary_name()));
 
     // Trần cao hơn dung lượng GitHub báo một chút: Content-Length từ CDN có
     // thể lệch vài byte, không nên vì thế bỏ cả file tải về.

@@ -9,8 +9,9 @@ use crate::i18n::Lang;
 use crate::settings::{Settings, UpdateChannel};
 use crate::{ffmpeg, jsruntime, ytdlp};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum ToolStatus {
+    #[default]
     Unknown,
     Missing,
     Ready,
@@ -18,8 +19,9 @@ pub enum ToolStatus {
     Failed(String),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub enum UpdateCheck {
+    #[default]
     Idle,
     Checking,
     UpToDate,
@@ -156,6 +158,7 @@ pub fn custom_tool_path_missing(
     }
 }
 
+#[derive(Default)]
 pub struct ToolState {
     pub ytdlp_path: Option<PathBuf>,
     pub ytdlp_version: Option<String>,
@@ -184,32 +187,6 @@ pub struct ToolState {
     pub js_version: Option<String>,
     pub js_status: ToolStatus,
     pub js_update: UpdateCheck,
-}
-
-impl Default for ToolState {
-    fn default() -> Self {
-        Self {
-            ytdlp_path: None,
-            ytdlp_version: None,
-            ytdlp_status: ToolStatus::Unknown,
-            ytdlp_update: UpdateCheck::Idle,
-            ytdlp_gen: 0,
-            ytdlp_custom_unprobed: false,
-            ytdlp_channel: None,
-            ytdlp_last_check_at: 0,
-            ffmpeg_path: None,
-            ffmpeg_version: None,
-            ffmpeg_status: ToolStatus::Unknown,
-            ffmpeg_update: UpdateCheck::Idle,
-            ffmpeg_gen: 0,
-            ffmpeg_custom_unprobed: false,
-            js_path: None,
-            js_kind: None,
-            js_version: None,
-            js_status: ToolStatus::Unknown,
-            js_update: UpdateCheck::Idle,
-        }
-    }
 }
 
 /// Claim quyền cài một công cụ: chỉ đặt Working và trả true nếu chưa ai cài.
