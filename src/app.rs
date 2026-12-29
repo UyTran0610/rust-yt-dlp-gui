@@ -27,8 +27,9 @@ use crate::urls::{
     parse_urls, should_offer_playlist, wants_single_video,
 };
 use crate::settings::{
-    AudioFormat, CookieSource, JsRuntimeChoice, Mp3Quality, PlaylistMode, Settings,
-    SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec, VideoContainer,
+    AudioFormat, CookieSource, JsRuntimeChoice, MAX_PLAYLIST_VIDEO_LIMIT, Mp3Quality,
+    PlaylistMode, Settings, SponsorBlockMode, ThemeMode, UiScale, UpdateChannel, VideoCodec,
+    VideoContainer,
 };
 use crate::thumb::{cache_thumbnail, thumb_retry_due, thumb_uri, ThumbCache, ThumbCacheInner};
 #[cfg(test)]
@@ -46,9 +47,8 @@ const REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2
 const FETCH_CONCURRENCY: usize = 4;
 /// Kết quả `is_file` của dòng lịch sử được giữ trong khoảng này thay vì chạm đĩa mỗi khung hình.
 const HISTORY_EXISTS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
-/// Số video trong playlist được lấy thông tin chi tiết trong một đợt.
-/// Kênh lớn có hàng nghìn video: không dò từng video (mỗi lần gọi yt-dlp
-/// tốn hàng giây), phần vượt sẽ báo lỗi rõ ràng thay vì treo đợt lấy tin.
+/// Trần số thẻ dò lại định dạng khi đổi codec trong một đợt. Đợt lấy thông
+/// tin playlist dùng số người dùng đặt (`Settings::effective_playlist_video_limit`).
 const MAX_INFO_PROBES: usize = 500;
 /// Trần số URL dò trong một đợt lấy thông tin (dán/import không giới hạn
 /// sẽ tạo hàng nghìn thẻ và dò hàng giờ).
@@ -271,19 +271,32 @@ struct SettingsSaveState {
     pending: Option<Settings>,
 }
 
-/// Thông báo nhỏ hiển thị dưới thanh điều khiển (dùng chung giữa UI và task nền).
+/// Thời gian một thông báo thường tự ẩn nếu người dùng không đóng tay.
+/// Lỗi không tự ẩn: nội dung dài, cần đọc và đóng tay.
+const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+fn notice_expired(set_at: std::time::Instant, now: std::time::Instant, is_error: bool) -> bool {
+    !is_error
+        && now
+            .checked_duration_since(set_at)
+            .is_some_and(|elapsed| elapsed >= NOTICE_TTL)
+}
+
+/// Thông báo nhỏ dạng toast ở góc dưới phải (dùng chung giữa UI và task nền).
 ///
 /// Mỗi lần đặt thông báo có một số thứ tự riêng để hiệu ứng hiện ra chạy lại,
 /// kể cả khi nội dung trùng với thông báo trước.
+type NoticeState = (String, bool, u64, std::time::Instant);
+
 #[derive(Clone, Default)]
-struct Notice(Arc<Mutex<Option<(String, bool, u64)>>>);
+struct Notice(Arc<Mutex<Option<NoticeState>>>);
 
 impl Notice {
     fn set(&self, text: impl Into<String>, is_error: bool) {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut n) = self.0.lock() {
-            *n = Some((text.into(), is_error, seq));
+            *n = Some((text.into(), is_error, seq, std::time::Instant::now()));
         }
     }
 
@@ -293,7 +306,17 @@ impl Notice {
         }
     }
 
-    fn get(&self) -> Option<(String, bool, u64)> {
+    /// Chỉ xoá khi vẫn là thông báo ở `seq` — task nền đặt thông báo mới
+    /// trong lúc khung này đang vẽ không bị xoá nhầm.
+    fn clear_if(&self, seq: u64) {
+        if let Ok(mut n) = self.0.lock() {
+            if n.as_ref().is_some_and(|(_, _, s, _)| *s == seq) {
+                *n = None;
+            }
+        }
+    }
+
+    fn get(&self) -> Option<NoticeState> {
         self.0.lock().ok().and_then(|n| n.clone())
     }
 }
@@ -503,6 +526,9 @@ pub struct App {
     pending_codec_refresh: Option<(PathBuf, info::FetchOptions)>,
     /// Context để các task nền gọi `forget_image` khi cache thumbnail evict.
     egui_ctx: egui::Context,
+    /// Chiều cao thanh trạng thái dưới đo mỗi khung — toast được nâng lên
+    /// phía trên thanh này thay vì che nó.
+    bottom_bar_height: f32,
     /// URL thumbnail đang tải (chặn spawn trùng/rải rác mỗi frame).
     thumb_inflight: Arc<Mutex<HashSet<String>>>,
     /// URL thumbnail tải lỗi kèm mốc lỗi — không thử lại vô hạn mỗi frame,
@@ -802,6 +828,7 @@ impl App {
             last_finished_failure: None,
             pending_codec_refresh: None,
             egui_ctx: cc.egui_ctx.clone(),
+            bottom_bar_height: 0.0,
             thumb_inflight: Arc::new(Mutex::new(HashSet::new())),
             thumb_failed: Arc::new(Mutex::new(HashMap::new())),
             history_exists: Arc::new(Mutex::new(HashMap::new())),
@@ -893,7 +920,7 @@ impl App {
             proxy: Settings::trimmed(&self.settings.proxy),
             js_runtime_choice: self.settings.js_runtime,
             ytdlp_version: self.tools.lock().ok().and_then(|t| t.ytdlp_version.clone()),
-            playlist_limit: Some(MAX_INFO_PROBES),
+            playlist_limit: Some(self.settings.effective_playlist_video_limit()),
             extra_args: self.settings.extra_args(),
         }
     }
@@ -1566,7 +1593,7 @@ impl App {
                 let unchanged = self
                     .notice
                     .get()
-                    .is_some_and(|(current, is_error, _)| current == text && is_error);
+                    .is_some_and(|(current, is_error, _, _)| current == text && is_error);
                 if !unchanged {
                     self.notice.set(text, true);
                 }
@@ -2313,6 +2340,9 @@ impl App {
         let notice = self.notice.clone();
         let egui_ctx = self.egui_ctx.clone();
         let fetch_opts = self.fetch_options();
+        // Chụp số video/playlist lúc bấm lấy: đổi cài đặt giữa đợt không
+        // làm ngân sách của đợt đang chạy lệch giữa các bước.
+        let playlist_limit = self.settings.effective_playlist_video_limit();
         let lang = self.settings.language;
 
         rt.spawn(async move {
@@ -2321,7 +2351,7 @@ impl App {
             //    trang cá nhân cũng được nhận diện đúng.
             // Ngân sách entry dùng chung cả đợt: playlist nào về cũng bị cắt
             // ngay trong `resolve_targets`, không giữ hàng nghìn entry chờ splice.
-            let entry_budget = Arc::new(AtomicUsize::new(MAX_INFO_PROBES));
+            let entry_budget = Arc::new(AtomicUsize::new(playlist_limit));
             let resolved = resolve_targets(&ytdlp, &pending, fetch_opts.clone(), playlist_mode, lang, &fetch_cancel, &entry_budget).await;
             if fetch_cancel.load(Ordering::Relaxed) {
                 fetching.store(false, Ordering::Relaxed);
@@ -2340,7 +2370,7 @@ impl App {
                 };
                 let mut existing: HashSet<String> =
                     cs.iter().map(|c| c.url.clone()).collect();
-                let mut budget = MAX_INFO_PROBES;
+                let mut budget = playlist_limit;
                 for (url, result, dropped) in &resolved {
                     let Ok(info::Probe::Playlist(list)) = result else {
                         continue;
@@ -2353,6 +2383,7 @@ impl App {
                         &list.entries,
                         lang,
                         *dropped,
+                        playlist_limit,
                         &mut budget,
                     );
                 }
@@ -2413,11 +2444,11 @@ impl App {
             }
 
             // 4. Lấy thông tin chi tiết cho các video trong playlist — 4 video
-            //    cùng lúc, tối đa `MAX_INFO_PROBES` video mỗi đợt.
-            let (targets, skipped) = split_probe_targets(targets, MAX_INFO_PROBES);
+            //    cùng lúc, tối đa `playlist_limit` video mỗi đợt.
+            let (targets, skipped) = split_probe_targets(targets, playlist_limit);
             let skipped_count = skipped.len();
             for url in &skipped {
-                set_card_error(&cards, url, &lang.batch_limit_card_error(MAX_INFO_PROBES));
+                set_card_error(&cards, url, &lang.batch_limit_card_error(playlist_limit));
             }
             let expected: HashSet<String> =
                 pending.iter().chain(targets.iter()).cloned().collect();
@@ -2506,7 +2537,7 @@ impl App {
                 String::new()
             };
             if truncated_count > 0 {
-                skipped_note.push_str(&lang.skipped_videos_note(truncated_count, MAX_INFO_PROBES));
+                skipped_note.push_str(&lang.skipped_videos_note(truncated_count, playlist_limit));
             }
             if failed == 0 {
                 notice.set(lang.fetched_ok(ok_count, &skipped_note), false);
@@ -3002,7 +3033,7 @@ impl App {
             cards.len()
         };
 
-        egui::Panel::bottom("status_bar")
+        let status_bar = egui::Panel::bottom("status_bar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(pal.bg)
@@ -3042,6 +3073,7 @@ impl App {
                     });
                 });
             });
+        self.bottom_bar_height = status_bar.response.rect.height();
     }
 
     fn central_panel(
@@ -3202,39 +3234,6 @@ impl App {
             .color(pal.muted),
         );
 
-        // Thông báo dạng "pill" có nền nhạt, dễ nhìn hơn dòng chữ trơn.
-        if let Some((text, is_error, seq)) = self.notice.get() {
-            let (fg, bg) = if is_error {
-                (pal.error, pal.error_soft)
-            } else {
-                (pal.success, pal.success_soft)
-            };
-            let t = appear_progress(ui, egui::Id::unique(("notice_appear", seq)), 0.25);
-            ui.scope(|ui| {
-                ui.multiply_opacity(t);
-                egui::Frame::new()
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if is_error { "!" } else { "✓" })
-                                    .bold_font()
-                                    .color(fg),
-                            );
-                            ui.label(RichText::new(text).color(fg).size(SIZE_SECONDARY));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if close_button(ui, 22.0, pal).on_hover_text(s.hide_notice).clicked() {
-                                    self.notice.clear();
-                                }
-                            });
-                        });
-                    });
-            });
-        }
-
         self.ffmpeg_banner(ui, pal);
 
         // Đang lấy đợt khác: giữ `pending_fetch` để `logic` chạy lại khi
@@ -3247,6 +3246,77 @@ impl App {
         {
             self.pending_fetch = false;
             self.fetch_all();
+        }
+    }
+
+    /// Toast thông báo ở góc dưới phải: nổi trên nội dung thay vì chiếm
+    /// một hàng trong cột giữa đẩy các phần khác xuống. Thông báo thường
+    /// tự ẩn sau `NOTICE_TTL` (lỗi thì không); hẹn vẽ lại đúng phần còn
+    /// lại để ẩn đúng giờ khi idle.
+    fn notice_toast(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let Some((text, is_error, seq, set_at)) = self.notice.get() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if notice_expired(set_at, now, is_error) {
+            self.notice.clear_if(seq);
+            return;
+        }
+        if !is_error {
+            let elapsed = now.checked_duration_since(set_at).unwrap_or_default();
+            ui.ctx()
+                .request_repaint_after(NOTICE_TTL.checked_sub(elapsed).unwrap_or_default());
+        }
+        let (fg, bg) = if is_error {
+            (pal.error, pal.error_soft)
+        } else {
+            (pal.success, pal.success_soft)
+        };
+        let hide_notice = self.settings.language.strings().hide_notice;
+        let t = appear_progress(ui, egui::Id::unique(("notice_appear", seq)), 0.25);
+        // Nâng toast lên trên thanh trạng thái dưới (vừa đo ở khung này).
+        let lift = self.bottom_bar_height + 12.0;
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("notice_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-12.0, -lift))
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(t);
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, fg.gamma_multiply(0.35)))
+                        .corner_radius(8.0)
+                        .shadow(egui::Shadow::default())
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_max_width(340.0);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if is_error { "!" } else { "✓" })
+                                        .bold_font()
+                                        .color(fg),
+                                );
+                                ui.label(RichText::new(text).color(fg));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if close_button(ui, 22.0, pal)
+                                            .on_hover_text(hide_notice)
+                                            .clicked()
+                                        {
+                                            close = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+            });
+        if close {
+            self.notice.clear_if(seq);
         }
     }
 
@@ -3645,6 +3715,7 @@ impl eframe::App for App {
         }
 
         self.central_panel(ui, &cards_snapshot, &jobs_snapshot);
+        self.notice_toast(ui, &self.palette());
 
         // Hộp xác nhận trước khi xoá lịch sử tải.
         if self.history_confirm {
@@ -4923,6 +4994,7 @@ fn refresh_allowed(job: Option<&str>, saved: bool, status: Option<JobStatus>) ->
 /// sách thẻ của cả đợt và danh sách URL đã có thẻ. Trả về số mục bị cắt vì
 /// hết ngân sách. Playlist rỗng được đánh dấu lỗi ngay trên thẻ thay vì để
 /// thẻ kẹt "Đang lấy thông tin…" tới lượt dọn thẻ cuối đợt.
+#[allow(clippy::too_many_arguments)] // ngân sách + giới hạn đợt đi cùng nhau trong lúc splice
 fn splice_playlist_entries(
     cards: &mut Vec<Arc<Card>>,
     existing: &mut HashSet<String>,
@@ -4930,6 +5002,7 @@ fn splice_playlist_entries(
     entries: &[info::PlaylistEntry],
     lang: Lang,
     dropped: usize,
+    limit: usize,
     budget: &mut usize,
 ) -> usize {
     let Some(pos) = cards.iter().position(|c| c.url == url) else {
@@ -4939,13 +5012,16 @@ fn splice_playlist_entries(
         // Rỗng thật hoặc bị ngân sách chung cắt sạch: báo lý do ngay, không
         // để thẻ kẹt "Đang lấy thông tin…" tới lượt dọn thẻ cuối đợt.
         Arc::make_mut(&mut cards[pos]).state = CardState::InfoError(if dropped > 0 {
-            lang.list_too_many_videos(MAX_INFO_PROBES)
+            lang.list_too_many_videos(limit)
         } else {
             lang.strings().list_no_videos.into()
         });
         return 0;
     }
     existing.remove(url);
+    // Ngân sách đợt không được đẩy tổng số thẻ vượt trần (trừ thẻ playlist sắp thay).
+    let slots = MAX_TOTAL_CARDS.saturating_sub(cards.len().saturating_sub(1));
+    *budget = (*budget).min(slots);
     let mut new_cards: Vec<Arc<Card>> = Vec::new();
     let mut truncated = 0usize;
     for entry in entries {
@@ -5497,6 +5573,28 @@ mod tests {
     }
 
     #[test]
+    fn notice_expired_after_six_seconds() {
+        let at = std::time::Instant::now();
+        assert!(!notice_expired(at, at + std::time::Duration::from_secs(5), false));
+        assert!(notice_expired(at, at + std::time::Duration::from_secs(6), false));
+        // Lỗi không tự ẩn dù quá hạn.
+        assert!(!notice_expired(at, at + std::time::Duration::from_secs(60), true));
+    }
+
+    #[test]
+    fn notice_clear_if_keeps_newer_notice() {
+        let notice = Notice::default();
+        notice.set("cũ", false);
+        let old_seq = notice.get().unwrap().2;
+        notice.set("mới", false);
+        let new_seq = notice.get().unwrap().2;
+        notice.clear_if(old_seq);
+        assert_eq!(notice.get().unwrap().0, "mới");
+        notice.clear_if(new_seq);
+        assert!(notice.get().is_none());
+    }
+
+    #[test]
     fn splice_playlist_entries_respects_budget_and_duplicates() {
         let mut cards = vec![
             splice_test_card("playlist", "Playlist"),
@@ -5517,12 +5615,43 @@ mod tests {
             &entries,
             Lang::Vi,
             0,
+            500,
             &mut budget,
         );
         let urls: Vec<&str> = cards.iter().map(|c| c.url.as_str()).collect();
         assert_eq!(urls, ["https://a.com/b", "https://a.com/old"]);
         assert_eq!(cards[0].title, "B");
         assert_eq!(truncated, 1);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn splice_playlist_entries_clamps_to_total_card_cap() {
+        let mut cards = vec![splice_test_card("playlist", "Playlist")];
+        for i in 0..MAX_TOTAL_CARDS - 1 {
+            cards.push(splice_test_card(&format!("https://a.com/{i}"), "cũ"));
+        }
+        let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
+        let entries = vec![
+            splice_test_entry("https://a.com/b", "B"),
+            splice_test_entry("https://a.com/c", "C"),
+            splice_test_entry("https://a.com/d", "D"),
+        ];
+        let mut budget = 10usize;
+        let truncated = splice_playlist_entries(
+            &mut cards,
+            &mut existing,
+            "playlist",
+            &entries,
+            Lang::Vi,
+            0,
+            10,
+            &mut budget,
+        );
+        // Chỉ còn 1 chỗ (thay thẻ playlist): 2 mục bị cắt, tổng không vượt trần.
+        assert_eq!(cards.len(), MAX_TOTAL_CARDS);
+        assert_eq!(cards[0].url, "https://a.com/b");
+        assert_eq!(truncated, 2);
         assert_eq!(budget, 0);
     }
 
@@ -5540,6 +5669,7 @@ mod tests {
                 &entries,
                 Lang::Vi,
                 0,
+                500,
                 &mut budget
             ),
             0
@@ -5548,7 +5678,7 @@ mod tests {
         assert!(matches!(cards[0].state, CardState::Loading));
 
         assert_eq!(
-            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 0, &mut budget),
+            splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 0, 500, &mut budget),
             0
         );
         assert_eq!(cards.len(), 1);
@@ -5563,7 +5693,7 @@ mod tests {
         let mut cards = vec![splice_test_card("playlist", "Playlist")];
         let mut existing: HashSet<String> = cards.iter().map(|c| c.url.clone()).collect();
         let mut budget = 5usize;
-        splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 7, &mut budget);
+        splice_playlist_entries(&mut cards, &mut existing, "playlist", &[], Lang::Vi, 7, 5, &mut budget);
         assert!(matches!(
             &cards[0].state,
             CardState::InfoError(msg) if msg.contains("vượt giới hạn")
@@ -5586,6 +5716,7 @@ mod tests {
             &entries,
             Lang::Vi,
             0,
+            500,
             &mut budget,
         );
         assert_eq!(truncated, 0);

@@ -437,6 +437,24 @@ impl App {
             }
             setting_hint(ui, s.playlist_auto_hint, pal);
 
+            setting_label(ui, s.playlist_video_limit_label, pal);
+            let mut limit = self.settings.effective_playlist_video_limit();
+            let resp = ui.add(
+                egui::DragValue::new(&mut limit)
+                    .range(1..=MAX_PLAYLIST_VIDEO_LIMIT)
+                    .min_size(egui::Vec2::new(
+                        ui.available_width(),
+                        ui.spacing().interact_size.y,
+                    )),
+            );
+            if resp.changed() {
+                self.settings.playlist_video_limit = Some(limit);
+            }
+            // Ngoài khối `changed()`: chỉ ghi đĩa khi thả chuột/rời ô,
+            // tránh ghi `settings.json` mỗi frame lúc kéo.
+            d.changed |= resp.drag_stopped() || resp.lost_focus();
+            setting_hint(ui, s.playlist_video_limit_hint, pal);
+
             ui.add_space(10.0);
             d.changed |= checkbox(
                 ui,

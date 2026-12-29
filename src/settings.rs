@@ -588,6 +588,10 @@ pub struct Settings {
     pub extra_ytdlp_args: Option<String>,
     #[serde(default)]
     pub playlist_mode: PlaylistMode,
+    /// Số video lấy từ playlist trong một đợt dò; `None` = mặc định 500.
+    /// `Option` để `Settings::default()` (derive) không thành 0.
+    #[serde(default)]
+    pub playlist_video_limit: Option<usize>,
     #[serde(default)]
     pub js_runtime: JsRuntimeChoice,
     #[serde(default)]
@@ -645,7 +649,21 @@ impl SponsorBlockMode {
     }
 }
 
+/// Số video lấy từ playlist mặc định khi chưa đặt (trần cũ trước đây).
+pub const DEFAULT_PLAYLIST_VIDEO_LIMIT: usize = 500;
+/// Trần trên của số video mỗi đợt; đợt splice còn kẹp theo trần tổng số
+/// thẻ ở `app` để danh sách không phình vô hạn.
+pub const MAX_PLAYLIST_VIDEO_LIMIT: usize = 2000;
+
 impl Settings {
+    /// Số video lấy từ playlist hiện dùng: chưa đặt thì 500, đặt ngoài
+    /// khoảng thì kẹp lại (0 không được thành "không giới hạn").
+    pub fn effective_playlist_video_limit(&self) -> usize {
+        self.playlist_video_limit
+            .unwrap_or(DEFAULT_PLAYLIST_VIDEO_LIMIT)
+            .clamp(1, MAX_PLAYLIST_VIDEO_LIMIT)
+    }
+
     /// Đọc cài đặt kèm thông báo khi phải đặt lại dữ liệu:
     /// file hỏng hẳn đã được giữ thành `.bak`, hoặc vài trường không hợp lệ
     /// (ví dụ giá trị enum của bản khác) đã lùi về mặc định.
@@ -958,6 +976,20 @@ mod tests {
         assert_eq!(s.ui_scale, UiScale::Normal);
         assert!(!s.hide_history);
         assert_eq!(s.language, Lang::En);
+    }
+
+    #[test]
+    fn playlist_video_limit_defaults_to_500_and_clamps() {
+        // Mặc định (chưa đặt) phải đúng trần cũ 500, còn giá trị sửa tay
+        // ngoài khoảng phải kẹp lại thay vì thành 0 = không giới hạn.
+        let mut s = Settings::default();
+        assert_eq!(s.effective_playlist_video_limit(), 500);
+        s.playlist_video_limit = Some(10);
+        assert_eq!(s.effective_playlist_video_limit(), 10);
+        s.playlist_video_limit = Some(0);
+        assert_eq!(s.effective_playlist_video_limit(), 1);
+        s.playlist_video_limit = Some(999_999);
+        assert_eq!(s.effective_playlist_video_limit(), 2000);
     }
 
     #[test]
