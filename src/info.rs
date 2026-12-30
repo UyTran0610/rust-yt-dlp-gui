@@ -495,15 +495,35 @@ fn estimate_size(f: &RawFormat, duration: Option<f64>) -> Option<(u64, bool)> {
     (tbr > 0.0 && secs > 0.0).then_some(((tbr * 125.0 * secs) as u64, true))
 }
 
-/// Thứ tự codec khi app tự chọn: tới 1080p lấy AVC vì máy nào cũng phát được;
-/// cao hơn thì YouTube không có AVC, lấy VP9 rồi mới tới AV1.
-fn codec_rank(height: u64, codec: &str) -> u8 {
+/// Thứ tự codec trong menu như cũ: tới 1080p lấy AVC vì máy nào cũng phát
+/// được; cao hơn thì YouTube không có AVC, lấy VP9 rồi mới tới AV1.
+fn menu_codec_rank(height: u64, codec: &str) -> u8 {
     let order: [&str; 3] = if height > 1080 {
         ["VP9", "AV1", "HEVC"]
     } else {
         ["AVC", "VP9", "AV1"]
     };
     order.iter().position(|c| *c == codec).unwrap_or(order.len()) as u8
+}
+
+/// Thứ tự codec cho lựa chọn mặc định: VP9 trước, rồi AVC, còn lại xếp sau.
+fn default_codec_rank(codec: &str) -> u8 {
+    let order = ["VP9", "AVC", "AV1", "HEVC"];
+    order.iter().position(|c| *c == codec).unwrap_or(order.len()) as u8
+}
+
+/// Lựa chọn mặc định của dropdown: độ phân giải cao nhất, cùng bậc thì
+/// VP9 → AVC → codec còn lại. Thứ tự menu vẫn theo `build_formats` như cũ,
+/// nên bản mặc định không nhất thiết đứng đầu danh sách.
+pub fn default_format(formats: &[FormatOption]) -> Option<&FormatOption> {
+    formats.iter().min_by_key(|f| {
+        (
+            std::cmp::Reverse((f.height, is_high_fps(f.fps))),
+            f.hdr,
+            default_codec_rank(&f.codec),
+            std::cmp::Reverse(f.size_bytes.unwrap_or(0)),
+        )
+    })
 }
 
 fn is_high_fps(fps: Option<f64>) -> bool {
@@ -599,15 +619,16 @@ fn build_formats(
         }
     }
 
-    // Thứ tự này cũng là thứ tự trong menu; app mặc định chọn bản đầu nên codec
-    // ưu tiên đứng đầu bậc. So fps theo mốc để 29.97 và 30 không phá thứ tự.
+    // Thứ tự này là thứ tự trong menu khi mở dropdown, giữ như cũ; lựa chọn
+    // mặc định chọn riêng theo `default_format`. So fps theo mốc để 29.97 và
+    // 30 không phá thứ tự.
     let mut winners: Vec<VideoCandidate> = by_height.into_values().collect();
     winners.sort_by(|a, b| {
         let key = |c: &VideoCandidate| {
             (
                 std::cmp::Reverse((c.height, is_high_fps(c.fps))),
                 is_hdr(c.dynamic_range.as_deref()),
-                codec_rank(c.height, &codec_family(&c.vcodec)),
+                menu_codec_rank(c.height, &codec_family(&c.vcodec)),
             )
         };
         key(a).cmp(&key(b)).then_with(|| b.tbr.total_cmp(&a.tbr))
@@ -883,7 +904,8 @@ fn main() {
             None,
         );
         assert_eq!(formats.len(), 3, "{formats:?}");
-        // Cùng bậc 1080p30 SDR: bản đầu (mặc định của app) là AVC theo codec_rank, không theo nhãn.
+        // Cùng bậc 1080p30 SDR: bản đầu danh sách (thứ tự menu như cũ) là AVC,
+        // không theo nhãn; mặc định chọn riêng qua `default_format`.
         assert_eq!(formats[0].id, "137", "{formats:?}");
         let labels: Vec<&str> = formats.iter().map(|f| f.label.as_str()).collect();
         assert!(labels.contains(&"1080p · AVC · mp4"), "{labels:?}");
@@ -1102,6 +1124,54 @@ fn main() {
         );
         let ids: Vec<&str> = formats.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["313", "401", "137", "248", "399", "136"]);
+    }
+
+    #[test]
+    fn default_format_picks_highest_resolution_then_vp9_avc() {
+        let mk = |id: &str, height: u64, codec: &str, size: u64| FormatOption {
+            id: id.into(),
+            label: String::new(),
+            height,
+            fps: Some(30.0),
+            size_bytes: Some(size),
+            size_is_upper_bound: false,
+            codec: codec.into(),
+            hdr: false,
+        };
+        // Thứ tự menu giữ như cũ (AVC trước ở 1080p) nhưng mặc định là VP9,
+        // dù AVC dung lượng lớn hơn.
+        let formats = build_formats(
+            vec![
+                video("399", "av01", 1080, 3000.0, Some(1_000_000)),
+                video("248", "vp09", 1080, 4000.0, Some(1_000_000)),
+                video("137", "avc1", 1080, 2000.0, Some(1_000_000)),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(formats[0].id, "137", "thứ tự menu: {formats:?}");
+        assert_eq!(
+            default_format(&formats).map(|f| f.id.as_str()),
+            Some("248")
+        );
+        // Độ phân giải cao nhất thắng codec: 2160p AV1 hơn 1080p VP9; cùng
+        // 2160p thì VP9 hơn AV1.
+        let formats = vec![
+            mk("248", 1080, "VP9", 5),
+            mk("401", 2160, "AV1", 30),
+            mk("313", 2160, "VP9", 20),
+        ];
+        assert_eq!(
+            default_format(&formats).map(|f| f.id.as_str()),
+            Some("313")
+        );
+        // Không có VP9: AVC trước các codec còn lại.
+        let formats = vec![mk("399", 1080, "AV1", 9), mk("137", 1080, "AVC", 1)];
+        assert_eq!(
+            default_format(&formats).map(|f| f.id.as_str()),
+            Some("137")
+        );
+        assert!(default_format(&[]).is_none());
     }
 
     #[test]

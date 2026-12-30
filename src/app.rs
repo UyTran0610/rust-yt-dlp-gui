@@ -5185,7 +5185,7 @@ fn apply_info(
     card.thumbnail = mi.thumbnail.clone();
     card.duration = mi.duration;
     card.uploader = mi.uploader.clone();
-    card.selected = mi.formats.first().map(|f| f.id.clone());
+    card.selected = info::default_format(&mi.formats).map(|f| f.id.clone());
     card.formats = mi.formats.clone();
     card.state = CardState::Ready;
 }

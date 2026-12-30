@@ -783,7 +783,7 @@ impl App {
             .formats
             .iter()
             .find(|f| card.selected.as_deref() == Some(f.id.as_str()))
-            .or_else(|| card.formats.first())
+            .or_else(|| info::default_format(&card.formats))
         else {
             return;
         };
