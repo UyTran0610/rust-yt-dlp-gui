@@ -130,7 +130,7 @@ impl App {
                     .iter()
                     .find(|i| i.path == path)
                     .map(|i| i.thumbnail.clone());
-                self.update_history(|history| history.remove(&path));
+                self.update_history(HistoryOp::Remove(path.clone()));
                 if let Ok(mut cache) = self.history_exists.lock() {
                     cache.remove(&path);
                 }

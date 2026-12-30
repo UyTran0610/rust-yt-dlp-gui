@@ -192,9 +192,31 @@ pub struct ToolState {
 /// Claim quyền cài một công cụ: chỉ đặt Working và trả true nếu chưa ai cài.
 /// Hai đợt cài song song cùng ghi một file tạm `.new` sẽ hỏng file.
 pub fn try_begin_install(tools: &Arc<Mutex<ToolState>>, tool: Tool) -> bool {
+    begin_install(tools, tool, None)
+}
+
+/// Như trên nhưng chỉ khi thế hệ dò vẫn là `gen`: probe cũ về trễ (đã có lần
+/// dò mới đổi đường dẫn trong lúc chờ) không được bắt đầu cài bản quản lý đè
+/// lên lựa chọn mới. Kiểm tra và đặt Working trong cùng một khoá.
+pub fn try_begin_install_at_gen(tools: &Arc<Mutex<ToolState>>, tool: Tool, gen: u64) -> bool {
+    begin_install(tools, tool, Some(gen))
+}
+
+fn begin_install(tools: &Arc<Mutex<ToolState>>, tool: Tool, gen: Option<u64>) -> bool {
     let Ok(mut t) = tools.lock() else {
         return false;
     };
+    if let Some(gen) = gen {
+        // JS runtime không có gen (dò lại theo lựa chọn hiện tại mỗi lần).
+        let current = match tool {
+            Tool::Ytdlp => t.ytdlp_gen,
+            Tool::Ffmpeg => t.ffmpeg_gen,
+            Tool::Js => gen,
+        };
+        if current != gen {
+            return false;
+        }
+    }
     let parts = tool_parts(&mut t, tool);
     if matches!(&*parts.status, ToolStatus::Working(_, _)) {
         return false;
@@ -571,5 +593,21 @@ mod tests {
         let tools = Arc::new(Mutex::new(ToolState::default()));
         assert!(try_begin_install(&tools, Tool::Ytdlp));
         assert!(!try_begin_install(&tools, Tool::Ytdlp));
+    }
+
+    #[test]
+    fn try_begin_install_at_gen_rejects_stale_probe() {
+        // Probe cũ (gen đã bị đợt dò mới thay) không được cài bản quản lý.
+        let tools = Arc::new(Mutex::new(ToolState::default()));
+        assert!(!try_begin_install_at_gen(&tools, Tool::Ytdlp, 1));
+        assert!(
+            matches!(
+                tools.lock().unwrap().ytdlp_status,
+                ToolStatus::Unknown
+            ),
+            "gen cũ không được đặt Working"
+        );
+        assert!(try_begin_install_at_gen(&tools, Tool::Ytdlp, 0));
+        assert!(!try_begin_install_at_gen(&tools, Tool::Ytdlp, 0));
     }
 }

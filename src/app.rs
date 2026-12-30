@@ -5,7 +5,7 @@ mod cards;
 mod history_panel;
 mod settings_ui;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,8 @@ use crate::history::{self, DownloadedItem, History};
 use crate::tools::{
     can_install_ffmpeg, custom_tool_path_missing, ffmpeg_ready, finish_ytdlp_install,
     has_custom_tool_path, infer_ytdlp_channel, install_with_progress, is_newer_version,
-    run_ffmpeg_install, sync_manager_tools, tool_parts, try_begin_install, ytdlp_needs_install,
+    run_ffmpeg_install, sync_manager_tools, tool_parts, try_begin_install,
+    try_begin_install_at_gen, ytdlp_needs_install,
     Tool, ToolState, ToolStatus, UpdateCheck,
 };
 use crate::urls::{
@@ -549,11 +550,11 @@ pub struct App {
     /// `logic` tiêu thụ ở khung sau. `force` chờ lấy kết quả trước khi ghi
     /// đồng bộ để hai lượt ghi không đè nhau.
     history_save_rx: Option<std::sync::mpsc::Receiver<Result<History, String>>>,
-    /// (job ids, thông báo thành công) của lượt ghi đang bay.
-    history_save_pending: Option<(HashSet<String>, String)>,
-    /// Đang thoát app (`on_exit`): lượt ghi history nền chờ có hạn thay vì
-    /// vô hạn, và bỏ lượt ghi đồng bộ nối sau để không đua với lượt nền.
-    exiting: bool,
+    /// Lượt ghi đang bay: thêm mục tải xong, hay xoá theo `HistoryOp`.
+    history_save_pending: Option<HistorySaveKind>,
+    /// Xoá mục/xoá toàn bộ history đang chờ lượt ghi trước xong: chạy tuần
+    /// tự ở nền như lượt thêm, không ghi đồng bộ trên luồng UI.
+    history_ops: VecDeque<HistoryOp>,
     /// Các lượt tải đã bấm nhưng phải chờ có ffmpeg: url → chế độ lúc bấm.
     /// Có ffmpeg là tự tải tiếp, người dùng không phải bấm lại.
     /// HashMap để kiểm tra mỗi thẻ là O(1), không quét tuyến tính mỗi frame.
@@ -563,6 +564,24 @@ pub struct App {
     frame_snapshot: Option<FrameSnapshot>,
     /// Hộp thoại file nền: kết quả chờ `logic`/`path_field` tiêu thụ.
     dialogs: Arc<Mutex<DialogSlots>>,
+}
+
+/// Thay đổi history chạy ở nền (xoá một mục / xoá toàn bộ): dữ liệu thuần
+/// để gửi sang blocking pool, thay cho closure ghi đồng bộ trên luồng UI.
+enum HistoryOp {
+    Remove(PathBuf),
+    Clear,
+}
+
+/// Lượt ghi history đang bay và cách áp kết quả của nó.
+enum HistorySaveKind {
+    /// Thêm các job vừa tải xong: đánh dấu thẻ + báo thành công.
+    Add {
+        job_ids: HashSet<String>,
+        message: String,
+    },
+    /// Xoá theo `HistoryOp`: chỉ thay bản trong RAM, không báo gì.
+    Op,
 }
 
 /// Kết quả dò một công cụ lúc khởi động: đường dẫn, phiên bản đọc được
@@ -629,6 +648,18 @@ fn write_history_items(path: &Path, items: Vec<DownloadedItem>) -> Result<Histor
             for item in items {
                 history.add(item);
             }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(stored)
+}
+
+/// Đọc lại file → áp thao tác xoá → ghi (như `write_history_items`).
+fn write_history_op(path: &Path, op: HistoryOp) -> Result<History, String> {
+    let mut stored = History::default();
+    stored
+        .update(path, |history| match op {
+            HistoryOp::Remove(item_path) => history.remove(&item_path),
+            HistoryOp::Clear => history.items.clear(),
         })
         .map_err(|e| e.to_string())?;
     Ok(stored)
@@ -838,7 +869,7 @@ impl App {
             finished_pending_since: None,
             history_save_rx: None,
             history_save_pending: None,
-            exiting: false,
+            history_ops: VecDeque::new(),
             waiting_ffmpeg: HashMap::new(),
             frame_snapshot: None,
             dialogs: Arc::default(),
@@ -1001,7 +1032,10 @@ impl App {
                 sync_manager_tools(&tools, &manager);
                 // Lần đầu mở app: tự cài như yt-dlp, người dùng không cần biết
                 // ffmpeg là gì.
-                if missing && auto_install && try_begin_install(&tools, Tool::Ffmpeg) {
+                if missing
+                    && auto_install
+                    && try_begin_install_at_gen(&tools, Tool::Ffmpeg, gen)
+                {
                     run_ffmpeg_install(&tools, &manager, lang).await;
                 }
             });
@@ -1099,7 +1133,7 @@ impl App {
                             effective_channel,
                             channel,
                         ) {
-                          if try_begin_install(&tools, Tool::Ytdlp) {
+                          if try_begin_install_at_gen(&tools, Tool::Ytdlp, gen) {
                             match install_with_progress(&tools, Tool::Ytdlp, channel, lang).await {
                                 Ok(version) => {
                                     finish_ytdlp_install(&tools, Ok(version), channel)
@@ -1139,7 +1173,7 @@ impl App {
                                 t.ytdlp_custom_unprobed = true;
                             }
                         }
-                    } else if try_begin_install(&tools, Tool::Ytdlp) {
+                    } else if try_begin_install_at_gen(&tools, Tool::Ytdlp, gen) {
                         let result = install_with_progress(&tools, Tool::Ytdlp, channel, lang).await;
                         finish_ytdlp_install(&tools, result, channel);
                     }
@@ -1400,6 +1434,18 @@ impl App {
     /// thành…". Thẻ chỉ được đánh dấu `saved` sau khi lưu lịch sử thành công;
     /// lưu lỗi thì thử lại sau tối đa mỗi giây.
     fn collect_finished(&mut self, force: bool) {
+        // Thao tác xoá còn xếp hàng (vd lượt ghi trước quá hạn chờ bị bỏ
+        // pending): chạy nó trước, không để lượt thêm mới vượt lên trước.
+        if self.history_save_rx.is_none() && !self.history_ops.is_empty() {
+            if force {
+                if !self.finish_history_save_blocking() {
+                    return;
+                }
+            } else {
+                self.poll_history_save();
+                return;
+            }
+        }
         if self.history_save_rx.is_some() {
             if force {
                 // Xoá thẻ/thoát app: chờ lượt ghi nền xong rồi mới tiếp tục
@@ -1479,7 +1525,7 @@ impl App {
             [item] => lang.downloaded_one(&item.title),
             _ => lang.downloaded_many(items.len()),
         };
-        self.history_save_pending = Some((job_ids, message));
+        self.history_save_pending = Some(HistorySaveKind::Add { job_ids, message });
         if force {
             let result = write_history_items(&self.history_path, items);
             self.apply_history_save(result);
@@ -1503,6 +1549,9 @@ impl App {
 
     /// Tiêu thụ kết quả lượt ghi history nền nếu đã xong (không chặn).
     fn poll_history_save(&mut self) {
+        if self.history_save_rx.is_none() {
+            self.start_next_history_op();
+        }
         let outcome = match &self.history_save_rx {
             Some(rx) => match rx.try_recv() {
                 Ok(result) => Some(Some(result)),
@@ -1520,38 +1569,44 @@ impl App {
                 self.history_save_rx = None;
                 self.history_save_pending = None;
                 self.last_finished_failure = Some(std::time::Instant::now());
+                self.start_next_history_op();
             }
             None => {}
         }
     }
 
-    /// Chờ lượt ghi history nền xong (đường `force`: xoá thẻ/thoát app).
-    /// Trả false khi thoát app mà lượt nền quá hạn 2s chưa xong (ổ
-    /// USB/network treo): nơi gọi phải bỏ lượt ghi đồng bộ nối sau để
-    /// không đua ghi cùng file với lượt nền còn chạy. Trong phiên bình
-    /// thường chờ vô hạn như trước để giữ tuần tự ghi.
+    /// Chờ các lượt ghi history nền xong (đường `force`: xoá thẻ/thoát app),
+    /// tối đa 2 giây mỗi lượt kể cả thao tác xoá xếp hàng sau: ổ treo
+    /// (USB/network) không được đóng băng cửa sổ vô hạn. Quá hạn: trả false
+    /// để nơi gọi bỏ lượt ghi đồng bộ nối sau (không đua ghi cùng file với
+    /// lượt nền còn chạy) và báo lỗi; kênh nhận được giữ lại làm chốt chặn
+    /// "đang ghi" tới khi lượt nền gửi xong kết quả.
     fn finish_history_save_blocking(&mut self) -> bool {
-        let Some(rx) = self.history_save_rx.take() else {
-            return true;
-        };
-        let result = if self.exiting {
+        if self.history_save_rx.is_none() {
+            self.start_next_history_op();
+        }
+        while let Some(rx) = self.history_save_rx.take() {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                Ok(r) => Some(r),
+                Ok(result) => self.apply_history_save(result),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.history_save_rx = Some(rx);
                     self.history_save_pending = None;
                     self.last_finished_failure = Some(std::time::Instant::now());
+                    self.notice.set(
+                        self.settings
+                            .language
+                            .strings()
+                            .history_save_failed_plain
+                            .to_string(),
+                        true,
+                    );
                     return false;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-            }
-        } else {
-            rx.recv().ok()
-        };
-        match result {
-            Some(result) => self.apply_history_save(result),
-            None => {
-                self.history_save_pending = None;
-                self.last_finished_failure = Some(std::time::Instant::now());
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.history_save_pending = None;
+                    self.last_finished_failure = Some(std::time::Instant::now());
+                    self.start_next_history_op();
+                }
             }
         }
         true
@@ -1559,46 +1614,75 @@ impl App {
 
     /// Áp kết quả lượt ghi history: cập nhật bản trong RAM, đánh dấu thẻ,
     /// thông báo. Dùng chung cho đường đồng bộ (`force`) và đường nền.
+    /// Xong một lượt thì khởi động thao tác xoá xếp hàng tiếp theo nếu có.
     fn apply_history_save(&mut self, result: Result<History, String>) {
-        let Some((job_ids, message)) = self.history_save_pending.take() else {
-            return;
-        };
-        match result {
-            Ok(stored) => {
-                self.history = stored;
-                self.last_finished_failure = None;
-                self.finished_pending_since = None;
-                self.history_generation = self.history_generation.wrapping_add(1);
-                if let Ok(mut cards) = self.cards.lock() {
-                    // Job có thể đã bị thay bằng lần tải lại trong lúc lưu:
-                    // chỉ đánh dấu thẻ còn trỏ đúng job vừa lưu.
-                    for card in cards.iter_mut() {
-                        if card.job.as_ref().is_some_and(|id| job_ids.contains(id)) {
-                            Arc::make_mut(card).saved = true;
+        match self.history_save_pending.take() {
+            Some(HistorySaveKind::Add { job_ids, message }) => match result {
+                Ok(stored) => {
+                    self.history = stored;
+                    self.last_finished_failure = None;
+                    self.finished_pending_since = None;
+                    self.history_generation = self.history_generation.wrapping_add(1);
+                    if let Ok(mut cards) = self.cards.lock() {
+                        // Job có thể đã bị thay bằng lần tải lại trong lúc lưu:
+                        // chỉ đánh dấu thẻ còn trỏ đúng job vừa lưu.
+                        for card in cards.iter_mut() {
+                            if card.job.as_ref().is_some_and(|id| job_ids.contains(id)) {
+                                Arc::make_mut(card).saved = true;
+                            }
                         }
+                    } else {
+                        // Đã lưu lịch sử nhưng chưa đánh dấu được thẻ: thử lại sau
+                        // (lưu lại vô hại vì `add` trùng đường dẫn thì thay cũ).
+                        self.last_finished_failure = Some(std::time::Instant::now());
                     }
-                } else {
-                    // Đã lưu lịch sử nhưng chưa đánh dấu được thẻ: thử lại sau
-                    // (lưu lại vô hại vì `add` trùng đường dẫn thì thay cũ).
+                    self.notice.set(message, false);
+                }
+                Err(e) => {
                     self.last_finished_failure = Some(std::time::Instant::now());
+                    self.finished_pending_since = None;
+                    let text = self.settings.language.history_save_failed(e);
+                    // Khung sau thử lưu lại (thẻ Done vẫn còn): đừng nhấp nháy
+                    // thông báo lặp mỗi lần thử.
+                    let unchanged = self
+                        .notice
+                        .get()
+                        .is_some_and(|(current, is_error, _, _)| current == text && is_error);
+                    if !unchanged {
+                        self.notice.set(text, true);
+                    }
                 }
-                self.notice.set(message, false);
-            }
-            Err(e) => {
-                self.last_finished_failure = Some(std::time::Instant::now());
-                self.finished_pending_since = None;
-                let text = self.settings.language.history_save_failed(e);
-                // Khung sau thử lưu lại (thẻ Done vẫn còn): đừng nhấp nháy
-                // thông báo lặp mỗi lần thử.
-                let unchanged = self
-                    .notice
-                    .get()
-                    .is_some_and(|(current, is_error, _, _)| current == text && is_error);
-                if !unchanged {
-                    self.notice.set(text, true);
+            },
+            Some(HistorySaveKind::Op) => match result {
+                Ok(stored) => {
+                    self.history = stored;
+                    self.last_finished_failure = None;
+                    self.finished_pending_since = None;
+                    self.history_generation = self.history_generation.wrapping_add(1);
                 }
-            }
+                Err(e) => {
+                    self.last_finished_failure = Some(std::time::Instant::now());
+                    self.notice
+                        .set(self.settings.language.history_save_failed(e), true);
+                }
+            },
+            // Kết quả của lượt nền đã quá hạn chờ (pending bị bỏ): lượt nền
+            // vẫn ghi xong file, áp luôn bản đã lưu — trong lúc một lượt
+            // đang bay không lượt ghi nào khác chạm vào bản RAM.
+            None => match result {
+                Ok(stored) => {
+                    self.history = stored;
+                    self.last_finished_failure = None;
+                    self.history_generation = self.history_generation.wrapping_add(1);
+                }
+                Err(e) => {
+                    self.last_finished_failure = Some(std::time::Instant::now());
+                    self.notice
+                        .set(self.settings.language.history_save_failed(e), true);
+                }
+            },
         }
+        self.start_next_history_op();
     }
 
     /// Bỏ ảnh khỏi cache khi xoá thẻ — trừ ảnh mà mục "Đã tải" còn dùng.
@@ -1838,22 +1922,38 @@ impl App {
         }
     }
 
-    fn update_history(&mut self, change: impl FnOnce(&mut History)) {
-        // Lượt ghi nền đang chạy dở sẽ ghi bản chụp trước khi xoá đè lên:
-        // chờ nó xong rồi mới sửa, như đường `force` của collect_finished.
-        if self.history_save_rx.is_some() {
-            // Trong phiên (không thoát app) hàm luôn chờ tới khi xong.
-            let _ = self.finish_history_save_blocking();
+    /// Xếp thao tác xoá history vào hàng ghi nền: một lượt ghi tại một
+    /// thời điểm (lượt đang bay ghi bản chụp trước khi xoá sẽ đè lên thao
+    /// tác này nếu chạy song song), không chặn luồng UI chờ ổ đĩa.
+    fn update_history(&mut self, op: HistoryOp) {
+        self.history_ops.push_back(op);
+        self.start_next_history_op();
+    }
+
+    /// Bắt đầu thao tác xoá đầu hàng nếu không có lượt ghi nào đang bay.
+    fn start_next_history_op(&mut self) {
+        if self.history_save_rx.is_some() || self.history_save_pending.is_some() {
+            return;
         }
-        match self.history.update(&self.history_path, change) {
-            Ok(()) => {
-                self.history_generation = self.history_generation.wrapping_add(1);
-            }
-            Err(e) => {
-                self.notice
-                    .set(self.settings.language.history_save_failed(e), true);
-            }
-        }
+        let Some(op) = self.history_ops.pop_front() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.history_save_rx = Some(rx);
+        self.history_save_pending = Some(HistorySaveKind::Op);
+        let path = self.history_path.clone();
+        let ctx = self.egui_ctx.clone();
+        let lang = self.settings.language;
+        self.rt.spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || write_history_op(&path, op))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(lang.strings().history_save_failed_plain.to_string())
+                    });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     /// Panel "Đã tải" có đang hiện không. Cửa sổ hẹp thì nhường chỗ cho Cài đặt.
@@ -1954,16 +2054,20 @@ impl App {
             let result = match path {
                 Some(path) => Some(
                     rt.spawn_blocking(move || {
-                        if std::fs::metadata(&path)
-                            .map(|m| m.len())
-                            .unwrap_or(0)
-                            > MAX_IMPORT_FILE_BYTES
-                        {
-                            return Err(lang.strings().url_list_too_big.to_string());
-                        }
-                        let bytes = std::fs::read(&path).map_err(|_| {
+                        use std::io::Read;
+                        // Đọc trần cứng tại chỗ (`take`): metadata có thể lỗi
+                        // (coi như 0) và file có thể phình giữa kiểm tra với
+                        // lúc đọc — `fs::read` sẽ nạp toàn bộ vào RAM.
+                        let file = std::fs::File::open(&path).map_err(|_| {
                             lang.strings().url_list_unreadable.to_string()
                         })?;
+                        let mut bytes = Vec::new();
+                        file.take(MAX_IMPORT_FILE_BYTES + 1)
+                            .read_to_end(&mut bytes)
+                            .map_err(|_| lang.strings().url_list_unreadable.to_string())?;
+                        if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+                            return Err(lang.strings().url_list_too_big.to_string());
+                        }
                         Ok(parse_urls(&decode_import_text(&bytes)))
                     })
                     .await
@@ -3604,7 +3708,6 @@ impl eframe::App for App {
     /// `lost_focus`) và huỷ phiên tải đang chạy. `cancel` giết cả cây tiến
     /// trình nên `ffmpeg` con khi ghép file không thành mồ côi.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.exiting = true;
         // Ghi nốt lịch sử lượt vừa xong: thoát ngay sau khi tải xong không
         // được mất bản ghi vì cửa sổ chờ 2s chưa trôi qua.
         self.collect_finished(true);
@@ -3739,7 +3842,7 @@ impl eframe::App for App {
                                 .iter()
                                 .map(|i| i.thumbnail.clone())
                                 .collect();
-                            self.update_history(|history| history.items.clear());
+                            self.update_history(HistoryOp::Clear);
                             if let Ok(mut cache) = self.history_exists.lock() {
                                 cache.clear();
                             }

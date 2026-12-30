@@ -819,8 +819,10 @@ impl Settings {
 ///
 /// Chặn cả cờ chạy chương trình tùy ý (`--config-locations` nạp file cấu hình
 /// chứa `--exec` dù có `--ignore-config`, `--netrc-cmd`, `--ffmpeg-location`,
-/// `--js-runtimes`) và dạng viết tắt không mơ hồ của yt-dlp (`--config-loc`,
-/// `--js-runt` đều được yt-dlp chấp nhận) — khớp đúng tên thôi là lọt. Cờ ngắn
+/// `--js-runtimes`, `--downloader`/`--external-downloader` chạy chương trình
+/// tải ngoài, `--plugin-dirs` nạp plugin Python) và dạng viết tắt không mơ hồ
+/// của yt-dlp (`--config-loc`, `--js-runt` đều được yt-dlp chấp nhận) — khớp
+/// đúng tên thôi là lọt. Cờ ngắn
 /// gộp (`-xoFILE`, `-sx`) quét mọi ký tự trong cụm, không chỉ ký tự đầu.
 fn blocked_extra_arg(arg: &str) -> Option<usize> {
     // (cờ dài, số token giá trị đi kèm khi không dùng dạng `=`)
@@ -837,6 +839,12 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
         ("--ffmpeg-location", 1),
         ("--js-runtimes", 1),
         ("--no-js-runtimes", 0),
+        ("--downloader", 1),
+        ("--external-downloader", 1),
+        ("--downloader-args", 1),
+        ("--external-downloader-args", 1),
+        ("--plugin-dirs", 1),
+        ("--no-plugin-dirs", 0),
         ("--download-archive", 1),
         ("--no-download-archive", 0),
         ("--simulate", 0),
@@ -1353,6 +1361,11 @@ mod tests {
         );
         assert_eq!(
             parse_extra_args("--config-locations=x.conf --js-runtimes=deno:/bin/x --ffmpeg-loc /bin/x --config-loc y.conf --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        // Cờ chạy chương trình tải ngoài / nạp plugin cũng bị chặn mọi dạng.
+        assert_eq!(
+            parse_extra_args("--downloader /bin/x --external-downloader=aria2c --downloader-args a --external-downloader-args b --plugin-dirs /tmp/p --no-plugin-dirs --impersonate chrome"),
             ["--impersonate", "chrome"]
         );
         assert_eq!(

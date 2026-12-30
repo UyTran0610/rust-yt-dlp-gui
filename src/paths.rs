@@ -165,7 +165,9 @@ impl SessionLock {
     fn is_alive(dir: &Path) -> bool {
         #[cfg(windows)]
         {
-            Self::open(&dir.join(".lock")).is_err()
+            // Không có `.lock` thì không dò: mở với create(true) sẽ tự tạo
+            // file trong thư mục lạ chỉ để kiểm tra.
+            dir.join(".lock").exists() && Self::open(&dir.join(".lock")).is_err()
         }
         #[cfg(not(windows))]
         {
@@ -235,7 +237,13 @@ fn clear_dead_sessions_in(root: &Path) {
             }
             continue;
         }
-        if !path.is_dir() || SessionLock::is_alive(&path) {
+        // Chỉ thư mục phiên thật (đặt tên theo pid, xem `session_tmp_dir`)
+        // mới bị dọn: thư mục lạ trong gốc tạm không phải của app này.
+        let is_session = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !path.is_dir() || !is_session || SessionLock::is_alive(&path) {
             continue;
         }
         // Phiên chết giữa lúc chuyển file đã tải xong sang thư mục lưu
@@ -805,13 +813,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("recovered")).unwrap();
         std::fs::write(root.join("recovered/keep.mp4"), b"x").unwrap();
-        std::fs::create_dir_all(root.join("dead-session/job")).unwrap();
-        std::fs::write(root.join("dead-session/job/x.part"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("424242/job")).unwrap();
+        std::fs::write(root.join("424242/job/x.part"), b"x").unwrap();
+        // Thư mục không phải phiên của app (tên không phải pid): giữ nguyên.
+        std::fs::create_dir_all(root.join("stray")).unwrap();
+        std::fs::write(root.join("stray/keep.txt"), b"x").unwrap();
 
         clear_dead_sessions_in(&root);
 
         assert!(root.join("recovered/keep.mp4").is_file());
-        assert!(!root.join("dead-session").exists());
+        assert!(!root.join("424242").exists());
+        assert!(root.join("stray/keep.txt").is_file());
+        assert!(!root.join("stray/.lock").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -853,11 +866,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let job = root.join("dead-session/job/Uploader");
+        let job = root.join("424242/job/Uploader");
         std::fs::create_dir_all(&job).unwrap();
         std::fs::write(job.join("video.mp4"), b"data").unwrap();
         std::fs::write(job.join("video.mp4.part"), b"partial").unwrap();
-        std::fs::write(root.join("dead-session/job/subs.vi.vtt"), b"s").unwrap();
+        std::fs::write(root.join("424242/job/subs.vi.vtt"), b"s").unwrap();
 
         clear_dead_sessions_in(&root);
 
@@ -867,7 +880,7 @@ mod tests {
         );
         assert!(root.join("recovered/subs.vi.vtt").is_file());
         assert!(!root.join("recovered/video.mp4.part").exists());
-        assert!(!root.join("dead-session").exists());
+        assert!(!root.join("424242").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -20,7 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # action đã ghim commit
+        with:
+          # Ghim đúng bản khớp `rust-version` trong Cargo.toml: kênh stable
+          # trôi theo thời gian, release không được đổi toolchain im lặng.
+          toolchain: 1.95.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -47,10 +51,23 @@ jobs:
           'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi', 'README.md', 'README.VI.md' | ForEach-Object {
             (Get-Content $_ -Raw) -replace $old, $env:VERSION | Set-Content $_ -NoNewline
           }
-          cargo update --workspace
-          if ($LASTEXITCODE -ne 0) { throw 'cargo update thất bại' }
-          # Commit ngay: tag release phải trỏ vào commit đã mang số phiên
-          # bản mới, không phải commit gốc trước khi bump.
+          # Không `cargo update`: lockfile chỉ được đổi qua PR đã review,
+          # release build từ đúng các bản đã chốt trong repo.
+
+      - name: Kiểm tra tự động
+        shell: pwsh
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test thất bại' }
+
+      # Test xong mới commit/push: tag release phải trỏ vào commit đã mang
+      # số phiên bản mới, không phải commit gốc trước khi bump — và không
+      # đẩy một bản bump chưa qua test lên nhánh.
+      - name: Commit và push phiên bản
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock build-release.ps1 build-installer.ps1 installer/installer.nsi README.md README.VI.md
@@ -62,12 +79,6 @@ jobs:
             git push origin "HEAD:refs/heads/$env:GITHUB_REF_NAME"
             if ($LASTEXITCODE -ne 0) { throw 'git push thất bại' }
           }
-
-      - name: Kiểm tra tự động
-        shell: pwsh
-        run: |
-          cargo test
-          if ($LASTEXITCODE -ne 0) { throw 'cargo test thất bại' }
 
       - name: Build zip portable
         shell: pwsh

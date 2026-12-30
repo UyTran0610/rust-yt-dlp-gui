@@ -1315,10 +1315,11 @@ async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Tên thư mục tạm ổn định theo URL + format + template (+ container, codec,
-/// khoảng tải và tham số bổ sung): tải lại sau lỗi tìm lại đúng thư mục
-/// `.part` dở dang để resume,
-/// kể cả sang phiên app khác. Hash FNV sẵn có (`thumb::stable_hash`) — chỉ là
-/// khoá thư mục, không cần mật mã.
+/// khoảng tải, phụ đề và tham số bổ sung): tải lại sau lỗi tìm lại đúng thư
+/// mục `.part` dở dang để resume, kể cả sang phiên app khác. Đổi phụ đề phải
+/// ra thư mục khác, không thì file phụ đề cũ sót lại bị tính là kết quả lượt
+/// mới. Hash FNV sẵn có (`thumb::stable_hash`) — chỉ là khoá thư mục, không
+/// cần mật mã.
 fn resume_key(
     url: &str,
     mode: FormatMode,
@@ -1335,12 +1336,15 @@ fn resume_key(
     // Định dạng âm thanh/chất lượng MP3 cũng vào khoá: đổi MP3→FLAC mà dùng lại
     // thư mục cũ thì file MP3 sót lại bị tính là kết quả của lượt FLAC.
     let mut key = format!(
-        "{url}\u{1f}{mode:?}\u{1f}{}\u{1f}{template}\u{1f}{}\u{1f}{:?}\u{1f}{section}\u{1f}{:?}\u{1f}{}",
+        "{url}\u{1f}{mode:?}\u{1f}{}\u{1f}{template}\u{1f}{}\u{1f}{:?}\u{1f}{section}\u{1f}{:?}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
         format_id.unwrap_or_default(),
         options.video_container.yt_dlp_format(),
         options.video_codec,
         options.audio_format,
         options.mp3_quality.audio_quality(),
+        options.subtitle_separate,
+        options.effective_subtitle_langs().unwrap_or_default(),
+        Settings::trimmed(&options.convert_subs).unwrap_or_default(),
     );
     key.push_str(&options.extra_args().join("\u{1f}"));
     format!("resume-{:016x}", crate::thumb::stable_hash(&key))
@@ -2776,6 +2780,34 @@ mod tests {
         assert_ne!(
             resume_key("https://x/v", FormatMode::Audio, None, &s),
             resume_key("https://x/v", FormatMode::Audio, None, &mp3_128)
+        );
+        // Đổi phụ đề phải ra thư mục khác: file phụ đề cũ (x.vi.vtt) sót lại
+        // trong thư mục cũ không được thành kết quả của lượt không phụ đề.
+        let separate_subs = Settings {
+            subtitle_separate: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &separate_subs)
+        );
+        let fr_subs = Settings {
+            subtitle_separate: true,
+            subtitle_langs: Some("fr".into()),
+            ..Default::default()
+        };
+        assert_ne!(
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &separate_subs),
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &fr_subs)
+        );
+        let converted = Settings {
+            subtitle_separate: true,
+            convert_subs: Some("srt".into()),
+            ..Default::default()
+        };
+        assert_ne!(
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &separate_subs),
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &converted)
         );
     }
 

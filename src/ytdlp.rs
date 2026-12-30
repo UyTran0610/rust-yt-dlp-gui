@@ -442,7 +442,11 @@ pub async fn download_file(
             .filter(|n| *n > 0);
         if range_start.is_some_and(|s| s != start) {
             drop(resp);
-            let _ = tokio::fs::remove_file(dest).await;
+            // Xoá không được (file bị khoá): dừng thay vì tải lại từ đầu —
+            // file cũ còn nguyên sẽ gửi lại cùng Range sai và lặp vô hạn.
+            tokio::fs::remove_file(dest)
+                .await
+                .with_context(|| lang.cannot_create_file(dest.display()))?;
             return Box::pin(download_file(url, dest, max_bytes, total_timeout, progress, lang)).await;
         }
         if let Some(range) = range_total {
