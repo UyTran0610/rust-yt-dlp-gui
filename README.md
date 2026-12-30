@@ -64,42 +64,47 @@ The zip contains:
 
 ## How to use
 
-1. **Paste links** into the input box. If you have several, put one link per line.
+1. **Paste links** into the input box. If you have several, put one link per line (or separate them with spaces or
+   commas).
 2. **Choose the file type:** **MP4** (video) or **MP3** (audio only). The second button's label changes to match the audio
-   format you pick in **Settings**.
+   format you pick in **Settings**. You can also change the video container (MP4, MKV or WebM) in **Settings** (the main
+   video button label currently still displays **MP4**).
 3. **Get info.** The app does this automatically when you paste links. You can also click **Get info**.
 4. **Choose a quality** if you want, then click the download button on a video, or the **Download … selected**
    button at the bottom of the list to download several videos at once.
 5. **Open the file.** When a download finishes, click **Open folder** to see the file, or **Save as…** to save a
    copy elsewhere.
 
-Videos are saved to your Downloads folder (or to the Desktop if there is none). You can change the save folder in
-**Settings**.
+Videos are saved to your Downloads folder (or to the Desktop, or the app's data folder if neither is available). You can
+change the save folder in **Settings**.
 
 To remove a video from the list, click the X button at its top-right corner. **Clear list** removes every video
-that is not currently downloading.
+that is not currently queued, downloading or processing.
 
 ### Working with the link box
 
-- Use the **Paste link**, **Clear all** and **Import .txt file** buttons, or right-click to paste, copy, cut,
+- Use the **Paste link**, **Import .txt file** and **Clear all** buttons, or right-click to paste, copy, cut,
   select all and clear all.
 - Shortcuts: `Ctrl+V` (paste), `Ctrl+C` (copy), `Ctrl+X` (cut), `Ctrl+A` (select all).
 - `Ctrl+Enter` fetches info manually.
 
 ### Search for videos inside the app
 
-No link? Type `ytsearch5:song name` to get 5 YouTube search results. Put each search on its own line, and every line
-must start with `ytsearch`.
+No link? Type `ytsearch5:song name` to get 5 YouTube search results. Put each search on its own line. Supported search
+prefixes are `ytsearch`, `ytmsearch`, `scsearch`, `bbsearch`, `itunes`, `book` and `generic`, followed by `:` or a
+number (for example `ytsearch5:…`, `scsearch:…`).
 
 ## Features
 
 ### Video and audio
 
-- **MP4 video** with picture and sound already merged.
+- **Video (MP4, MKV or WebM)** with picture and sound already merged. Container choice applies when the app merges
+  separate video and audio streams; single-file formats keep their original extension. (The main toggle and card
+  download button currently still display `MP4`.)
 - **Audio** in MP3, M4A, Opus, FLAC, WAV, or the original format kept as-is (no conversion).
 - **MP3 quality:** best, 320, 192 or 128 kbps.
-- **Video resolution:** 2160p, 1440p, 1080p, 720p... Each level shows an estimated file size. Videos at 50 frames per
-  second or higher also show the frame rate, e.g. `1080p60`.
+- **Video resolution:** 2160p, 1440p, 1080p, 720p... Each level shows an estimated file size (or `—` if unavailable).
+  Videos at 50 frames per second or higher also show the frame rate, e.g. `1080p60`.
 - **Two codec modes:**
   - *Highest quality:* the best picture, but it may use AV1 or VP9, which some devices cannot play.
   - *Compatibility first (H.264):* prefers H.264 and AAC so files play on iPhone, smart TVs, Premiere and so on.
@@ -108,10 +113,12 @@ must start with `ytsearch`.
 ### Downloading many videos at once
 
 - Paste many links at once; duplicate links are removed automatically.
-- Load a list of links from a `.txt` file with the **Import .txt file** button.
+- Load a list of links from a `.txt` file (up to 2 MB; UTF-8 and UTF-16 with BOM supported) with the
+  **Import .txt file** button.
 - Supports **playlists, YouTube channels, albums and profile pages**: the app lists the videos inside. You can pick
-  individual videos, select all, or select a range (e.g. `2-5` means video 2 to video 5). Each batch fetches at most
-  500 videos.
+  individual videos, select all, or select a range (e.g. `2-5` means video 2 to video 5). Each batch fetches **500
+  videos by default** (configurable from **1 to 2,000** in **Settings > Playlist & livestream**). A single fetch accepts
+  up to 1,000 new URLs, and the list keeps up to 2,000 cards (oldest finished/idle cards are dropped first).
 - There are three ways to handle links (choose in **Settings > Playlist & livestream**):
   - *Auto by link:* a single-video link fetches only that video, while a channel or playlist link fetches
     everything. For a video link that sits inside a playlist, the video card gets an extra
@@ -138,6 +145,7 @@ These options are in **Settings**. You do not need to change anything for ordina
 | `cookies.txt` file | When the app cannot read Chrome or Edge cookies (newer versions may lock them). |
 | Proxy | When you need to go through an intermediate server, e.g. `socks5://127.0.0.1:1080`. |
 | Speed limit | When you do not want downloads to use all your bandwidth, e.g. `2M`. |
+| Extra yt-dlp arguments | Extra flags used for both probing and downloading, e.g. `--impersonate chrome --format-sort "res,fps"`. Flags owned or blocked by the app (including `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` and their `-args`, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `-s`/`--simulate`/`--skip-download`/`--no-download`, and unambiguous abbreviations) are ignored. |
 | Parallel fragments per video | Speeds up videos that are split into many fragments. |
 
 ### Subtitles and file info
@@ -159,6 +167,7 @@ These options are in **Settings**. You do not need to change anything for ordina
 
 ### Large playlists and livestreams
 
+- **Videos fetched per info batch:** default 500, adjustable from 1 to 2,000.
 - **Skip previously downloaded videos:** does not re-download old videos when you download the same playlist or
   channel again.
 - **Video filters:** useful for large playlists.
@@ -238,8 +247,9 @@ is installed, the app resumes the downloads by itself.
 
 If you want to use a yt-dlp or ffmpeg you already installed, enter the path in **Custom yt-dlp path** (a `pip`
 install works too) or **Custom ffmpeg path** in **Settings**. Once a custom path is set, the app no longer downloads
-or updates that tool. For safety, the app does not run files at custom paths on startup: after each launch, click
-**Check path** before downloading.
+or updates that tool (and in the GUI it does not fall back to `tools\` or `PATH` if that custom file is missing). For
+safety, the app does not run files at custom paths on startup: after each launch, click **Check path** before
+downloading.
 
 ## Where your data is stored
 
@@ -249,10 +259,14 @@ and use it right away.
 | Name | Contents |
 | --- | --- |
 | `tools\` | yt-dlp, ffmpeg and Deno downloaded by the app |
-| `tmp\` | Partial downloads, deleted automatically once the file is moved to the save folder. Files that failed to move are kept in `tmp\recovered\` |
+| `tmp\` | Partial downloads (`resume-<hash>\`). Deleted once the file is moved to the save folder; kept for up to 7 days on errors or missing ffmpeg so retries can resume. Files that failed to move are kept in `tmp\recovered\` for up to 30 days |
 | `download-archive.txt` | List of downloaded videos (when "Skip previously downloaded videos" is on) |
 | `settings.json` | Your options |
 | `history.json` | List of downloaded files, shown in the **Downloaded** panel |
+
+When your **save folder is on a different drive/volume** from the app, temp/resume and recovered files are placed in
+`<save folder>\.yt-dlp-gui-tmp\` (and `...\recovered\`) instead of `tmp\` so moving finished files stays a fast rename
+instead of copying across drives (falls back to `tmp\` if that folder is not writable).
 
 If the app's folder is not writable (for example inside `Program Files`), data is stored in
 `%APPDATA%\rust-yt-dlp-gui` instead. You can see the path in use under **Settings > Technical info**. If a
@@ -324,9 +338,11 @@ ytdlp-check.exe --install-ffmpeg             # download ffmpeg (Windows)
 
 ### How the app finds and downloads tools
 
-- **yt-dlp and ffmpeg** are looked up in this order: the path set in Settings, the `tools\` folder inside the data
-  folder, the data folder itself (next to the `.exe` for the portable build), then the `PATH` environment variable.
-  If not found and no custom path is set, the app downloads them into `tools\` (ffmpeg: Windows only).
+- **yt-dlp and ffmpeg:** if no custom path is set, the app looks in `tools\` inside the data folder, the data folder
+  itself (next to the `.exe` for the portable build), then the `PATH` environment variable; if still missing, it
+  downloads them into `tools\` (ffmpeg: Windows only). In the GUI, setting a custom path uses only that path and
+  disables fallback and auto-download/update (even if the file is missing). In the CLI (`ytdlp-check`), a missing
+  custom path falls back to `tools\`, the data folder, then `PATH`.
 - **yt-dlp** is downloaded and updated from GitHub Releases into `tools\`, on the stable (`yt-dlp/yt-dlp`) or nightly
   (`yt-dlp/yt-dlp-nightly-builds`) channel. Downloaded files are checked against SHA-256.
 - **Playlists and channels** are detected by asking yt-dlp directly, so detection is not limited to URLs containing
@@ -343,18 +359,21 @@ ytdlp-check.exe --install-ffmpeg             # download ffmpeg (Windows)
 
 | App option | yt-dlp argument |
 | --- | --- |
+| Video file format (container) | `--merge-output-format` |
 | Parallel fragments per video | `-N` |
 | Skip previously downloaded videos | `--download-archive` |
 | Download livestreams from the start | `--live-from-start` |
 | Wait if the livestream/premiere hasn't started | `--wait-for-video` |
 | Video filters | `--match-filters` |
+| Extra yt-dlp arguments | Passed verbatim after filtering blocked flags |
 
 ### Source layout
 
 ```
 src/
   lib.rs        exports all crate modules; UI-free core modules (download, info, selftest...) are shared by the
-                GUI app and the CLI; app and clipboard depend on egui, window on eframe
+                GUI app and the CLI; app and clipboard depend on egui, thumb partially depends on egui,
+                window on eframe
   main.rs       GUI entry point (egui and a tokio runtime)
   bin/
     ytdlp-check.rs   command-line tool: check yt-dlp/ffmpeg, read metadata, trial download
@@ -378,7 +397,7 @@ src/
                 history.rs, info.rs — every display string must exist in both languages (UI-free)
   selftest.rs   headless self-test logic for the core (metadata, trial download), used by the command-line tool
   history.rs    list of finished downloads (history.json), shown in the left panel
-  tools.rs      UI-free status, install and update logic for yt-dlp/ffmpeg/JS runtime, shared by GUI and CLI
+  tools.rs      UI-free status, install and update logic for yt-dlp/ffmpeg/JS runtime (used by the GUI)
   thumb.rs      thumbnail download and cache (external URLs; blocks private/local addresses); partly depends on egui
   urls.rs       parses pasted/imported URLs, detects playlists and range selection
 assets/

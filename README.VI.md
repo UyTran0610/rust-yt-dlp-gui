@@ -64,23 +64,24 @@ Trong gói zip có:
 
 ## Cách sử dụng
 
-1. **Dán link** vào ô nhập. Nếu có nhiều link, mỗi link một dòng.
+1. **Dán link** vào ô nhập. Nếu có nhiều link, mỗi link một dòng (hoặc cách nhau bằng dấu cách / dấu phẩy).
 2. **Chọn loại file:** **MP4** (video) hoặc **MP3** (chỉ âm thanh). Nút thứ hai đổi tên theo định dạng âm thanh chọn
-   trong **Cài đặt**.
+   trong **Cài đặt**. Bạn cũng có thể đổi định dạng container video (MP4, MKV hoặc WebM) trong **Cài đặt** (nhãn nút
+   chính hiện vẫn hiển thị **MP4**).
 3. **Lấy thông tin.** Khi bạn dán link, ứng dụng tự làm bước này. Bạn cũng có thể bấm nút **Lấy thông tin**.
 4. **Chọn chất lượng** nếu muốn, rồi bấm nút tải trên từng video, hoặc nút **Tải … đã chọn** ở cuối danh sách để
    tải nhiều video một lượt.
 5. **Mở file.** Khi tải xong, bấm **Mở thư mục** để xem file, hoặc **Lưu thành...** để lưu bản sao sang nơi khác.
 
-Video được lưu vào thư mục Downloads (nếu không có thì lưu ra Desktop). Bạn có thể đổi thư mục lưu trong
-**Cài đặt**.
+Video được lưu vào thư mục Downloads (nếu không có thì lưu ra Desktop, hoặc thư mục dữ liệu của ứng dụng nếu không có
+cả hai). Bạn có thể đổi thư mục lưu trong **Cài đặt**.
 
 Muốn bỏ một video khỏi danh sách, bấm nút X ở góc phải của video đó. Nút **Xoá danh sách** dọn tất cả video
-không đang tải.
+không ở trạng thái chờ, đang tải hay đang xử lý.
 
 ### Thao tác với ô nhập link
 
-- Dùng các nút **Dán link**, **Xoá hết**, **Nhập file .txt**, hoặc bấm chuột phải để dán, chép, cắt, chọn tất cả
+- Dùng các nút **Dán link**, **Nhập file .txt** và **Xoá hết**, hoặc bấm chuột phải để dán, chép, cắt, chọn tất cả
   và xoá hết.
 - Phím tắt: `Ctrl+V` (dán), `Ctrl+C` (chép), `Ctrl+X` (cắt), `Ctrl+A` (chọn tất cả).
 - `Ctrl+Enter` để lấy thông tin thủ công.
@@ -88,17 +89,20 @@ không đang tải.
 ### Tìm video ngay trong ứng dụng
 
 Không có link? Gõ theo dạng `ytsearch5:tên bài hát` để lấy 5 kết quả tìm kiếm từ YouTube. Mỗi lượt tìm viết trên
-một dòng riêng, dòng nào cũng phải bắt đầu bằng `ytsearch`.
+một dòng riêng. Các tiền tố tìm kiếm được hỗ trợ gồm `ytsearch`, `ytmsearch`, `scsearch`, `bbsearch`, `itunes`,
+`book` và `generic`, theo sau là `:` hoặc chữ số (ví dụ `ytsearch5:…`, `scsearch:…`).
 
 ## Tính năng
 
 ### Video và âm thanh
 
-- **Video MP4** đã ghép sẵn hình và tiếng.
+- **Video (MP4, MKV hoặc WebM)** đã ghép sẵn hình và tiếng. Lựa chọn container chỉ áp dụng khi app phải ghép luồng
+  video và âm thanh rời nhau; định dạng đã có sẵn cả hình và tiếng thì giữ nguyên đuôi gốc. (Nút gạt chính và nút tải
+  trên thẻ hiện vẫn hiển thị `MP4`.)
 - **Âm thanh** ở các định dạng MP3, M4A, Opus, FLAC, WAV, hoặc giữ nguyên bản gốc (không chuyển đổi).
 - **Chất lượng MP3:** tốt nhất, 320, 192 hoặc 128 kbps.
-- **Độ phân giải video:** 2160p, 1440p, 1080p, 720p... Mỗi mức có kèm dung lượng ước tính. Video từ 50 khung hình
-  trên giây trở lên được ghi thêm số khung hình, ví dụ `1080p60`.
+- **Độ phân giải video:** 2160p, 1440p, 1080p, 720p... Mỗi mức có kèm dung lượng ước tính (hoặc `—` nếu không tính
+  được). Video từ 50 khung hình trên giây trở lên được ghi thêm số khung hình, ví dụ `1080p60`.
 - **Hai chế độ định dạng nén (codec):**
   - *Chất lượng cao nhất:* hình ảnh tốt nhất, nhưng có thể dùng AV1 hoặc VP9 mà một số thiết bị không mở được.
   - *Ưu tiên tương thích (H.264):* ưu tiên H.264 và AAC để mở được trên iPhone, Smart TV, Premiere… Đổi lại,
@@ -107,10 +111,11 @@ một dòng riêng, dòng nào cũng phải bắt đầu bằng `ytsearch`.
 ### Tải nhiều video cùng lúc
 
 - Dán nhiều link một lần, link trùng tự được loại bỏ.
-- Nạp danh sách link từ file `.txt` bằng nút **Nhập file .txt**.
+- Nạp danh sách link từ file `.txt` (tối đa 2 MB; hỗ trợ UTF-8 và UTF-16 có BOM) bằng nút **Nhập file .txt**.
 - Hỗ trợ **playlist, kênh YouTube, album, trang cá nhân**: ứng dụng tự liệt kê các video bên trong. Bạn có thể
-  chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5). Mỗi đợt lấy tối đa
-  500 video.
+  chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5). Mỗi đợt lấy mặc định
+  **500 video** (tuỳ chỉnh từ **1 đến 2.000** trong **Cài đặt > Playlist & livestream**). Một đợt lấy thông tin nhận
+  tối đa 1.000 link mới và danh sách giữ tối đa 2.000 thẻ (tự dọn thẻ đã xong/rảnh cũ nhất trước).
 - Có ba cách xử lý link (chọn trong **Cài đặt > Playlist & livestream**):
   - *Tự động theo link:* link của một video thì chỉ lấy video đó, link kênh hoặc playlist thì lấy toàn bộ. Với link
     video nằm trong playlist, thẻ video có thêm nút **Lấy cả playlist**.
@@ -136,6 +141,7 @@ Các tuỳ chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổ
 | File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khoá cookie). |
 | Proxy | Khi cần đi qua máy chủ trung gian, ví dụ `socks5://127.0.0.1:1080`. |
 | Giới hạn tốc độ | Khi không muốn việc tải chiếm hết đường truyền, ví dụ `2M`. |
+| Tham số yt-dlp bổ sung | Cờ bổ sung dùng chung cho cả dò thông tin lẫn tải, ví dụ `--impersonate chrome --format-sort "res,fps"`. Các cờ app đã quản lý hoặc chặn (gồm `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` cùng cờ `-args` đi kèm, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `-s`/`--simulate`/`--skip-download`/`--no-download`, và dạng viết tắt không mơ hồ) sẽ bị bỏ qua. |
 | Số mảnh tải cùng lúc (mỗi video) | Tăng tốc với những video được chia thành nhiều mảnh. |
 
 ### Phụ đề và thông tin file
@@ -155,6 +161,7 @@ Các tuỳ chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổ
 
 ### Playlist lớn và livestream
 
+- **Số video lấy mỗi đợt thông tin:** mặc định 500, chỉnh được từ 1 đến 2.000.
 - **Bỏ qua video đã tải trước đây:** không tải lại video cũ khi bạn tải lại cùng một playlist hoặc kênh.
 - **Bộ lọc video:** hữu ích khi tải playlist lớn.
 - **Livestream:** tải từ đầu buổi phát (chỉ một số trang hỗ trợ), hoặc chờ đến khi buổi phát bắt đầu (ứng dụng tự thử lại sau mỗi
@@ -230,8 +237,9 @@ cắt đoạn…) sẽ xếp hàng chờ. Trên Windows, bấm **Cài ffmpeg nga
 
 Nếu muốn dùng yt-dlp hoặc ffmpeg đã cài sẵn, điền đường dẫn vào ô **Đường dẫn yt-dlp riêng** (dùng được cả bản cài
 bằng `pip`) hoặc **Đường dẫn ffmpeg riêng** trong **Cài đặt**. Khi đã đặt đường dẫn riêng, ứng dụng không tự tải
-hay cập nhật công cụ đó. Vì lý do an toàn, ứng dụng không tự chạy file ở đường dẫn riêng khi khởi động: sau mỗi lần
-mở, hãy bấm **Kiểm tra đường dẫn** trước khi tải.
+hay cập nhật công cụ đó (và trong GUI cũng không lùi về `tools\` hay `PATH` nếu file ở đường dẫn riêng không tồn
+tại). Vì lý do an toàn, ứng dụng không tự chạy file ở đường dẫn riêng khi khởi động: sau mỗi lần mở, hãy bấm
+**Kiểm tra đường dẫn** trước khi tải.
 
 ## Dữ liệu được lưu ở đâu
 
@@ -241,10 +249,14 @@ sang máy khác và dùng ngay.
 | Tên | Nội dung |
 | --- | --- |
 | `tools\` | yt-dlp, ffmpeg và Deno do ứng dụng tải về |
-| `tmp\` | File đang tải dở, tự xoá sau khi chuyển sang thư mục lưu. File chuyển thất bại được giữ ở `tmp\recovered\` |
+| `tmp\` | File đang tải dở (`resume-<hash>\`). Tự xoá sau khi chuyển sang thư mục lưu; nếu lỗi hoặc thiếu ffmpeg thì giữ lại tối đa 7 ngày để tải nối tiếp. File chuyển thất bại được giữ ở `tmp\recovered\` tối đa 30 ngày |
 | `download-archive.txt` | Danh sách video đã tải (khi bật "Bỏ qua video đã tải trước đây") |
 | `settings.json` | Các tuỳ chọn của bạn |
 | `history.json` | Danh sách file đã tải, hiển thị trong bảng **Đã tải** |
+
+Khi **thư mục lưu nằm ở ổ đĩa khác** với ứng dụng, file tạm/resume và file lỗi được đặt trong
+`<thư mục lưu>\.yt-dlp-gui-tmp\` (và `...\recovered\`) thay vì `tmp\` để chuyển file xong chỉ là đổi tên, không phải
+chép lại qua ổ khác (nếu thư mục đó không ghi được thì lùi về `tmp\`).
 
 Nếu thư mục chứa ứng dụng không cho phép ghi (ví dụ đặt trong `Program Files`), dữ liệu sẽ được lưu ở
 `%APPDATA%\rust-yt-dlp-gui`. Bạn xem đường dẫn đang dùng tại **Cài đặt > Thông tin kỹ thuật**. Nếu trước đó đã có
@@ -316,9 +328,11 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 
 ### Cách ứng dụng tìm và tải công cụ
 
-- **yt-dlp và ffmpeg** được tìm theo thứ tự: đường dẫn chỉ định trong Cài đặt, thư mục `tools\` trong thư mục dữ
-  liệu, chính thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`. Nếu không tìm thấy và
-  không đặt đường dẫn riêng, ứng dụng tự tải về `tools\` (ffmpeg: chỉ trên Windows).
+- **yt-dlp và ffmpeg:** khi không đặt đường dẫn riêng, ứng dụng tìm theo thứ tự thư mục `tools\` trong thư mục dữ
+  liệu, chính thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`; nếu vẫn thiếu thì tự
+  tải về `tools\` (ffmpeg: chỉ trên Windows). Trong GUI, khi đã đặt đường dẫn riêng thì chỉ dùng đúng đường dẫn đó và
+  tắt fallback lẫn tự tải/cập nhật (kể cả khi file không tồn tại). Trong CLI (`ytdlp-check`), đường dẫn riêng không
+  tồn tại vẫn lùi về `tools\`, thư mục dữ liệu, rồi `PATH`.
 - **yt-dlp** được tải và cập nhật từ GitHub Releases vào `tools\`, theo kênh stable (`yt-dlp/yt-dlp`) hoặc nightly
   (`yt-dlp/yt-dlp-nightly-builds`). File tải về được kiểm tra SHA-256.
 - **Playlist và kênh** được nhận diện bằng cách hỏi trực tiếp yt-dlp, nên không chỉ giới hạn ở URL có `list=`.
@@ -333,18 +347,21 @@ ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
 
 | Tuỳ chọn trong ứng dụng | Tham số yt-dlp |
 | --- | --- |
+| Định dạng file video (container) | `--merge-output-format` |
 | Số mảnh tải cùng lúc (mỗi video) | `-N` |
 | Bỏ qua video đã tải trước đây | `--download-archive` |
 | Tải livestream từ đầu | `--live-from-start` |
 | Chờ nếu livestream/premiere chưa bắt đầu | `--wait-for-video` |
 | Bộ lọc video | `--match-filters` |
+| Tham số yt-dlp bổ sung | Truyền thẳng sau khi lọc các cờ bị chặn |
 
 ### Cấu trúc mã nguồn
 
 ```
 src/
   lib.rs        khai báo toàn bộ module; các module lõi không phụ thuộc giao diện (download, info, selftest...)
-                dùng chung cho ứng dụng GUI và công cụ dòng lệnh; app và clipboard phụ thuộc egui, window phụ thuộc eframe
+                dùng chung cho ứng dụng GUI và công cụ dòng lệnh; app và clipboard phụ thuộc egui, thumb phụ thuộc
+                một phần vào egui, window phụ thuộc eframe
   main.rs       điểm vào của ứng dụng GUI (egui và tokio runtime)
   bin/
     ytdlp-check.rs   công cụ dòng lệnh: kiểm tra yt-dlp/ffmpeg, đọc metadata, tải thử
@@ -368,7 +385,7 @@ src/
                 history.rs, info.rs — mọi chuỗi hiển thị phải có đủ cả hai ngôn ngữ (không phụ thuộc giao diện)
   selftest.rs   logic tự kiểm tra phần lõi (metadata, tải thử) không cần giao diện, dùng cho công cụ dòng lệnh
   history.rs    danh sách file đã tải xong (history.json), hiển thị ở panel bên trái
-  tools.rs      trạng thái, cài đặt và cập nhật yt-dlp/ffmpeg/JS runtime, không phụ thuộc giao diện, dùng chung GUI/CLI
+  tools.rs      trạng thái, cài đặt và cập nhật yt-dlp/ffmpeg/JS runtime, không phụ thuộc giao diện (dùng cho GUI)
   thumb.rs      tải và lưu đệm thumbnail (URL bên ngoài; chặn địa chỉ nội bộ); một phần phụ thuộc egui
   urls.rs       phân tích URL dán/nhập file, nhận diện playlist và phạm vi chọn
 assets/
