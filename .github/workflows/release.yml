@@ -52,6 +52,14 @@ jobs:
           'Cargo.toml', 'build-release.ps1', 'build-installer.ps1', 'installer/installer.nsi', 'README.md', 'README.VI.md' | ForEach-Object {
             (Get-Content $_ -Raw) -replace $old, $env:VERSION | Set-Content $_ -NoNewline
           }
+          # Cargo.lock: chỉ dòng version của workspace package — thay toàn cục
+          # sẽ đụng package khác trùng số version.
+          $lock = Get-Content Cargo.lock -Raw
+          if ($lock -notmatch "(name = `"rust-yt-dlp-gui`"\r?\nversion = `")$old(`")") {
+            throw "Không tìm thấy version hiện tại trong Cargo.lock"
+          }
+          $newLock = $lock -replace "(name = `"rust-yt-dlp-gui`"\r?\nversion = `")$old(`")", "`${1}$env:VERSION`${2}"
+          Set-Content Cargo.lock -Value $newLock -NoNewline
           # Không `cargo update`: lockfile chỉ được đổi qua PR đã review,
           # release build từ đúng các bản đã chốt trong repo.
 
