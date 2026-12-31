@@ -1958,8 +1958,8 @@ impl App {
 
     /// Panel "Đã tải" có đang hiện không. Cửa sổ hẹp thì nhường chỗ cho Cài đặt.
     fn history_visible(&self, ctx: &egui::Context) -> bool {
-        !self.settings.hide_history
-            && !(self.show_settings && ctx.content_rect().width() < TWO_PANELS_MIN_WINDOW)
+        !(self.settings.hide_history
+            || self.show_settings && ctx.content_rect().width() < TWO_PANELS_MIN_WINDOW)
     }
 
     fn set_history_hidden(&mut self, hidden: bool) {
