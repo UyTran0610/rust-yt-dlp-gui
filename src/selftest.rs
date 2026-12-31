@@ -148,6 +148,20 @@ fn resolve_tool_path(
         .or_else(|| paths::find_in_path(name))
 }
 
+/// Cập nhật mốc tiến triển của lượt tải thử: tín hiệu đổi thì đặt lại mốc,
+/// giữ nguyên thì giữ mốc — hạn 300 giây ở `run_download` tính từ mốc này
+/// nên hàm thuần này quyết định CLI treo hay thoát khi yt-dlp đứng mạng.
+fn note_progress(
+    last_sig: &mut Option<(JobStatus, u64, u64)>,
+    last_change: &mut std::time::Instant,
+    sig: (JobStatus, u64, u64),
+) {
+    if *last_sig != Some(sig) {
+        *last_sig = Some(sig);
+        *last_change = std::time::Instant::now();
+    }
+}
+
 /// Chạy thử luồng tải đầy đủ: tiến trình → file tạm → đổi tên → chuyển sang thư mục lưu.
 async fn run_download(
     ytdlp: &std::path::Path,
@@ -186,10 +200,7 @@ async fn run_download(
             anyhow::bail!("job không còn tồn tại");
         };
         let sig = (job.status, job.downloaded, job.total);
-        if last_sig != Some(sig) {
-            last_sig = Some(sig);
-            last_change = std::time::Instant::now();
-        }
+        note_progress(&mut last_sig, &mut last_change, sig);
         println!(
             "  {:<12} {:>6}%  {:>10} bytes  {}",
             job.status.label(Lang::Vi),
@@ -226,4 +237,71 @@ async fn run_download(
 
     let _ = tokio::fs::remove_dir_all(&output_dir).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    static MANAGED_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    fn managed_path() -> Option<PathBuf> {
+        MANAGED_PATH.get().cloned()
+    }
+
+    #[test]
+    fn resolve_tool_path_prefers_existing_custom_then_managed() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-selftest-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom = dir.join("custom.exe");
+        let managed = dir.join("managed.exe");
+        std::fs::write(&custom, b"x").unwrap();
+        std::fs::write(&managed, b"x").unwrap();
+        let missing = dir.join("missing.exe");
+        let _ = MANAGED_PATH.set(managed.clone());
+
+        assert_eq!(
+            resolve_tool_path(&Some(custom.to_string_lossy().to_string()), managed_path, "managed.exe"),
+            Some(custom.clone())
+        );
+        assert_eq!(
+            resolve_tool_path(&Some(missing.to_string_lossy().to_string()), managed_path, "managed.exe"),
+            Some(managed.clone())
+        );
+        assert_eq!(
+            resolve_tool_path(&None, managed_path, "managed.exe"),
+            Some(managed)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_progress_only_resets_stall_clock_on_change() {
+        let mut last_sig: Option<(JobStatus, u64, u64)> = None;
+        let mut last_change =
+            std::time::Instant::now() - std::time::Duration::from_secs(10);
+        let sig = (JobStatus::Downloading, 5, 10);
+
+        note_progress(&mut last_sig, &mut last_change, sig);
+        assert_eq!(last_sig, Some(sig));
+        assert!(last_change.elapsed() < std::time::Duration::from_secs(1));
+
+        // Tín hiệu giữ nguyên: mốc không được đặt lại, nếu không hạn 300 giây
+        // sẽ lùi mãi và CLI treo vô hạn trước yt-dlp đứng mạng.
+        let marked = last_change;
+        note_progress(&mut last_sig, &mut last_change, sig);
+        assert_eq!(last_change, marked);
+
+        note_progress(
+            &mut last_sig,
+            &mut last_change,
+            (JobStatus::Downloading, 6, 10),
+        );
+        assert_eq!(last_sig, Some((JobStatus::Downloading, 6, 10)));
+        assert!(last_change.elapsed() < std::time::Duration::from_secs(1));
+    }
 }

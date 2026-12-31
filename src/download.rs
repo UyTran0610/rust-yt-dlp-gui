@@ -932,7 +932,7 @@ async fn run_job(
     } else {
         resume_dir
     };
-    let (tmp_dir, recovered_dir) =
+    let (tmp_dir, recovered_dir, mut resume_lock) =
         match prepare_job_tmp(&primary_root, fallback_root.as_deref(), &dir_name).await {
             Ok(v) => v,
             Err(e) => {
@@ -1017,7 +1017,7 @@ async fn run_job(
             drop(child);
         }
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        let _ = remove_job_tmp(&tmp_dir).await;
+        remove_job_tmp(&tmp_dir, &mut resume_lock).await;
         return;
     }
 
@@ -1145,7 +1145,7 @@ async fn run_job(
 
     if ctx.is_cancelled(&id) {
         ctx.patch(&id, |j| j.status = JobStatus::Cancelled);
-        let _ = remove_job_tmp(&tmp_dir).await;
+        remove_job_tmp(&tmp_dir, &mut resume_lock).await;
         return;
     }
 
@@ -1187,7 +1187,7 @@ async fn run_job(
                 j.status = JobStatus::Error;
                 j.error = Some(message);
             });
-            let _ = remove_job_tmp(&tmp_dir).await;
+            remove_job_tmp(&tmp_dir, &mut resume_lock).await;
             return;
         }
     };
@@ -1219,7 +1219,7 @@ async fn run_job(
                 for done in &moved {
                     let _ = tokio::fs::remove_file(done).await;
                 }
-                let _ = remove_job_tmp(&tmp_dir).await;
+                remove_job_tmp(&tmp_dir, &mut resume_lock).await;
                 return;
             }
             MoveProduced::Done {
@@ -1253,7 +1253,7 @@ async fn run_job(
                 for done in moved_media.iter().chain(moved_extra.iter()) {
                     let _ = tokio::fs::remove_file(done).await;
                 }
-                let _ = remove_job_tmp(&tmp_dir).await;
+                remove_job_tmp(&tmp_dir, &mut resume_lock).await;
                 return;
             }
             MoveProduced::Done {
@@ -1286,7 +1286,7 @@ async fn run_job(
         for done in moved_media.iter().chain(moved_extra.iter()) {
             let _ = tokio::fs::remove_file(done).await;
         }
-        let _ = remove_job_tmp(&tmp_dir).await;
+        remove_job_tmp(&tmp_dir, &mut resume_lock).await;
         return;
     }
 
@@ -1301,7 +1301,7 @@ async fn run_job(
         j.error = combined_error;
     });
 
-    let _ = remove_job_tmp(&tmp_dir).await;
+    remove_job_tmp(&tmp_dir, &mut resume_lock).await;
 }
 
 async fn existing_files(files: &[PathBuf]) -> Vec<PathBuf> {
@@ -1346,38 +1346,77 @@ fn resume_key(
         options.effective_subtitle_langs().unwrap_or_default(),
         Settings::trimmed(&options.convert_subs).unwrap_or_default(),
     );
+    // Tuỳ chọn nhúng/cắt cũng đổi nội dung file kết quả: thiếu chúng thì lượt
+    // thử lại dùng nhầm file đã xử lý của lượt trước cùng thư mục resume.
+    key.push_str(&format!(
+        "\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
+        options.embed_subtitles,
+        options.subtitle_auto,
+        options.embed_thumbnail,
+        options.embed_metadata,
+        options.embed_chapters,
+        options.sponsorblock,
+        Settings::trimmed(&options.sponsorblock_categories).unwrap_or_default(),
+        options.split_chapters,
+    ));
     key.push_str(&options.extra_args().join("\u{1f}"));
     format!("resume-{:016x}", crate::thumb::stable_hash(&key))
 }
 
+/// Giữ thư mục resume của job này bằng file `.lock` không chia sẻ (Windows,
+/// như `SessionLock`): CLI chạy song song với GUI (khoá phiên riêng) không
+/// được ghi cùng một file `.part` với job của GUI. Mở thất bại vì tiến
+/// trình khác đang giữ thì trả `None` để nơi gọi lùi sang thư mục theo pid.
+fn lock_resume_dir(dir: &Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    opts.open(dir.join(".lock")).ok()
+}
+
 /// Tạo thư mục tạm của job trong gốc tạm chính; hỏng thì lùi về gốc dự
-/// phòng (kèm `recovered` của gốc đó) nếu có. Trả (thư mục tạm, recovered).
-/// Tên thư mục là khoá resume ổn định (`resume_key`) nằm thẳng dưới gốc tạm —
-/// không theo pid để phiên sau vẫn resume được; lúc khởi động, thư mục này
-/// được miễn dọn phiên chết (xem `clear_dead_sessions_in`).
+/// phòng (kèm `recovered` của gốc đó) nếu có. Trả (thư mục tạm, recovered,
+/// khoá thư mục). Tên thư mục là khoá resume ổn định (`resume_key`) nằm
+/// thẳng dưới gốc tạm — không theo pid để phiên sau vẫn resume được; lúc
+/// khởi động, thư mục này được miễn dọn phiên chết (xem
+/// `clear_dead_sessions_in`). Thư mục bị tiến trình khác giữ khoá thì lùi
+/// sang `{tên}-{pid}` như nhánh xung đột trong cùng tiến trình.
 async fn prepare_job_tmp(
     primary_root: &Path,
     fallback_root: Option<&Path>,
     dir_name: &str,
-) -> std::io::Result<(PathBuf, PathBuf)> {
+) -> std::io::Result<(PathBuf, PathBuf, Option<std::fs::File>)> {
     let tmp_dir = primary_root.join(dir_name);
-    match tokio::fs::create_dir_all(&tmp_dir).await {
-        Ok(()) => Ok((tmp_dir, primary_root.join("recovered"))),
+    let root = match tokio::fs::create_dir_all(&tmp_dir).await {
+        Ok(()) => primary_root.to_path_buf(),
         Err(e) => {
             let Some(root) = fallback_root else {
                 return Err(e);
             };
-            let tmp_dir = root.join(dir_name);
-            tokio::fs::create_dir_all(&tmp_dir).await?;
-            Ok((tmp_dir, root.join("recovered")))
+            tokio::fs::create_dir_all(root.join(dir_name)).await?;
+            root.to_path_buf()
         }
+    };
+    let tmp_dir = root.join(dir_name);
+    if let Some(lock) = lock_resume_dir(&tmp_dir) {
+        return Ok((tmp_dir, root.join("recovered"), Some(lock)));
     }
+    let alt = root.join(format!("{dir_name}-{}", std::process::id()));
+    tokio::fs::create_dir_all(&alt).await?;
+    let lock = lock_resume_dir(&alt);
+    Ok((alt, root.join("recovered"), lock))
 }
 
-/// Xoá thư mục tạm của job. Thư mục phiên/gốc không dọn ở đây: thư mục
-/// phiên chứa `.lock` giữ cả phiên nên `remove_dir` không bao giờ thành
-/// công lúc đang chạy — dọn ở `clear_dead_sessions_in` lúc khởi động.
-async fn remove_job_tmp(tmp_dir: &Path) {
+/// Xoá thư mục tạm của job: thả khoá thư mục trước để xoá được cả file
+/// `.lock` (đang mở với share mode 0). Thư mục phiên/gốc không dọn ở đây:
+/// thư mục phiên chứa `.lock` giữ cả phiên nên `remove_dir` không bao giờ
+/// thành công lúc đang chạy — dọn ở `clear_dead_sessions_in` lúc khởi động.
+async fn remove_job_tmp(tmp_dir: &Path, lock: &mut Option<std::fs::File>) {
+    *lock = None;
     let _ = tokio::fs::remove_dir_all(tmp_dir).await;
 }
 
@@ -1580,6 +1619,10 @@ fn is_sidecar_file(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    // File khoá thư mục resume (xem `lock_resume_dir`) không phải kết quả.
+    if name == ".lock" {
+        return true;
+    }
     if name.ends_with(".info.json") {
         return true;
     }
@@ -2370,7 +2413,7 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&root).await;
         let primary = root.join("primary");
         let fallback = root.join("fallback");
-        let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
+        let (tmp_dir, recovered, _lock) = prepare_job_tmp(&primary, Some(&fallback), "job1")
             .await
             .unwrap();
         assert_eq!(tmp_dir, primary.join("job1"));
@@ -2392,7 +2435,7 @@ mod tests {
         tokio::fs::create_dir_all(&primary).await.unwrap();
         tokio::fs::write(primary.join("job1"), b"x").await.unwrap();
         let fallback = root.join("fallback");
-        let (tmp_dir, recovered) = prepare_job_tmp(&primary, Some(&fallback), "job1")
+        let (tmp_dir, recovered, _lock) = prepare_job_tmp(&primary, Some(&fallback), "job1")
             .await
             .unwrap();
         assert_eq!(tmp_dir, fallback.join("job1"));
@@ -2411,7 +2454,7 @@ mod tests {
         ));
         let _ = tokio::fs::remove_dir_all(&root).await;
         let primary = root.join("primary");
-        let (tmp_dir, recovered) = prepare_job_tmp(&primary, None, "job1").await.unwrap();
+        let (tmp_dir, recovered, mut lock) = prepare_job_tmp(&primary, None, "job1").await.unwrap();
         tokio::fs::create_dir_all(&recovered).await.unwrap();
         tokio::fs::write(recovered.join("keep.mp4"), b"x").await.unwrap();
         tokio::fs::write(tmp_dir.parent().unwrap().join(".lock"), b"x")
@@ -2419,12 +2462,30 @@ mod tests {
             .unwrap();
         tokio::fs::write(tmp_dir.join("video.mp4"), b"x").await.unwrap();
 
-        remove_job_tmp(&tmp_dir).await;
+        remove_job_tmp(&tmp_dir, &mut lock).await;
 
         assert!(!tmp_dir.exists());
         assert!(tmp_dir.parent().unwrap().join(".lock").is_file());
         assert!(recovered.join("keep.mp4").is_file());
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    // Khoá thư mục resume: tiến trình thứ hai (CLI khi GUI đang chạy) không
+    // mở được `.lock` đang giữ nên phải lùi sang thư mục theo pid.
+    #[cfg(windows)]
+    #[test]
+    fn resume_dir_lock_blocks_second_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-resume-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = lock_resume_dir(&dir).expect("lần mở đầu giữ được khoá");
+        assert!(lock_resume_dir(&dir).is_none(), "tiến trình khác phải bị chặn");
+        drop(first);
+        assert!(lock_resume_dir(&dir).is_some(), "thả khoá thì mở lại được");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2808,6 +2869,33 @@ mod tests {
         assert_ne!(
             resume_key("https://x/v", FormatMode::Video, Some("137"), &separate_subs),
             resume_key("https://x/v", FormatMode::Video, Some("137"), &converted)
+        );
+        // Đổi tuỳ chọn nhúng/cắt phải ra thư mục khác: file đã ghép của lượt
+        // cũ còn sót không được thành kết quả khi bỏ SponsorBlock hay tắt
+        // nhúng thumbnail.
+        let no_thumb = Settings {
+            embed_thumbnail: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &no_thumb)
+        );
+        let sb = Settings {
+            sponsorblock: crate::settings::SponsorBlockMode::Remove,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &sb)
+        );
+        let split = Settings {
+            split_chapters: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &split)
         );
     }
 

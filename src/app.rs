@@ -2505,6 +2505,11 @@ impl App {
             let mut thumb_urls: Vec<String> = Vec::new();
             let mut ok_count = 0usize;
             let mut failed = 0usize;
+            // URL entry do trang ngoài cấp và được tự dò ở bước 4: áp cùng
+            // chính sách chặn địa chỉ riêng/local như thumbnail, cache theo
+            // host để đợt playlist lớn không phân giải DNS lặp lại.
+            let mut host_allowed: HashMap<String, bool> = HashMap::new();
+            let mut blocked_entries = 0usize;
             for (url, result, _) in &resolved {
                 match result {
                     Ok(info::Probe::Video(mi)) => {
@@ -2520,7 +2525,30 @@ impl App {
                                 .as_ref()
                                 .is_none_or(|urls| urls.contains(&entry.url));
                             if has_card && seen_targets.insert(entry.url.clone()) {
-                                targets.push(entry.url.clone());
+                                let host = reqwest::Url::parse(&entry.url)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_string));
+                                let key = host.unwrap_or_else(|| entry.url.clone());
+                                let allowed = match host_allowed.get(&key) {
+                                    Some(v) => *v,
+                                    None => {
+                                        let v = crate::thumb::thumbnail_url_allowed(&entry.url)
+                                            .await
+                                            .is_some();
+                                        host_allowed.insert(key, v);
+                                        v
+                                    }
+                                };
+                                if allowed {
+                                    targets.push(entry.url.clone());
+                                } else {
+                                    blocked_entries += 1;
+                                    set_card_error(
+                                        &cards,
+                                        &entry.url,
+                                        lang.strings().playlist_entry_blocked,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2530,6 +2558,7 @@ impl App {
                     }
                 }
             }
+            failed += blocked_entries;
 
             // 3b. Tải thumbnail của video đơn ở nền (song song với bước 4):
             // thumbnail chậm không được chặn việc dò playlist.
@@ -6068,5 +6097,66 @@ mod tests {
         assert!(custom_tool_unprobed(true, None));
         assert!(!custom_tool_unprobed(true, Some("2026.01.01")));
         assert!(!custom_tool_unprobed(false, None));
+    }
+
+    // Chốt chặn settings chép từ nơi lạ: đường dẫn riêng KHÔNG được chạy thử
+    // lúc dò khởi động — chỉ nút "Kiểm tra đường dẫn" mới chạy file đó.
+    #[tokio::test]
+    async fn probe_tool_path_never_runs_custom_path_at_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-probe-path-{}",
+            stable_hash("probe_tool_path_never_runs_custom_path_at_startup")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom = dir.join("custom-tool.exe");
+        std::fs::write(&custom, b"x").unwrap();
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+        let probe = probe_tool_path(
+            Some(custom.to_string_lossy().to_string()),
+            || panic!("đường dẫn riêng không được dò bản quản lý/PATH"),
+            "custom-tool.exe",
+            Lang::En,
+            move |_p: PathBuf, _l: Lang| {
+                let called = Arc::clone(&called_clone);
+                async move {
+                    called.store(true, Ordering::Relaxed);
+                    Ok::<String, anyhow::Error>("1.0".into())
+                }
+            },
+        )
+        .await;
+        assert!(
+            !called.load(Ordering::Relaxed),
+            "không được chạy thử đường dẫn riêng lúc khởi động"
+        );
+        assert_eq!(probe.path.as_deref(), Some(custom.as_path()));
+        assert!(probe.version.is_none() && probe.version_err.is_none());
+        assert!(probe.has_custom);
+
+        // Không có đường dẫn riêng: bản tìm thấy được đọc phiên bản như cũ.
+        let called2 = Arc::new(AtomicBool::new(false));
+        let called2_clone = Arc::clone(&called2);
+        let found = custom.clone();
+        let probe = probe_tool_path(
+            None,
+            move || Some(found.clone()),
+            "custom-tool.exe",
+            Lang::En,
+            move |_p: PathBuf, _l: Lang| {
+                let called = Arc::clone(&called2_clone);
+                async move {
+                    called.store(true, Ordering::Relaxed);
+                    Ok::<String, anyhow::Error>("9.9".into())
+                }
+            },
+        )
+        .await;
+        assert!(called2.load(Ordering::Relaxed), "bản quản lý phải được đọc phiên bản");
+        assert_eq!(probe.version.as_deref(), Some("9.9"));
+        assert!(!probe.has_custom);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

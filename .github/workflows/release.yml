@@ -57,7 +57,9 @@ jobs:
       - name: Kiểm tra tự động
         shell: pwsh
         run: |
-          cargo test
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy thất bại' }
+          cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo test thất bại' }
 
       # Test xong mới commit/push: tag release phải trỏ vào commit đã mang

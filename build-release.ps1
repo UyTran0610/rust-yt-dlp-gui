@@ -12,7 +12,7 @@ $version = '1.0.1'
 $name = "RustYtDlpGui-$version-win64"
 
 Write-Host '==> Đang build release...' -ForegroundColor Cyan
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'cargo build thất bại' }
 
 $stage = Join-Path $root "dist\$name"

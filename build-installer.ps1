@@ -24,7 +24,7 @@ function Find-Makensis {
 }
 
 Write-Host '==> Đang build release...' -ForegroundColor Cyan
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'cargo build thất bại' }
 
 $exe = Join-Path $root 'target\release\rust-yt-dlp-gui.exe'

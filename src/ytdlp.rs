@@ -972,7 +972,7 @@ mod tests {
             let file = std::fs::File::create(&zip_path).unwrap();
             let mut writer = zip::ZipWriter::new(file);
             let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+                .compression_method(zip::CompressionMethod::Deflated);
             writer.start_file("ffmpeg.exe", opts).unwrap();
             writer.write_all(b"0123456789").unwrap();
             writer.finish().unwrap();

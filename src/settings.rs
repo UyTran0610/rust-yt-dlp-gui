@@ -830,6 +830,12 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
         ("--output", 1),
         ("--paths", 1),
         ("--exec", 1),
+        ("--exec-before-download", 1),
+        ("--use-postprocessor", 1),
+        ("--alias", 2),
+        ("--enable-file-urls", 0),
+        ("--postprocessor-args", 1),
+        ("--load-info-json", 1),
         ("--batch-file", 1),
         ("--print", 1),
         ("--progress-template", 1),
@@ -864,6 +870,11 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
             Some(values)
         }
     };
+    // `--` trần (và `-`): token sau nó thành URL vị trí trong yt-dlp — bỏ
+    // chính token đó, token sau vẫn là cờ như thường lệ.
+    if arg == "--" || arg == "-" {
+        return Some(0);
+    }
     if arg.starts_with("--") {
         let (flag, has_eq) = match arg.split_once('=') {
             Some((f, _)) => (f, true),
@@ -905,11 +916,15 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
 pub(crate) fn parse_extra_args(text: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
+    // Token rỗng được trích dẫn ("") vẫn là một token: mất nó thì số giá trị
+    // bị bỏ sau cờ chặn lệch sang token kế tiếp.
+    let mut started = false;
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for ch in text.chars() {
         if escaped {
             current.push(ch);
+            started = true;
             escaped = false;
         } else if quote == Some('"') && ch == '\\' {
             escaped = true;
@@ -919,17 +934,21 @@ pub(crate) fn parse_extra_args(text: &str) -> Vec<String> {
             } else {
                 current.push(ch);
             }
+            started = true;
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
+            started = true;
         } else if ch.is_whitespace() {
-            if !current.is_empty() {
+            if started {
                 tokens.push(std::mem::take(&mut current));
+                started = false;
             }
         } else {
             current.push(ch);
+            started = true;
         }
     }
-    if !current.is_empty() {
+    if started {
         tokens.push(current);
     }
 
@@ -1371,6 +1390,30 @@ mod tests {
         assert_eq!(
             parse_extra_args("-xo out.mkv -sx --impersonate chrome"),
             ["--impersonate", "chrome"]
+        );
+        // Cờ exec qua đường vòng (đã chứng minh chạy lệnh thật) cũng bị chặn.
+        assert_eq!(
+            parse_extra_args("--exec-before-download \"echo x\" --use-postprocessor Exec:exec_cmd=x --enable-file-urls --load-info-json f.json --postprocessor-args ffmpeg:-y --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("--alias zz --exec-before-download=y --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        // `--` trần bị bỏ: token sau nó vẫn là cờ, không thành URL lạ.
+        assert_eq!(
+            parse_extra_args("-- --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        // Token rỗng được trích dẫn vẫn là một token: giá trị rỗng của --exec
+        // bị bỏ đúng một token, --impersonate không bị nuốt.
+        assert_eq!(
+            parse_extra_args("--exec \"\" --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("--format-sort \"\" -N 4"),
+            ["--format-sort", "", "-N", "4"]
         );
         assert_eq!(parse_extra_args("  "), Vec::<String>::new());
         let s = Settings {
