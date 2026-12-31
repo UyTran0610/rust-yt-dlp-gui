@@ -25,6 +25,7 @@ jobs:
           # Ghim đúng bản khớp `rust-version` trong Cargo.toml: kênh stable
           # trôi theo thời gian, release không được đổi toolchain im lặng.
           toolchain: 1.95.0
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
