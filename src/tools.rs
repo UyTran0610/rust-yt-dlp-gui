@@ -240,6 +240,18 @@ pub async fn install_with_progress(
     channel: UpdateChannel,
     lang: Lang,
 ) -> anyhow::Result<String> {
+    // Khoá liên tiến trình: `try_begin_install` chỉ chặn trong cùng GUI,
+    // còn CLI chạy song song cùng thư mục tools sẽ cài cùng một công cụ.
+    let _install_lock = {
+        let _ = std::fs::create_dir_all(crate::paths::tools_dir());
+        let lock_path = crate::paths::tools_dir().join(format!(".install-{}.lock", tool.name().to_ascii_lowercase().replace(' ', "-")));
+        crate::paths::SessionLock::try_lock(&lock_path).map_err(|_| {
+            anyhow::anyhow!(match lang {
+                Lang::Vi => format!("{} đang được cài bởi tiến trình khác", tool.name()),
+                Lang::En => format!("{} is being installed by another process", tool.name()),
+            })
+        })?
+    };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
     let tools2 = Arc::clone(tools);
     let forwarder = tokio::spawn(async move {

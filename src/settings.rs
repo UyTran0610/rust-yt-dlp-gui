@@ -673,8 +673,8 @@ impl Settings {
 
     /// Giống `History::load_from`: chưa có file thì mặc định, lỗi đọc thì
     /// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
-    /// Khác `load_json_or_default`: JSON hỏng từng trường không xoá sạch
-    /// mọi cài đặt — chỉ trường hỏng lùi về mặc định, trường lành giữ nguyên.
+    /// JSON hỏng từng trường không xoá sạch mọi cài đặt — chỉ trường hỏng
+    /// lùi về mặc định, trường lành giữ nguyên.
     #[cfg(test)]
     fn load_from(path: &Path) -> Result<Self> {
         Ok(Self::load_from_report(path)?.0)
@@ -699,7 +699,10 @@ impl Settings {
                 ));
             }
         };
-        let Some(object) = value.as_object() else {
+        // Vòng cứu từng trường tốn O(số khoá × kích thước): file giả mạo với
+        // hàng chục nghìn khoá sẽ treo lúc khởi động. Settings thật có vài
+        // chục trường — vượt xa số này thì giữ `.bak` như file hỏng hẳn.
+        let Some(object) = value.as_object().filter(|o| o.len() <= 1024) else {
             std::fs::rename(path, path.with_extension("json.bak"))?;
             return Ok((
                 Self::default(),
@@ -856,6 +859,12 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
         ("--simulate", 0),
         ("--skip-download", 0),
         ("--no-download", 0),
+        // Ghi đè lựa chọn playlist của app (app đặt `--no-playlist` trước extra
+        // args nên `--yes-playlist` ở sau sẽ thắng) và tự cập nhật ghi đè binary.
+        ("--yes-playlist", 0),
+        ("--flat-playlist", 0),
+        ("--no-flat-playlist", 0),
+        ("--update", 0),
     ];
     // Dạng --flag=giá trị: giá trị nằm ngay trong token, trừ --print-to-file
     // còn nhận FILE ở token kế tiếp.
@@ -902,7 +911,7 @@ fn blocked_extra_arg(arg: &str) -> Option<usize> {
         let chars: Vec<char> = cluster.chars().collect();
         for (i, c) in chars.iter().enumerate() {
             match c {
-                's' => return Some(0),
+                's' | 'U' => return Some(0),
                 'o' | 'O' | 'P' | 'a' => {
                     return Some(if i + 1 == chars.len() { 1 } else { 0 });
                 }
@@ -1106,6 +1115,30 @@ mod tests {
         loaded.save_to(&path).unwrap();
         assert!(path.is_file());
         assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_key_count_settings_are_kept_as_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-settings-manykeys-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut text = String::from("{");
+        for i in 0..1025 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":1"));
+        }
+        text.push('}');
+        std::fs::write(&path, text).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::default());
+        assert!(dir.join("settings.json.bak").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1414,6 +1447,15 @@ mod tests {
         assert_eq!(
             parse_extra_args("--format-sort \"\" -N 4"),
             ["--format-sort", "", "-N", "4"]
+        );
+        // Cờ ghi đè lựa chọn playlist của app / tự cập nhật yt-dlp bị chặn.
+        assert_eq!(
+            parse_extra_args("--yes-playlist --no-flat-playlist --update -U --impersonate chrome"),
+            ["--impersonate", "chrome"]
+        );
+        assert_eq!(
+            parse_extra_args("--yes-play --upd --impersonate chrome"),
+            ["--impersonate", "chrome"]
         );
         assert_eq!(parse_extra_args("  "), Vec::<String>::new());
         let s = Settings {

@@ -17,6 +17,7 @@ pub async fn run(
     url: Option<&str>,
     download: bool,
     install_ffmpeg: bool,
+    allow_custom_tools: bool,
     template: Option<String>,
 ) -> Result<()> {
     paths::ensure_dirs()?;
@@ -41,8 +42,26 @@ pub async fn run(
 
     let ytdlp = resolve_tool_path(&settings.ytdlp_path, ytdlp::find_existing, ytdlp::binary_name())
         .unwrap_or_else(ytdlp::managed_path);
+    // Đường dẫn riêng trong settings chưa từng được chạy thử: GUI không tự
+    // chạy nó lúc khởi động, CLI cũng vậy trừ khi người dùng truyền cờ riêng.
+    // File riêng không còn tồn tại vẫn rơi về bản quản lý như trước.
+    let ytdlp_custom = Settings::tool_path(&settings.ytdlp_path).map(std::path::PathBuf::from);
+    if custom_tool_blocked(&settings.ytdlp_path, allow_custom_tools)
+        && ytdlp_custom.is_some()
+        && ytdlp_custom.as_deref() == Some(ytdlp.as_path())
+    {
+        println!(
+            "yt-dlp         : đường dẫn riêng chưa chạy thử: {} (thêm --allow-custom-tools để chạy)",
+            ytdlp.display()
+        );
+        anyhow::bail!("đường dẫn yt-dlp riêng chưa được kiểm tra; thêm --allow-custom-tools để chạy");
+    }
     if !ytdlp.is_file() {
         println!("yt-dlp         : chưa có, đang tải bản mới nhất…");
+        let _install_lock = paths::SessionLock::try_lock(
+            &paths::tools_dir().join(".install-yt-dlp.lock"),
+        )
+        .map_err(|_| anyhow::anyhow!("yt-dlp đang được cài bởi tiến trình khác"))?;
         let version = ytdlp::install_latest(UpdateChannel::Stable, None, Lang::Vi).await?;
         println!("yt-dlp         : đã cài phiên bản {version}");
     } else {
@@ -52,14 +71,32 @@ pub async fn run(
 
     if install_ffmpeg && Settings::tool_path(&settings.ffmpeg_path).is_none() {
         println!("ffmpeg         : đang tải bản dựng mới nhất…");
+        let _install_lock = paths::SessionLock::try_lock(
+            &paths::tools_dir().join(".install-ffmpeg.lock"),
+        )
+        .map_err(|_| anyhow::anyhow!("ffmpeg đang được cài bởi tiến trình khác"))?;
         ffmpeg::install_latest(None, Lang::Vi).await?;
         println!("ffmpeg         : đã cài vào {}", ffmpeg::managed_path().display());
     }
-    let ffmpeg_path = resolve_tool_path(
+    let mut ffmpeg_path = resolve_tool_path(
         &settings.ffmpeg_path,
         ffmpeg::find_existing,
         ffmpeg::binary_name(),
     );
+    let ffmpeg_custom = Settings::tool_path(&settings.ffmpeg_path).map(std::path::PathBuf::from);
+    match &ffmpeg_custom {
+        Some(custom)
+            if custom_tool_blocked(&settings.ffmpeg_path, allow_custom_tools)
+                && ffmpeg_path.as_deref() == Some(custom.as_path()) =>
+        {
+            println!(
+                "ffmpeg         : đường dẫn riêng chưa chạy thử: {} (thêm --allow-custom-tools để chạy)",
+                custom.display()
+            );
+            ffmpeg_path = None;
+        }
+        _ => {}
+    }
     match &ffmpeg_path {
         Some(p) => println!("ffmpeg         : {}", p.display()),
         None => println!("ffmpeg         : chưa cài (cần cho ghép video / MP3)"),
@@ -146,6 +183,10 @@ fn resolve_tool_path(
         .filter(|p| p.is_file())
         .or_else(managed)
         .or_else(|| paths::find_in_path(name))
+}
+
+fn custom_tool_blocked(custom: &Option<String>, allow_custom: bool) -> bool {
+    !allow_custom && Settings::tool_path(custom).is_some()
 }
 
 /// Cập nhật mốc tiến triển của lượt tải thử: tín hiệu đổi thì đặt lại mốc,
@@ -277,6 +318,15 @@ mod tests {
             Some(managed)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_tool_blocked_until_explicitly_allowed() {
+        let custom = Some("C:\\somewhere\\yt-dlp.exe".to_string());
+        assert!(custom_tool_blocked(&custom, false));
+        assert!(!custom_tool_blocked(&custom, true));
+        assert!(!custom_tool_blocked(&None, false));
+        assert!(!custom_tool_blocked(&Some("  ".to_string()), false));
     }
 
     #[test]

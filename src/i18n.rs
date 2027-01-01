@@ -288,6 +288,13 @@ impl Lang {
         }
     }
 
+    pub fn file_outside_temp_dir(self) -> String {
+        match self {
+            Lang::Vi => "File kết quả nằm ngoài thư mục tạm, không di chuyển được".to_string(),
+            Lang::En => "Result file is outside the temp folder; cannot move it".to_string(),
+        }
+    }
+
     pub fn settings_fields_reset_notice(self, fields: impl Display) -> String {
         match self {
             Lang::Vi => format!("Một số cài đặt không hợp lệ đã đặt lại mặc định: {fields}"),

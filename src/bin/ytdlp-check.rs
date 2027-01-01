@@ -6,13 +6,14 @@
 //! ytdlp-check.exe --download <url>   # kiểm tra cả việc tải thật
 //! ```
 
-const USAGE: &str = "Cách dùng: ytdlp-check [--download] [--install-ffmpeg] [--template <mẫu>] [url]";
+const USAGE: &str = "Cách dùng: ytdlp-check [--download] [--install-ffmpeg] [--allow-custom-tools] [--template <mẫu>] [url]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     url: Option<String>,
     download: bool,
     install_ffmpeg: bool,
+    allow_custom_tools: bool,
     template: Option<String>,
 }
 
@@ -28,10 +29,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         match arg.as_str() {
             "--download" => out.download = true,
             "--install-ffmpeg" => out.install_ffmpeg = true,
+            "--allow-custom-tools" => out.allow_custom_tools = true,
             "--template" => {
                 let value = args
                     .get(i + 1)
                     .ok_or_else(|| "--template cần một giá trị".to_string())?;
+                if value.len() > 1 && value.starts_with('-') {
+                    return Err("--template cần một giá trị".to_string());
+                }
                 out.template = Some(value.clone());
                 i += 1;
             }
@@ -39,12 +44,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 return Err(format!("tham số không nhận ra: {arg}"));
             }
             _ => {
-                if let Some(url) = rust_yt_dlp_gui::urls::parse_urls(arg).into_iter().next() {
-                    if out.url.is_some() {
-                        return Err(format!("chỉ nhận một URL, tham số thừa: {arg}"));
-                    }
-                    out.url = Some(url);
+                let parsed = rust_yt_dlp_gui::urls::parse_urls(arg);
+                if parsed.len() != 1 {
+                    return Err(format!("URL không hợp lệ: {arg}"));
                 }
+                if out.url.is_some() {
+                    return Err(format!("chỉ nhận một URL, tham số thừa: {arg}"));
+                }
+                out.url = Some(parsed.into_iter().next().unwrap());
             }
         }
         i += 1;
@@ -74,6 +81,7 @@ fn main() {
         cli.url.as_deref(),
         cli.download,
         cli.install_ffmpeg,
+        cli.allow_custom_tools,
         cli.template,
     )) {
         eprintln!("\nself test thất bại: {e:#}");
@@ -130,6 +138,18 @@ mod tests {
     #[test]
     fn second_url_is_an_error_instead_of_silently_ignored() {
         assert!(parse_args(&args(&["https://a.example/x", "https://b.example/y"])).is_err());
+    }
+
+    #[test]
+    fn junk_positional_is_an_error_not_silent_ok() {
+        assert!(parse_args(&args(&["hello"])).is_err());
+        assert!(parse_args(&args(&["youtube.com/watch?v=x"])).is_err());
+        assert!(parse_args(&args(&["https://a.example/x https://b.example/y"])).is_err());
+    }
+
+    #[test]
+    fn template_flag_as_value_is_an_error() {
+        assert!(parse_args(&args(&["--template", "--download"])).is_err());
     }
 
     #[test]

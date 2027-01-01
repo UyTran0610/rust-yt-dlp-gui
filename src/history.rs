@@ -95,9 +95,32 @@ impl History {
     /// Đọc danh sách. Chưa có file → danh sách rỗng; file hỏng → đổi tên thành
     /// `.bak` rồi trả danh sách rỗng; lỗi đọc khác → `Err` (không được ghi đè).
     pub fn load_from(path: &Path) -> Result<Self> {
-        let mut history: Self = paths::load_json_or_default(path)?;
-        history.items.truncate(MAX_HISTORY_ITEMS);
-        Ok(history)
+        let Some(text) = paths::read_json_text(path)? else {
+            return Ok(Self::default());
+        };
+        // Cứu từng mục: một mục hỏng (thiếu `url`) không được xoá cả danh sách,
+        // khác `load_json_or_default` cũ vốn hỏng một mục là hỏng toàn bộ.
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                std::fs::rename(path, path.with_extension("json.bak"))?;
+                return Ok(Self::default());
+            }
+        };
+        match value.get("items").and_then(|v| v.as_array()) {
+            Some(items) => {
+                let mut kept: Vec<DownloadedItem> = items
+                    .iter()
+                    .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                    .collect();
+                kept.truncate(MAX_HISTORY_ITEMS);
+                Ok(Self { items: kept })
+            }
+            None => {
+                std::fs::rename(path, path.with_extension("json.bak"))?;
+                Ok(Self::default())
+            }
+        }
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -241,6 +264,23 @@ mod tests {
         std::fs::write(&path, "{ hỏng").unwrap();
         assert!(History::load_from(&path).unwrap().items.is_empty());
         assert!(dir.join("history.json.bak").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_item_keeps_good_items() {
+        let dir = temp_dir("one-bad");
+        let path = dir.join("history.json");
+        std::fs::write(
+            &path,
+            "{\"items\":[{\"path\":\"a.mp4\",\"title\":\"A\",\"url\":\"https://a.com/x\"},{\"path\":\"b.mp4\",\"title\":\"B\"},{\"path\":\"c.mp4\",\"title\":\"C\",\"url\":\"https://c.com/y\"}]}",
+        )
+        .unwrap();
+        let history = History::load_from(&path).unwrap();
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].title, "A");
+        assert_eq!(history.items[1].title, "C");
+        assert!(!dir.join("history.json.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

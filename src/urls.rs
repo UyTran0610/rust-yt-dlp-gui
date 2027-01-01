@@ -127,7 +127,23 @@ pub fn normalize_url(text: &str) -> Option<String> {
 /// không (URL, `www.`, magnet, `ytsearch...`) — gõ tay từng ký tự thì mỗi
 /// lần thêm chỉ là một ký tự, không qua được hàm này.
 pub fn added_has_url(added: &str) -> bool {
-    !parse_urls(added).is_empty()
+    // Dừng ở mục đầu tiên khớp thay vì parse+clone toàn bộ đoạn vừa dán.
+    for line in added.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if is_search_query(line) {
+            return true;
+        }
+        if line
+            .split_whitespace()
+            .any(|part| normalize_url(part.trim_end_matches(',')).is_some())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Đọc khoảng phạm vi "2-5" (đánh số từ 1) → (start, end) không bao gồm end.
@@ -160,6 +176,14 @@ pub fn parse_range(text: &str, len: usize) -> Option<(usize, usize)> {
 
 /// URL có chứa mã video không (`watch?v=…`, `/shorts/…`, `/live/…`).
 pub fn has_video_id(url: &str) -> bool {
+    // Link rút gọn youtu.be/<id>: đoạn đầu của path chính là mã video.
+    if let Some((_, rest)) = url.split_once("://") {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let first = path.split(['?', '#']).next().unwrap_or("");
+        if host.eq_ignore_ascii_case("youtu.be") && !first.is_empty() {
+            return true;
+        }
+    }
     let lower = url.to_ascii_lowercase();
     if lower.contains("/shorts/") || lower.contains("/live/") || lower.contains("/embed/") {
         return true;
@@ -359,6 +383,9 @@ mod tests {
             "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLabc"
         ));
         assert!(has_video_id("https://www.youtube.com/shorts/abcdef"));
+        assert!(has_video_id("https://youtu.be/jNQXAC9IVRw"));
+        assert!(has_video_id("https://youtu.be/jNQXAC9IVRw?list=PLabc"));
+        assert!(!has_video_id("https://youtu.be/"));
         assert!(has_video_id("https://www.youtube.com/live/abcdef"));
         assert!(!has_video_id("https://www.youtube.com/@ten/videos"));
         assert!(!has_video_id(

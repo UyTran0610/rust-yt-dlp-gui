@@ -2096,6 +2096,9 @@ impl App {
         let mut seen: HashSet<String> = merged.iter().cloned().collect();
         let mut added = 0usize;
         for url in incoming {
+            if merged.len() >= MAX_PENDING_URLS {
+                break;
+            }
             if seen.insert(url.clone()) {
                 merged.push(url);
                 added += 1;
@@ -3306,6 +3309,15 @@ impl App {
         }
 
         self.url_context_menu(ui, edit_state_id, edit_rect);
+
+        // Chặn ô nhập vượt trần nhập file: dán thẳng (kể cả Ctrl+V của egui)
+        // không qua giới hạn 2 MB của nút nhập file.
+        if self.url_input.len() > MAX_IMPORT_FILE_BYTES as usize {
+            let cut = self
+                .url_input
+                .floor_char_boundary(MAX_IMPORT_FILE_BYTES as usize);
+            self.url_input.truncate(cut);
+        }
 
         // Tự lấy thông tin khi dán link: phát hiện phần vừa thêm vào có dạng URL.
         if self.url_input != self.last_url_input {

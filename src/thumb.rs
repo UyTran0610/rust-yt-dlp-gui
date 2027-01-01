@@ -134,8 +134,14 @@ fn ip_is_private(ip: &std::net::IpAddr) -> bool {
                 return ip_is_private(&IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            // Site-local cũ fec0::/10 và dải documentation 2001:db8::/32 không route ra ngoài.
-            (seg[0] & 0xffc0) == 0xfec0 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+            // Địa chỉ chuyển đổi nhúng IPv4 bên dưới (NAT64 toàn cục/local,
+            // 6to4, Teredo): host có bộ chuyển đổi có thể nối tới IPv4 đó.
+            (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1)
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && seg[1] == 0)
+                // Site-local cũ fec0::/10 và dải documentation 2001:db8::/32 không route ra ngoài.
+                || (seg[0] & 0xffc0) == 0xfec0 || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
 }
@@ -519,6 +525,11 @@ mod tests {
             "192.0.0.9",
             "198.18.0.5",
             "240.0.0.1",
+            // IPv6 chuyển đổi nhúng IPv4 riêng: NAT64, 6to4, Teredo.
+            "[64:ff9b::a00:1]",
+            "[64:ff9b:1::a00:1]",
+            "[2002:0a00:0001::1]",
+            "[2001:0:4137:9e76::1]",
         ] {
             assert!(!thumbnail_host_allowed(host), "{host}");
         }

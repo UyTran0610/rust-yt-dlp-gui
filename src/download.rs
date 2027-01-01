@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, Command};
 
 use crate::i18n::Lang;
@@ -459,6 +459,7 @@ struct SchedulerState {
 /// `run_job` — nếu không bộ đếm kẹt lại và hàng chờ không bao giờ chạy tiếp.
 struct SchedGuard {
     sched: Arc<Mutex<SchedulerState>>,
+    ctx: RunCtx,
 }
 
 impl Drop for SchedGuard {
@@ -466,6 +467,9 @@ impl Drop for SchedGuard {
         if let Ok(mut sched) = self.sched.lock() {
             sched.running = sched.running.saturating_sub(1);
         }
+        // Lên lịch lại ngay trong Drop: panic trong `run_job` unwind qua cả
+        // lời gọi schedule() sau block guard, hàng chờ không được nối tiếp.
+        self.ctx.schedule();
     }
 }
 
@@ -856,6 +860,7 @@ impl RunCtx {
                 {
                     let _guard = SchedGuard {
                         sched: Arc::clone(&ctx.sched),
+                        ctx: ctx.clone(),
                     };
                     run_job(ctx.clone(), task_id, url, title, mode, format_id, options).await;
                 }
@@ -1037,15 +1042,10 @@ async fn run_job(
         tokio::spawn(async move {
             if let Some(stderr) = stderr {
                 let mut reader = BufReader::new(stderr);
-                let mut chunk: Vec<u8> = Vec::new();
-                loop {
-                    chunk.clear();
-                    let read = reader.read_until(b'\n', &mut chunk).await.unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
+                let mut pending: Vec<u8> = Vec::new();
+                while let Some(frag) = next_line_or_cap(&mut reader, &mut pending).await {
                     if let Ok(mut b) = buf.lock() {
-                        b.push_str(&String::from_utf8_lossy(&chunk));
+                        b.push_str(&String::from_utf8_lossy(&frag));
                         trim_stderr_front(&mut b);
                     }
                 }
@@ -1056,18 +1056,20 @@ async fn run_job(
     // Đọc stdout: tiến trình + trạng thái (xem chú thích ở phần đọc stderr).
     if let Some(stdout) = stdout {
         let mut reader = BufReader::new(stdout);
-        let mut chunk: Vec<u8> = Vec::new();
+        // `pending` giữ đầu dòng dở dang qua timeout: xoá mỗi vòng như trước
+        // sẽ mất phần đầu của dòng đến chậm từng phần.
+        let mut pending: Vec<u8> = Vec::new();
         loop {
-            chunk.clear();
             // Pipe treo khi tiến trình con giữ stdout mở sau khi cha chết:
             // đã huỷ thì không chờ vô hạn, giết cây rồi thoát vòng đọc.
-            let read = match tokio::time::timeout(
+            let frag = match tokio::time::timeout(
                 std::time::Duration::from_millis(500),
-                reader.read_until(b'\n', &mut chunk),
+                next_line_or_cap(&mut reader, &mut pending),
             )
             .await
             {
-                Ok(r) => r.unwrap_or(0),
+                Ok(Some(frag)) => frag,
+                Ok(None) => break,
                 Err(_) => {
                     if ctx.is_cancelled(&id) {
                         let pid = ctx
@@ -1093,10 +1095,7 @@ async fn run_job(
                     continue;
                 }
             };
-            if read == 0 {
-                break;
-            }
-            let text = String::from_utf8_lossy(&chunk);
+            let text = String::from_utf8_lossy(&frag);
             let line = text.trim_end();
             if let Some(rest) = line.strip_prefix("__DL__|") {
                 let parts: Vec<&str> = rest.split('|').collect();
@@ -1360,6 +1359,13 @@ fn resume_key(
         options.split_chapters,
     ));
     key.push_str(&options.extra_args().join("\u{1f}"));
+    // Tuỳ chọn chọn lọc nội dung cũng đổi kết quả hợp lệ của lượt tải.
+    key.push_str(&format!(
+        "\u{1f}{}\u{1f}{}\u{1f}{}",
+        options.live_from_start,
+        options.download_archive,
+        Settings::trimmed(&options.match_filters).unwrap_or_default(),
+    ));
     format!("resume-{:016x}", crate::thumb::stable_hash(&key))
 }
 
@@ -1508,11 +1514,65 @@ async fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
-            if path.is_dir() {
+            // file_type không theo symlink: junction trong thư mục tạm trỏ ra
+            // ngoài sẽ bị bỏ qua thay vì kéo file ngoài vào kết quả rồi xoá.
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            if file_type.is_dir() {
                 queue.push((path, depth + 1));
-            } else if path.is_file() {
+            } else if file_type.is_file() {
                 out.push(path);
             }
+        }
+    }
+}
+
+/// Đọc một dòng hoặc tối đa 64 KB đầu của dòng: trang độc hại có thể phun
+/// dữ liệu không newline dài hàng trăm MB, `read_until` sẽ phình theo.
+/// Phần thừa của dòng dài được trả ở các lần gọi sau như "dòng" riêng —
+/// nơi gọi chỉ giữ đuôi (stderr) hoặc bỏ qua dòng không khớp (stdout).
+/// `pending` giữ phần đầu dòng dở dang qua các lần timeout ở stdout.
+async fn next_line_or_cap<R>(reader: &mut R, pending: &mut Vec<u8>) -> Option<Vec<u8>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    const MAX_LINE_BYTES: usize = 65_536;
+    loop {
+        if pending.len() >= MAX_LINE_BYTES {
+            return Some(std::mem::take(pending));
+        }
+        let buf = match reader.fill_buf().await {
+            Ok(buf) => buf,
+            Err(_) => {
+                return if pending.is_empty() {
+                    None
+                } else {
+                    Some(std::mem::take(pending))
+                }
+            }
+        };
+        if buf.is_empty() {
+            return if pending.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(pending))
+            };
+        }
+        let room = MAX_LINE_BYTES - pending.len();
+        let available = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| p + 1)
+            .unwrap_or(buf.len());
+        let take_n = room.min(available);
+        pending.extend_from_slice(&buf[..take_n]);
+        let done = (available <= buf.len() && take_n == available && buf[..available].ends_with(b"\n"))
+            || pending.len() >= MAX_LINE_BYTES;
+        reader.consume(take_n);
+        if done {
+            return Some(std::mem::take(pending));
         }
     }
 }
@@ -1531,12 +1591,6 @@ async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> 
         .filter(|p| is_subtitle(p))
         .cloned()
         .collect();
-    let frag_files: Vec<PathBuf> = all
-        .iter()
-        .filter(|p| is_fragment(p) && !is_subtitle(p))
-        .cloned()
-        .collect();
-
     if media.is_empty() {
         // `.part`/`.ytdl` là file dở dang, không phải kết quả: chỉ mảnh
         // `.f<digits>` mới vào nhánh cứu dưới đây.
@@ -1551,12 +1605,18 @@ async fn find_produced_files(dir: &Path, mode: FormatMode, has_ffmpeg: bool) -> 
         // Một file duy nhất đuôi `.f<digits>` với mẫu tên tùy chỉnh (tiêu đề
         // kết thúc ".f1") là file kết quả đã ghép khi có ffmpeg — không phải
         // mảnh chưa ghép. Nhiều mảnh, hoặc thiếu ffmpeg, mới là chưa ghép.
-        if format_frags.len() > 1 || frag_files.len() > 1 || !has_ffmpeg {
+        // Chỉ mảnh `.f<digits>` mới tính là chưa ghép: file `.part` sót lại
+        // không được biến file đã ghép hợp lệ thành lỗi thiếu ffmpeg.
+        if format_frags.len() > 1 || !has_ffmpeg {
             return Produced::OnlyFragments;
         }
         let mut media = format_frags;
         sort_by_preferred(&mut media, mode);
-        return Produced::Files { media, extra: Vec::new() };
+        let extra: Vec<PathBuf> = subs
+            .into_iter()
+            .filter(|sub| media.iter().any(|m| belongs_to(m, sub)))
+            .collect();
+        return Produced::Files { media, extra };
     }
 
     // Chỉ giữ lại phụ đề thuộc về một file media (bỏ phụ đề mồ côi). Ngoại
@@ -1724,7 +1784,11 @@ async fn move_to_output(
     is_cancelled: impl Fn() -> bool,
     lang: Lang,
 ) -> Result<PathBuf, String> {
-    let rel = file.strip_prefix(tmp_dir).unwrap_or(file);
+    // Ngoài thư mục tạm là file lạ (vd qua junction): không di chuyển thay vì
+    // dùng đường dẫn tuyệt đối gốc làm đường dẫn tương đối.
+    let rel = file
+        .strip_prefix(tmp_dir)
+        .map_err(|_| lang.file_outside_temp_dir())?;
     let parent = rel.parent().unwrap_or(Path::new(""));
 
     let mut dest_dir = output_dir.to_path_buf();
@@ -2197,6 +2261,79 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_fragment_keeps_subtitles_and_ignores_part_leftovers() {
+        let dir = std::env::temp_dir().join("rust-yt-dlp-gui-singlefrag-subs-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Highlights.f1.mp4"), b"x").unwrap();
+        std::fs::write(dir.join("Highlights.f1.vi.vtt"), b"s").unwrap();
+        std::fs::write(dir.join("clip.mp4.part"), b"p").unwrap();
+        match find_produced_files(&dir, FormatMode::Video, true).await {
+            Produced::Files { media, extra } => {
+                assert!(media.iter().any(|m| m.ends_with("Highlights.f1.mp4")));
+                assert!(
+                    extra.iter().any(|s| s.ends_with("Highlights.f1.vi.vtt")),
+                    "phụ đề phải đi kèm, extra: {extra:?}"
+                );
+            }
+            other => panic!("kỳ vọng file kết quả, có {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn collect_files_skips_symlinked_dir() {
+        let root = std::env::temp_dir().join("rust-yt-dlp-gui-collect-link-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let tmp = root.join("tmp");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(outside.join("secret.mp4"), b"x").unwrap();
+        std::fs::write(tmp.join("real.mp4"), b"x").unwrap();
+        // Junction không cần quyền admin như symlink.
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(tmp.join("link"))
+            .arg(&outside)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !linked {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let mut out = Vec::new();
+        collect_files(&tmp, &mut out).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].ends_with("real.mp4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn capped_line_reader_bounds_long_line_and_keeps_next_line() {
+        use tokio::io::BufReader;
+        let mut data = vec![b'a'; 200_000];
+        data.push(b'\n');
+        data.extend_from_slice(b"next\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(data.clone()));
+        let mut pending: Vec<u8> = Vec::new();
+        let mut joined: Vec<u8> = Vec::new();
+        loop {
+            let Some(frag) = next_line_or_cap(&mut reader, &mut pending).await else {
+                break;
+            };
+            assert!(frag.len() <= 65_536, "fragment phình {} byte", frag.len());
+            joined.extend_from_slice(&frag);
+            if joined.ends_with(b"next\n") {
+                break;
+            }
+        }
+        assert_eq!(joined, data);
     }
 
     #[tokio::test]
@@ -2896,6 +3033,32 @@ mod tests {
         assert_ne!(
             a,
             resume_key("https://x/v", FormatMode::Video, Some("137"), &split)
+        );
+        // Chọn lọc nội dung cũng đổi kết quả: file sót trong thư mục resume
+        // không được thành kết quả của lượt đã đổi các tuỳ chọn này.
+        let live = Settings {
+            live_from_start: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &live)
+        );
+        let filtered = Settings {
+            match_filters: Some("!is_live".into()),
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &filtered)
+        );
+        let archive = Settings {
+            download_archive: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            a,
+            resume_key("https://x/v", FormatMode::Video, Some("137"), &archive)
         );
     }
 
@@ -3671,18 +3834,34 @@ fn main() {
     }
 
     #[test]
-    fn sched_guard_releases_slot_on_drop() {
-        // Guard trả ô khi rơi khỏi phạm vi — kể cả khi `run_job` panic và
-        // không chạy tới lệnh trả ô thủ công.
+    fn sched_guard_releases_slot_and_reschedules_on_drop() {
+        // Guard trả ô + lên lịch lại khi rơi khỏi phạm vi — kể cả khi
+        // `run_job` panic và không chạy tới lệnh schedule() thủ công.
         let sched = Arc::new(Mutex::new(SchedulerState {
             running: 1,
-            pending: VecDeque::new(),
+            pending: VecDeque::from(["job-khong-ton-tai".to_string()]),
         }));
+        let ctx = RunCtx {
+            jobs: Arc::new(Mutex::new(Vec::new())),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            cancelled: Arc::new(Mutex::new(HashSet::new())),
+            config: Arc::new(Mutex::new(ToolConfig {
+                ytdlp: PathBuf::new(),
+                ffmpeg: None,
+                ytdlp_version: None,
+                output_dir: PathBuf::new(),
+            })),
+            sched: Arc::clone(&sched),
+            spawner: Spawner::Current,
+        };
         {
             let _guard = SchedGuard {
                 sched: Arc::clone(&sched),
+                ctx: ctx.clone(),
             };
         }
-        assert_eq!(sched.lock().unwrap().running, 0);
+        let state = sched.lock().unwrap();
+        assert_eq!(state.running, 0);
+        assert!(state.pending.is_empty(), "job chờ phải được schedule lại");
     }
 }

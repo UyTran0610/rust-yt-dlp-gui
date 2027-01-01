@@ -115,6 +115,12 @@ impl SessionLock {
         opts.open(path)
     }
 
+    /// Mở file khoá không chia sẻ để giữ suốt một thao tác dài (cài công cụ):
+    /// tiến trình thứ hai mở cùng file sẽ lỗi. File chỉ là dấu khoá, rỗng.
+    pub fn try_lock(path: &Path) -> std::io::Result<std::fs::File> {
+        Self::open(path)
+    }
+
     /// Tạo thư mục tạm của phiên này và giữ cả khoá phiên lẫn khoá chung
     /// toàn tiến trình. Trên Windows `share_mode(0)` làm khoá chung chỉ mở
     /// được một lần; các hệ điều hành khác không cưỡng chế được bằng std —
@@ -388,36 +394,27 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 ///
 /// Bỏ BOM: Windows PowerShell 5.1 (`Set-Content -Encoding UTF8`) ghi BOM,
 /// `serde_json` từ chối nó và cả file cài đặt bị đổi thành `.bak`.
+// Trần đọc JSON cấu hình/lịch sử: file thật tối đa vài trăm KB (2.000 mục
+// lịch sử). Vượt trần coi như đọc lỗi để nơi gọi không ghi đè lên dữ liệu.
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) fn read_json_text(path: &Path) -> std::io::Result<Option<String>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file JSON quá lớn",
+        ));
+    }
     let mut text = String::from_utf8(bytes).unwrap_or_default();
     if text.starts_with('\u{feff}') {
         text.drain(..'\u{feff}'.len_utf8());
     }
     Ok(Some(text))
-}
-
-/// Đọc một file JSON cấu hình: chưa có file thì mặc định, file hỏng (kể cả
-/// UTF-8 lỗi) thì đổi tên thành `.bak` rồi trả mặc định, lỗi đọc khác thì
-/// `Err` để người gọi không ghi đè lên dữ liệu thật ở lần lưu sau.
-pub(crate) fn load_json_or_default<T>(path: &Path) -> anyhow::Result<T>
-where
-    T: Default + serde::de::DeserializeOwned,
-{
-    let Some(text) = read_json_text(path)? else {
-        return Ok(T::default());
-    };
-    match serde_json::from_str::<T>(&text) {
-        Ok(value) => Ok(value),
-        Err(_) => {
-            std::fs::rename(path, path.with_extension("json.bak"))?;
-            Ok(T::default())
-        }
-    }
 }
 
 pub fn archive_file() -> PathBuf {
@@ -1008,6 +1005,39 @@ mod tests {
         std::fs::write(&path, "\u{feff}{\"a\":1}").unwrap();
         assert_eq!(read_json_text(&path).unwrap().as_deref(), Some("{\"a\":1}"));
         assert!(read_json_text(&dir.join("khong-co.json")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_json_text_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-bigjson-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+        drop(f);
+        assert!(read_json_text(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_lock_excludes_second_holder() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-yt-dlp-gui-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".install-test.lock");
+        let first = SessionLock::try_lock(&path).unwrap();
+        assert!(SessionLock::try_lock(&path).is_err());
+        drop(first);
+        assert!(SessionLock::try_lock(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
