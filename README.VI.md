@@ -115,7 +115,7 @@ một dòng riêng. Các tiền tố tìm kiếm được hỗ trợ gồm `ytse
 - Hỗ trợ **playlist, kênh YouTube, album, trang cá nhân**: ứng dụng tự liệt kê các video bên trong. Bạn có thể
   chọn từng video, chọn tất cả hoặc chọn theo khoảng (ví dụ `2-5` là từ video thứ 2 đến thứ 5). Mỗi đợt lấy mặc định
   **500 video** (tuỳ chỉnh từ **1 đến 2.000** trong **Cài đặt > Playlist & livestream**). Một đợt lấy thông tin nhận
-  tối đa 1.000 link mới và danh sách giữ tối đa 2.000 thẻ (tự dọn thẻ đã xong/rảnh cũ nhất trước).
+  tối đa 1.000 link mới và danh sách giữ tối đa 2.000 thẻ (thẻ đã lưu được dọn trước, sau đó là thẻ rảnh cũ nhất).
 - Có ba cách xử lý link (chọn trong **Cài đặt > Playlist & livestream**):
   - *Tự động theo link:* link của một video thì chỉ lấy video đó, link kênh hoặc playlist thì lấy toàn bộ. Với link
     video nằm trong playlist, thẻ video có thêm nút **Lấy cả playlist**.
@@ -141,7 +141,7 @@ Các tuỳ chọn sau nằm trong **Cài đặt**. Bạn không cần thay đổ
 | File `cookies.txt` | Khi ứng dụng không đọc được cookie của Chrome hoặc Edge (các bản mới có thể khoá cookie). |
 | Proxy | Khi cần đi qua máy chủ trung gian, ví dụ `socks5://127.0.0.1:1080`. |
 | Giới hạn tốc độ | Khi không muốn việc tải chiếm hết đường truyền, ví dụ `2M`. |
-| Tham số yt-dlp bổ sung | Cờ bổ sung dùng chung cho cả dò thông tin lẫn tải, ví dụ `--impersonate chrome --format-sort "res,fps"`. Các cờ app đã quản lý hoặc chặn (gồm `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` cùng cờ `-args` đi kèm, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `-s`/`--simulate`/`--skip-download`/`--no-download`, và dạng viết tắt không mơ hồ) sẽ bị bỏ qua. |
+| Tham số yt-dlp bổ sung | Cờ bổ sung dùng chung cho cả dò thông tin lẫn tải, ví dụ `--impersonate chrome --format-sort "res,fps"`. Các cờ app đã quản lý hoặc chặn (gồm `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` cùng cờ `-args` đi kèm, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `--exec-before-download`, `--use-postprocessor`, `--alias`, `--enable-file-urls`, `--postprocessor-args`, `--load-info-json`, `--yes-playlist`, `--flat-playlist`/`--no-flat-playlist`, `--update`/`-U`, `-P`/`-a`/`-O`, `-s`/`--simulate`/`--skip-download`/`--no-download`, `--` đứng một mình, và dạng viết tắt không mơ hồ) sẽ bị bỏ qua. |
 | Số mảnh tải cùng lúc (mỗi video) | Tăng tốc với những video được chia thành nhiều mảnh. |
 
 ### Phụ đề và thông tin file
@@ -324,15 +324,16 @@ ytdlp-check.exe <url>                        # đọc metadata của một video
 ytdlp-check.exe <url> --download             # tải thử
 ytdlp-check.exe <url> --download --template "%(uploader)s/%(title)s.%(ext)s"
 ytdlp-check.exe --install-ffmpeg             # tải ffmpeg (Windows)
+ytdlp-check.exe <url> --allow-custom-tools   # chạy đường dẫn yt-dlp/ffmpeg riêng trong settings.json (bắt buộc nếu đã đặt đường dẫn riêng)
 ```
 
 ### Cách ứng dụng tìm và tải công cụ
 
 - **yt-dlp và ffmpeg:** khi không đặt đường dẫn riêng, ứng dụng tìm theo thứ tự thư mục `tools\` trong thư mục dữ
   liệu, chính thư mục dữ liệu (cạnh file `.exe` với bản portable), rồi biến môi trường `PATH`; nếu vẫn thiếu thì tự
-  tải về `tools\` (ffmpeg: chỉ trên Windows). Trong GUI, khi đã đặt đường dẫn riêng thì chỉ dùng đúng đường dẫn đó và
+  tải về `tools\` (ffmpeg: chỉ trên Windows; CLI chỉ tải ffmpeg khi có `--install-ffmpeg`). Trong GUI, khi đã đặt đường dẫn riêng thì chỉ dùng đúng đường dẫn đó và
   tắt fallback lẫn tự tải/cập nhật (kể cả khi file không tồn tại). Trong CLI (`ytdlp-check`), đường dẫn riêng không
-  tồn tại vẫn lùi về `tools\`, thư mục dữ liệu, rồi `PATH`.
+  tồn tại vẫn lùi về `tools\`, thư mục dữ liệu, rồi `PATH`; đường dẫn riêng đã tồn tại chỉ chạy khi có `--allow-custom-tools`.
 - **yt-dlp** được tải và cập nhật từ GitHub Releases vào `tools\`, theo kênh stable (`yt-dlp/yt-dlp`) hoặc nightly
   (`yt-dlp/yt-dlp-nightly-builds`). File tải về được kiểm tra SHA-256.
 - **Playlist và kênh** được nhận diện bằng cách hỏi trực tiếp yt-dlp, nên không chỉ giới hạn ở URL có `list=`.

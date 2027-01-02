@@ -6,7 +6,7 @@ Portable Windows-first desktop downloader (`egui`/`eframe`) wrapping `yt-dlp` an
 
 - `src/lib.rs` — exports all crate modules (`download`, `selftest`, `info`, etc. are UI-free core modules shared by GUI and CLI; `app` and `clipboard` depend on `egui`, `thumb` partially depends on `egui`, `window` on `eframe`).
 - `src/main.rs` — GUI entry; creates a multi-thread tokio runtime (`rt`) for `App`.
-- `src/bin/ytdlp-check.rs` — headless CLI check calling `selftest::run`.
+- `src/bin/ytdlp-check.rs` — headless CLI check calling `selftest::run` (custom tool paths from settings run only with `--allow-custom-tools`).
 - `src/selftest.rs` — headless core/metadata/download self-test (`selftest::run`).
 - `src/app.rs` — main `egui` UI, state, and event wiring; submodules in `src/app/` (`cards`: video/download card list, `history_panel`: downloaded-history panel, `settings_ui`: settings panel).
 - `src/clipboard.rs` — system clipboard (`arboard`) and `egui::TextEdit` cursor/selection helpers.

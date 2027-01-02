@@ -118,7 +118,7 @@ number (for example `ytsearch5:…`, `scsearch:…`).
 - Supports **playlists, YouTube channels, albums and profile pages**: the app lists the videos inside. You can pick
   individual videos, select all, or select a range (e.g. `2-5` means video 2 to video 5). Each batch fetches **500
   videos by default** (configurable from **1 to 2,000** in **Settings > Playlist & livestream**). A single fetch accepts
-  up to 1,000 new URLs, and the list keeps up to 2,000 cards (oldest finished/idle cards are dropped first).
+  up to 1,000 new URLs, and the list keeps up to 2,000 cards (saved cards are dropped first, then the oldest idle cards).
 - There are three ways to handle links (choose in **Settings > Playlist & livestream**):
   - *Auto by link:* a single-video link fetches only that video, while a channel or playlist link fetches
     everything. For a video link that sits inside a playlist, the video card gets an extra
@@ -145,7 +145,7 @@ These options are in **Settings**. You do not need to change anything for ordina
 | `cookies.txt` file | When the app cannot read Chrome or Edge cookies (newer versions may lock them). |
 | Proxy | When you need to go through an intermediate server, e.g. `socks5://127.0.0.1:1080`. |
 | Speed limit | When you do not want downloads to use all your bandwidth, e.g. `2M`. |
-| Extra yt-dlp arguments | Extra flags used for both probing and downloading, e.g. `--impersonate chrome --format-sort "res,fps"`. Flags owned or blocked by the app (including `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` and their `-args`, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `-s`/`--simulate`/`--skip-download`/`--no-download`, and unambiguous abbreviations) are ignored. |
+| Extra yt-dlp arguments | Extra flags used for both probing and downloading, e.g. `--impersonate chrome --format-sort "res,fps"`. Flags owned or blocked by the app (including `-o`/`--output`, `--paths`, `--exec`, `--batch-file`, `--print`, `--print-to-file`, `--progress-template`, `--config-locations`, `--netrc-cmd`, `--ffmpeg-location`, `--js-runtimes`/`--no-js-runtimes`, `--downloader`/`--external-downloader` and their `-args`, `--plugin-dirs`/`--no-plugin-dirs`, `--download-archive`/`--no-download-archive`, `--exec-before-download`, `--use-postprocessor`, `--alias`, `--enable-file-urls`, `--postprocessor-args`, `--load-info-json`, `--yes-playlist`, `--flat-playlist`/`--no-flat-playlist`, `--update`/`-U`, `-P`/`-a`/`-O`, `-s`/`--simulate`/`--skip-download`/`--no-download`, a bare `--`, and unambiguous abbreviations) are ignored. |
 | Parallel fragments per video | Speeds up videos that are split into many fragments. |
 
 ### Subtitles and file info
@@ -334,15 +334,16 @@ ytdlp-check.exe <url>                        # read the metadata of one video
 ytdlp-check.exe <url> --download             # trial download
 ytdlp-check.exe <url> --download --template "%(uploader)s/%(title)s.%(ext)s"
 ytdlp-check.exe --install-ffmpeg             # download ffmpeg (Windows)
+ytdlp-check.exe <url> --allow-custom-tools   # run custom yt-dlp/ffmpeg paths from settings.json (required when custom paths are set)
 ```
 
 ### How the app finds and downloads tools
 
 - **yt-dlp and ffmpeg:** if no custom path is set, the app looks in `tools\` inside the data folder, the data folder
   itself (next to the `.exe` for the portable build), then the `PATH` environment variable; if still missing, it
-  downloads them into `tools\` (ffmpeg: Windows only). In the GUI, setting a custom path uses only that path and
+  downloads them into `tools\` (ffmpeg: Windows only; the CLI downloads ffmpeg only with `--install-ffmpeg`). In the GUI, setting a custom path uses only that path and
   disables fallback and auto-download/update (even if the file is missing). In the CLI (`ytdlp-check`), a missing
-  custom path falls back to `tools\`, the data folder, then `PATH`.
+  custom path falls back to `tools\`, the data folder, then `PATH`; an existing custom path runs only with `--allow-custom-tools`.
 - **yt-dlp** is downloaded and updated from GitHub Releases into `tools\`, on the stable (`yt-dlp/yt-dlp`) or nightly
   (`yt-dlp/yt-dlp-nightly-builds`) channel. Downloaded files are checked against SHA-256.
 - **Playlists and channels** are detected by asking yt-dlp directly, so detection is not limited to URLs containing
