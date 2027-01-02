@@ -205,13 +205,13 @@ hiệu ứng chuyển động.
 ### Cập nhật yt-dlp
 
 1. Vào **Cài đặt > Công cụ & cập nhật**.
-2. Bấm **Kiểm tra cập nhật**.
-3. Nếu có bản mới, bấm **Cập nhật lên …**.
+2. Bấm **Kiểm tra** (rê chuột lên nút sẽ hiện "Kiểm tra cập nhật").
+3. Nếu có bản mới, bấm **Cập nhật** (rê chuột hiện "Cập nhật lên …").
 
 Khi khởi động, ứng dụng cũng tự kiểm tra (tối đa một lần mỗi ngày); nếu có bản mới thì tải từ GitHub, hiển thị tiến
 trình và thay thế bản cũ. Việc tự cập nhật chỉ áp dụng cho bản yt-dlp do ứng dụng tải về.
 
-Có hai kênh cập nhật để chọn trong Cài đặt:
+Có hai kênh cập nhật để chọn trong Cài đặt, ở mục **Nâng cao**:
 
 - **Ổn định:** bản chính thức, khoảng một tháng ra một lần. Phù hợp với đa số người dùng.
 - **Thử nghiệm** (nightly): bản mới dựng hằng đêm, sửa lỗi nhanh hơn. Nên dùng khi YouTube vừa thay đổi và bản ổn định bị lỗi.
@@ -228,7 +228,7 @@ Nếu máy bạn chưa có, chỉ cần vào **Cài đặt** và bấm **Tải D
 Trong **Cài đặt**, mục **ffmpeg**:
 
 - Khi chưa có, bấm **Tải ffmpeg**. Nếu lần tải trước lỗi, nút đổi thành **Thử tải lại**.
-- Khi đã cài, bấm **Kiểm tra cập nhật**. Nếu có bản mới, nút **Cập nhật lên …** sẽ hiện ra.
+- Khi đã cài, bấm **Kiểm tra**. Nếu có bản mới, nút **Cập nhật** sẽ hiện ra.
 
 Nếu thiếu ffmpeg, lượt tải cần đến nó (tải video, đổi định dạng âm thanh, nhúng phụ đề, ảnh bìa, thông tin file,
 cắt đoạn…) sẽ xếp hàng chờ. Trên Windows, bấm **Cài ffmpeg ngay** trên thông báo, cài xong ứng dụng tự tải tiếp.
@@ -236,7 +236,7 @@ cắt đoạn…) sẽ xếp hàng chờ. Trên Windows, bấm **Cài ffmpeg nga
 ### Dùng công cụ có sẵn trên máy
 
 Nếu muốn dùng yt-dlp hoặc ffmpeg đã cài sẵn, điền đường dẫn vào ô **Đường dẫn yt-dlp riêng** (dùng được cả bản cài
-bằng `pip`) hoặc **Đường dẫn ffmpeg riêng** trong **Cài đặt**. Khi đã đặt đường dẫn riêng, ứng dụng không tự tải
+bằng `pip`) hoặc **Đường dẫn ffmpeg riêng** — cả hai ô đều trong **Cài đặt**, ở mục **Nâng cao**. Khi đã đặt đường dẫn riêng, ứng dụng không tự tải
 hay cập nhật công cụ đó (và trong GUI cũng không lùi về `tools\` hay `PATH` nếu file ở đường dẫn riêng không tồn
 tại). Vì lý do an toàn, ứng dụng không tự chạy file ở đường dẫn riêng khi khởi động: sau mỗi lần mở, hãy bấm
 **Kiểm tra đường dẫn** trước khi tải.

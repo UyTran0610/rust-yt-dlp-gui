@@ -212,13 +212,13 @@ The app uses a few free tools to do its work:
 ### Updating yt-dlp
 
 1. Go to **Settings > Tools & updates**.
-2. Click **Check for updates**.
-3. If a new version is available, click **Update to …**.
+2. Click **Check** (its hover text says "Check for updates").
+3. If a new version is available, click **Update** (hover text: "Update to …").
 
 On startup the app also checks by itself (at most once a day); if a new version exists it downloads it from GitHub,
 shows the progress and replaces the old one. Automatic updates only apply to the yt-dlp copy the app downloaded.
 
-There are two update channels to choose from in Settings:
+There are two update channels to choose from in Settings, under **Advanced**:
 
 - **Stable:** official releases, roughly once a month. Suitable for most users.
 - **Nightly:** builds made every night, with faster fixes. Use it when YouTube has just changed and the stable
@@ -237,7 +237,7 @@ In **Settings**, under **ffmpeg**:
 
 - When it is missing, click **Download ffmpeg**. If the previous download failed, the button changes to
   **Try downloading again**.
-- When it is installed, click **Check for updates**. If a new version exists, an **Update to …** button appears.
+- When it is installed, click **Check**. If a new version exists, an **Update** button appears.
 
 If ffmpeg is missing, downloads that need it (video downloads, audio conversion, embedding subtitles, cover art or
 file info, cutting sections...) wait in the queue. On Windows, click **Install ffmpeg now** in the notice; once it
@@ -246,7 +246,7 @@ is installed, the app resumes the downloads by itself.
 ### Using tools already on your computer
 
 If you want to use a yt-dlp or ffmpeg you already installed, enter the path in **Custom yt-dlp path** (a `pip`
-install works too) or **Custom ffmpeg path** in **Settings**. Once a custom path is set, the app no longer downloads
+install works too) or **Custom ffmpeg path** — both fields are in **Settings**, under **Advanced**. Once a custom path is set, the app no longer downloads
 or updates that tool (and in the GUI it does not fall back to `tools\` or `PATH` if that custom file is missing). For
 safety, the app does not run files at custom paths on startup: after each launch, click **Check path** before
 downloading.

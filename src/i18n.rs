@@ -323,24 +323,10 @@ impl Lang {
         }
     }
 
-    pub fn installed_version(self, v: impl Display) -> String {
-        match self {
-            Lang::Vi => format!("Đã cài, phiên bản {v}"),
-            Lang::En => format!("Installed, version {v}"),
-        }
-    }
-
     pub fn downloading_tool_progress(self, name: impl Display, done: impl Display, total: impl Display) -> String {
         match self {
             Lang::Vi => format!("Đang tải {name}… {done} / {total}"),
             Lang::En => format!("Downloading {name}… {done} / {total}"),
-        }
-    }
-
-    pub fn downloading_tool(self, name: impl Display) -> String {
-        match self {
-            Lang::Vi => format!("Đang tải {name}…"),
-            Lang::En => format!("Downloading {name}…"),
         }
     }
 
@@ -707,6 +693,14 @@ pub struct Strings {
     pub custom_path_missing_found_hint: &'static str,
     pub custom_path_used_manual_hint: &'static str,
     pub check_updates: &'static str,
+    pub check_short: &'static str,
+    pub update_short: &'static str,
+    pub advanced: &'static str,
+    pub tool_missing: &'static str,
+    pub tool_unchecked: &'static str,
+    pub tool_error: &'static str,
+    pub tool_downloading: &'static str,
+    pub tool_off: &'static str,
     pub up_to_date: &'static str,
     pub new_version_hint: &'static str,
     pub settings_title: &'static str,
@@ -940,6 +934,14 @@ const VI: Strings = Strings {
     custom_path_missing_found_hint: "Không tìm thấy file ở đường dẫn riêng; đang dùng bản ứng dụng tự tìm thấy",
     custom_path_used_manual_hint: "Đang dùng đường dẫn riêng. Hãy tự cập nhật file đó",
     check_updates: "Kiểm tra cập nhật",
+    check_short: "Kiểm tra",
+    update_short: "Cập nhật",
+    advanced: "Nâng cao",
+    tool_missing: "Chưa có",
+    tool_unchecked: "Chưa thử",
+    tool_error: "Lỗi",
+    tool_downloading: "Đang tải…",
+    tool_off: "Đã tắt",
     up_to_date: "✓ Đang dùng bản mới nhất",
     new_version_hint: "Có bản mới. Bấm để cập nhật",
     settings_title: "Cài đặt",
@@ -1173,6 +1175,14 @@ const EN: Strings = Strings {
     custom_path_missing_found_hint: "Custom path file not found; using the detected copy",
     custom_path_used_manual_hint: "Using a custom path. Update that file yourself",
     check_updates: "Check for updates",
+    check_short: "Check",
+    update_short: "Update",
+    advanced: "Advanced",
+    tool_missing: "Missing",
+    tool_unchecked: "Unchecked",
+    tool_error: "Error",
+    tool_downloading: "Downloading…",
+    tool_off: "Off",
     up_to_date: "✓ You're on the latest version",
     new_version_hint: "A new version is available. Click to update",
     settings_title: "Settings",

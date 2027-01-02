@@ -1,12 +1,73 @@
 use super::*;
 
+/// Cột tên rộng cố định để trạng thái của ba công cụ thẳng hàng.
+const TOOL_NAME_WIDTH: f32 = 76.0;
+const TOOL_ROW_HEIGHT: f32 = 28.0;
+/// "JavaScript runtime" không vừa cột tên.
+const JS_ROW_NAME: &str = "JS runtime";
+
+/// Một hàng công cụ: tên · trạng thái · nút. `action` là (nút, bật/tắt, tooltip).
+/// Trả về `true` khi nút được bấm.
+fn tool_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    path: Option<&Path>,
+    status: RichText,
+    busy: bool,
+    action: Option<(egui::Button<'_>, bool, String)>,
+    pal: &Palette,
+) -> bool {
+    let mut clicked = false;
+    let size = egui::vec2(ui.available_width(), TOOL_ROW_HEIGHT);
+    // Xếp từ phải sang: nút lấy đủ chỗ trước, trạng thái bị cắt nếu thiếu.
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+        if let Some((button, enabled, tip)) = action {
+            let button = button.wrap_mode(egui::TextWrapMode::Extend);
+            clicked = ui.add_enabled(enabled, button).on_hover_text(tip).clicked();
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let name_size = egui::vec2(TOOL_NAME_WIDTH, TOOL_ROW_HEIGHT);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            let resp = ui
+                .allocate_ui_with_layout(name_size, layout, |ui| {
+                    ui.set_min_width(TOOL_NAME_WIDTH);
+                    let text = RichText::new(name).size(13.0).bold_font().color(pal.fg);
+                    ui.add(egui::Label::new(text).truncate())
+                })
+                .inner;
+            if let Some(p) = path {
+                resp.on_hover_text(p.display().to_string());
+            }
+            if busy && motion_enabled(ui) {
+                ui.add(egui::Spinner::new().size(12.0));
+            }
+            ui.add(egui::Label::new(status).truncate());
+        });
+    });
+    clicked
+}
+
+/// Dòng giải thích dưới một hàng công cụ.
+fn tool_note(ui: &mut egui::Ui, text: impl Into<String>, color: Color32) {
+    ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
+}
+
+/// Nhãn trong "Nâng cao": không đậm để không ngang cấp với tên công cụ.
+fn advanced_label(ui: &mut egui::Ui, text: &str, pal: &Palette) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(text).color(pal.fg).size(SIZE_SECONDARY));
+}
+
 impl App {
     // ------------------------------------------------------------------
     // Panel Cài đặt
     // ------------------------------------------------------------------
 
-    /// Một mục công cụ trong panel Cài đặt: trạng thái, đường dẫn và nút
-    /// "Kiểm tra cập nhật" — nút cập nhật chỉ hiện khi thật sự có bản mới.
+    /// Một công cụ trong panel Cài đặt: hàng tóm tắt, bên dưới chỉ hiện những
+    /// gì cần chú ý. Nút cập nhật chỉ hiện khi thật sự có bản mới.
     fn tool_section(&mut self, ui: &mut egui::Ui, tool: Tool, pal: &Palette) {
         let lang = self.settings.language;
         let s = lang.strings();
@@ -23,8 +84,6 @@ impl App {
                 p.update.clone(),
             )
         };
-
-        ui.label(RichText::new(name).bold_font().color(pal.fg));
 
         // App chỉ cài/cập nhật được Deno, không cài được Node.js.
         let node_only = tool == Tool::Js && self.settings.js_runtime == JsRuntimeChoice::Node;
@@ -46,51 +105,91 @@ impl App {
 
         let (text, color) = match &status {
             ToolStatus::Ready => (
-                match &version {
-                    Some(v) => lang.installed_version(v),
-                    None => s.installed.to_string(),
-                },
+                format!("✓ {}", version.as_deref().unwrap_or(s.installed)),
                 pal.success,
             ),
-            ToolStatus::Working(done, total) => (
-                if *total > 0 {
-                    lang.downloading_tool_progress(
-                        name,
-                        format_bytes(*done as f64),
-                        format_bytes(*total as f64)
-                    )
-                } else {
-                    lang.downloading_tool(name)
-                },
+            ToolStatus::Working(done, total) if *total > 0 => (
+                format!("{}%", (done.saturating_mul(100) / total).min(100)),
                 pal.accent,
             ),
-            ToolStatus::Missing if node_only => (
-                s.node_missing_hint.to_string(),
-                pal.error,
-            ),
-            ToolStatus::Missing => (tool.missing_hint(lang).to_string(), pal.error),
-            ToolStatus::Failed(e) => (lang.error_with(e), pal.error),
+            ToolStatus::Working(_, _) => (s.tool_downloading.to_string(), pal.accent),
+            ToolStatus::Missing if custom_path && !custom_missing => {
+                (format!("! {}", s.tool_unchecked), pal.error)
+            }
+            ToolStatus::Missing => (format!("! {}", s.tool_missing), pal.error),
+            ToolStatus::Failed(_) => (format!("! {}", s.tool_error), pal.error),
             ToolStatus::Unknown => (s.checking.to_string(), pal.muted),
         };
-        ui.horizontal(|ui| {
-            if matches!(status, ToolStatus::Unknown) {
-                spinner(ui);
-            }
-            ui.label(RichText::new(text).color(color).size(SIZE_SECONDARY));
-        });
-        if let Some(p) = &path {
-            path_line(ui, p, pal);
-        }
 
+        // Nút trên hàng; `install` phân biệt cài/cập nhật với kiểm tra bản mới.
         let mut install = false;
-        let mut check = false;
+        let action = match &status {
+            ToolStatus::Unknown | ToolStatus::Working(_, _) => None,
+            ToolStatus::Missing if node_only => None,
+            ToolStatus::Missing | ToolStatus::Failed(_) if custom_path => None,
+            ToolStatus::Missing => {
+                install = true;
+                let label = if tool == Tool::Js {
+                    s.download_deno.to_string()
+                } else {
+                    lang.download_named(name)
+                };
+                Some((primary_button(&label, pal), true, label))
+            }
+            ToolStatus::Failed(_) => {
+                install = true;
+                Some((
+                    primary_button(s.retry, pal),
+                    true,
+                    s.retry_download_tool.to_string(),
+                ))
+            }
+            ToolStatus::Ready if other_runtime || custom_path => None,
+            ToolStatus::Ready => Some(match &update {
+                UpdateCheck::Checking => (
+                    secondary_button(s.check_short, pal),
+                    false,
+                    s.checking.to_string(),
+                ),
+                UpdateCheck::Available(v) => {
+                    install = true;
+                    (primary_button(s.update_short, pal), true, lang.update_to(v))
+                }
+                _ => (
+                    secondary_button(s.check_short, pal),
+                    true,
+                    s.check_updates.to_string(),
+                ),
+            }),
+        };
+
+        let busy = matches!(status, ToolStatus::Unknown)
+            || (matches!(status, ToolStatus::Ready) && update == UpdateCheck::Checking);
+        let row_name = if tool == Tool::Js { JS_ROW_NAME } else { name };
+        let clicked = tool_row(
+            ui,
+            row_name,
+            path.as_deref(),
+            RichText::new(text).color(color).size(SIZE_SECONDARY),
+            busy,
+            action,
+            pal,
+        );
+
         let mut probe_custom = false;
         match &status {
             ToolStatus::Unknown => {}
-            ToolStatus::Missing if node_only => {}
-            ToolStatus::Ready if other_runtime => {}
             ToolStatus::Working(done, total) => {
                 let pct = if *total > 0 {
+                    tool_note(
+                        ui,
+                        lang.downloading_tool_progress(
+                            name,
+                            format_bytes(*done as f64),
+                            format_bytes(*total as f64),
+                        ),
+                        pal.muted,
+                    );
                     (*done as f32 / *total as f32).clamp(0.0, 1.0)
                 } else {
                     0.0
@@ -108,100 +207,58 @@ impl App {
                 }
                 ui.add(bar);
             }
+            ToolStatus::Missing if node_only => tool_note(ui, s.node_missing_hint, pal.error),
             ToolStatus::Missing | ToolStatus::Failed(_) => {
+                if let ToolStatus::Failed(e) = &status {
+                    tool_note(ui, lang.error_with(e), pal.error);
+                } else if !custom_path {
+                    tool_note(ui, tool.missing_hint(lang), pal.muted);
+                }
                 if custom_path {
-                    ui.label(
-                        RichText::new(if custom_missing {
+                    tool_note(
+                        ui,
+                        if custom_missing {
                             s.custom_path_missing_hint
                         } else {
                             s.custom_path_used_hint
-                        })
-                        .color(pal.muted)
-                        .size(SIZE_SECONDARY),
+                        },
+                        pal.muted,
                     );
-                    if ui
-                        .add(secondary_button(s.check_path, pal))
-                        .clicked()
-                    {
-                        probe_custom = true;
-                    }
+                    probe_custom = ui.add(secondary_button(s.check_path, pal)).clicked();
+                }
+            }
+            ToolStatus::Ready if other_runtime => {}
+            ToolStatus::Ready if custom_path => tool_note(
+                ui,
+                if custom_missing {
+                    s.custom_path_missing_found_hint
                 } else {
-                    let label = if matches!(status, ToolStatus::Failed(_)) {
-                        s.retry_download_tool.to_string()
-                    } else if tool == Tool::Js {
-                        s.download_deno.to_string()
-                    } else {
-                        lang.download_named(name)
-                    };
-                    if ui.add(primary_button(&label, pal)).clicked() {
-                        install = true;
-                    }
+                    s.custom_path_used_manual_hint
+                },
+                pal.muted,
+            ),
+            ToolStatus::Ready => match &update {
+                UpdateCheck::UpToDate => tool_note(ui, s.up_to_date, pal.success),
+                UpdateCheck::Available(v) => {
+                    tool_note(ui, format!("{} ({v})", s.new_version_hint), pal.accent)
                 }
-            }
-            ToolStatus::Ready if custom_path => {
-                ui.label(
-                    RichText::new(if custom_missing {
-                        s.custom_path_missing_found_hint
-                    } else {
-                        s.custom_path_used_manual_hint
-                    })
-                    .color(pal.muted)
-                    .size(SIZE_SECONDARY),
-                );
-            }
-            ToolStatus::Ready => {
-                ui.horizontal(|ui| match &update {
-                    UpdateCheck::Checking => {
-                        ui.add_enabled(false, secondary_button(s.checking, pal));
-                        spinner(ui);
-                    }
-                    UpdateCheck::Available(v) => {
-                        if ui.add(primary_button(&lang.update_to(v), pal)).clicked() {
-                            install = true;
-                        }
-                    }
-                    _ => {
-                        if ui.add(secondary_button(s.check_updates, pal)).clicked() {
-                            check = true;
-                        }
-                    }
-                });
-                match &update {
-                    UpdateCheck::UpToDate => {
-                        ui.label(
-                            RichText::new(s.up_to_date)
-                                .color(pal.success)
-                                .size(SIZE_SECONDARY),
-                        );
-                    }
-                    UpdateCheck::Available(_) => {
-                        ui.label(
-                            RichText::new(s.new_version_hint)
-                                .color(pal.accent)
-                                .size(SIZE_SECONDARY),
-                        );
-                    }
-                    UpdateCheck::Failed(e) => {
-                        ui.label(
-                            RichText::new(lang.update_check_failed(e))
-                                .color(pal.error)
-                                .size(SIZE_SECONDARY),
-                        );
-                    }
-                    UpdateCheck::Idle | UpdateCheck::Checking => {}
+                UpdateCheck::Failed(e) => {
+                    tool_note(ui, lang.update_check_failed(e), pal.error)
                 }
-            }
+                UpdateCheck::Idle | UpdateCheck::Checking => {}
+            },
         }
 
-        if install {
-            match tool {
-                Tool::Ytdlp => self.update_ytdlp(),
-                Tool::Ffmpeg => self.install_ffmpeg(),
-                Tool::Js => self.install_js_runtime(),
+        if clicked {
+            if !install {
+                self.check_update(tool);
+            } else {
+                match tool {
+                    Tool::Ytdlp => self.update_ytdlp(),
+                    Tool::Ffmpeg => self.install_ffmpeg(),
+                    Tool::Js => self.install_js_runtime(),
+                }
             }
-        }
-        if check {
-            self.check_update(tool);
         }
         if probe_custom {
             self.probe_custom_tool(tool);
@@ -722,7 +779,19 @@ impl App {
     fn settings_tools(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
         let lang = self.settings.language;
         let s = lang.strings();
-        let (tools_missing, ffmpeg_missing) = self
+        // Lỗi đường dẫn riêng/Node chỉ sửa được trong "Nâng cao" bên dưới.
+        let custom_ytdlp = has_custom_tool_path(
+            Tool::Ytdlp,
+            &self.settings.ytdlp_path,
+            &self.settings.ffmpeg_path,
+        );
+        let custom_ffmpeg = has_custom_tool_path(
+            Tool::Ffmpeg,
+            &self.settings.ytdlp_path,
+            &self.settings.ffmpeg_path,
+        );
+        let node_selected = self.settings.js_runtime == JsRuntimeChoice::Node;
+        let (tools_missing, ffmpeg_missing, advanced_forced) = self
             .tools
             .lock()
             .map(|t| {
@@ -730,9 +799,12 @@ impl App {
                     matches!(&t.ytdlp_status, ToolStatus::Missing | ToolStatus::Failed(_))
                         || matches!(&t.ffmpeg_status, ToolStatus::Missing | ToolStatus::Failed(_)),
                     t.ffmpeg_path.is_none(),
+                    (custom_ytdlp && t.ytdlp_status == ToolStatus::Missing)
+                        || (custom_ffmpeg && t.ffmpeg_status == ToolStatus::Missing)
+                        || (node_selected && t.js_status == ToolStatus::Missing),
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false));
         // Thiếu công cụ thì tự mở nhóm này MỘT lần để người dùng thấy nút tải;
         // sau đó người dùng vẫn đóng lại được (trước đây bị ép mở mãi).
         let force_open = if tools_missing && !self.tools_auto_opened {
@@ -747,69 +819,8 @@ impl App {
         let title_color = if tools_missing { pal.error } else { pal.fg };
 
         settings_section(ui, s.tools_section, title_color, false, force_open, |ui| {
-            ui.label(
-                RichText::new(s.tools_intro_hint)
-                    .color(pal.muted)
-                    .size(SIZE_SECONDARY),
-            );
-
-            ui.add_space(8.0);
             self.tool_section(ui, Tool::Ytdlp, pal);
-            // Chỉ hiện nguồn khi đã có yt-dlp.
-            if let Some(source) = self.tools.lock().ok().and_then(|t| t.ytdlp_path.clone()) {
-                ui.label(
-                    RichText::new(lang.tool_source(
-                        ytdlp::source_label(&source),
-                        ytdlp::repo_label(self.settings.update_channel)
-                    ))
-                    .color(pal.muted)
-                    .size(SIZE_SECONDARY),
-                );
-            }
-
-            setting_label(ui, s.ytdlp_channel_label, pal);
-            let new_channel = enum_combo(
-                ui,
-                "update_channel",
-                self.settings.update_channel,
-                &UpdateChannel::all(),
-                |c| c.label(lang),
-            );
-            if let Some(c) = new_channel {
-                self.settings.update_channel = c;
-                // Ép kiểm tra kênh mới ngay: nếu không, chặn 24 giờ trong
-                // resolve_tools giữ nguyên trạng thái cập nhật của kênh cũ.
-                self.settings.last_update_check_at = 0;
-                if let Ok(mut t) = self.tools.lock() {
-                    t.ytdlp_update = UpdateCheck::Idle;
-                    // Không để mốc của đợt kiểm tra kênh cũ sống lại qua sync.
-                    t.ytdlp_last_check_at = 0;
-                }
-                d.changed = true;
-                d.tools_changed = true;
-            }
-            setting_hint(ui, s.ytdlp_channel_hint, pal);
-
-            setting_label(ui, s.custom_ytdlp_path_label, pal);
-            let edit = path_field(
-                ui,
-                &mut self.settings.ytdlp_path,
-                "ytdlp_path",
-                "yt-dlp.exe",
-                "yt-dlp",
-                EXE_EXT,
-                pal,
-                &self.dialogs,
-                &self.rt,
-                &self.egui_ctx,
-                lang,
-            );
-            self.track_tool_path(edit, d);
-            setting_hint(ui, s.empty_auto_hint, pal);
-
-            ui.add_space(12.0);
             ui.separator();
-            ui.add_space(8.0);
 
             self.tool_section(ui, Tool::Ffmpeg, pal);
             if ffmpeg_missing {
@@ -819,51 +830,131 @@ impl App {
                     pal,
                 );
             }
-            setting_label(ui, s.custom_ffmpeg_path_label, pal);
-            let edit = path_field(
-                ui,
-                &mut self.settings.ffmpeg_path,
-                "ffmpeg_path",
-                "ffmpeg.exe",
-                "ffmpeg",
-                EXE_EXT,
-                pal,
-                &self.dialogs,
-                &self.rt,
-                &self.egui_ctx,
-                lang,
-            );
-            self.track_tool_path(edit, d);
-            setting_hint(ui, s.empty_auto_hint, pal);
-
-            ui.add_space(12.0);
             ui.separator();
-            ui.add_space(8.0);
 
-            // `tool_section` đã có tiêu đề; khi tắt runtime thì tự vẽ tiêu đề.
             if self.settings.js_runtime == JsRuntimeChoice::None {
-                ui.label(RichText::new(Tool::Js.name()).bold_font().color(pal.fg));
+                let off = RichText::new(s.tool_off)
+                    .color(pal.muted)
+                    .size(SIZE_SECONDARY);
+                tool_row(ui, JS_ROW_NAME, None, off, false, None, pal);
+                setting_hint(ui, s.js_disabled_hint, pal);
             } else {
                 self.tool_section(ui, Tool::Js, pal);
             }
-            setting_label(ui, s.js_runtime_label, pal);
-            let new_js = enum_combo(
-                ui,
-                "js_runtime",
-                self.settings.js_runtime,
-                &JsRuntimeChoice::all(),
-                |c| c.label(lang),
-            );
-            if let Some(c) = new_js {
-                self.settings.js_runtime = c;
-                d.changed = true;
-            }
-            if self.settings.js_runtime == JsRuntimeChoice::None {
-                setting_hint(ui, s.js_disabled_hint, pal);
-            } else {
-                setting_hint(ui, s.js_auto_hint, pal);
-            }
+
+            // Khoảng hở lớn hơn giữa các hàng, kẻo "Nâng cao" bị hiểu là của riêng JS runtime.
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(RichText::new(s.advanced).color(pal.muted))
+                // Id cố định để đổi ngôn ngữ không làm mục tự đóng.
+                .id_salt("tools_advanced")
+                .open(if advanced_forced { Some(true) } else { None })
+                .show(ui, |ui| self.tools_advanced(ui, pal, d));
         });
+    }
+
+    /// Phần ít khi đụng tới: kênh cập nhật, đường dẫn riêng, runtime, nguồn.
+    fn tools_advanced(&mut self, ui: &mut egui::Ui, pal: &Palette, d: &mut SettingsDelta) {
+        let lang = self.settings.language;
+        let s = lang.strings();
+        let (ytdlp_path, ffmpeg_path, js_path) = self
+            .tools
+            .lock()
+            .map(|t| (t.ytdlp_path.clone(), t.ffmpeg_path.clone(), t.js_path.clone()))
+            .unwrap_or_default();
+
+        setting_hint(ui, s.tools_intro_hint, pal);
+
+        advanced_label(ui, s.ytdlp_channel_label, pal);
+        let new_channel = enum_combo(
+            ui,
+            "update_channel",
+            self.settings.update_channel,
+            &UpdateChannel::all(),
+            |c| c.label(lang),
+        );
+        if let Some(c) = new_channel {
+            self.settings.update_channel = c;
+            // Ép kiểm tra kênh mới ngay: nếu không, chặn 24 giờ trong
+            // resolve_tools giữ nguyên trạng thái cập nhật của kênh cũ.
+            self.settings.last_update_check_at = 0;
+            if let Ok(mut t) = self.tools.lock() {
+                t.ytdlp_update = UpdateCheck::Idle;
+                // Không để mốc của đợt kiểm tra kênh cũ sống lại qua sync.
+                t.ytdlp_last_check_at = 0;
+            }
+            d.changed = true;
+            d.tools_changed = true;
+        }
+        setting_hint(ui, s.ytdlp_channel_hint, pal);
+
+        advanced_label(ui, s.custom_ytdlp_path_label, pal);
+        let edit = path_field(
+            ui,
+            &mut self.settings.ytdlp_path,
+            "ytdlp_path",
+            "yt-dlp.exe",
+            "yt-dlp",
+            EXE_EXT,
+            pal,
+            &self.dialogs,
+            &self.rt,
+            &self.egui_ctx,
+            lang,
+        );
+        self.track_tool_path(edit, d);
+        setting_hint(ui, s.empty_auto_hint, pal);
+        if let Some(p) = &ytdlp_path {
+            path_line(ui, p, pal);
+            setting_hint(
+                ui,
+                lang.tool_source(
+                    ytdlp::source_label(p),
+                    ytdlp::repo_label(self.settings.update_channel),
+                ),
+                pal,
+            );
+        }
+
+        advanced_label(ui, s.custom_ffmpeg_path_label, pal);
+        let edit = path_field(
+            ui,
+            &mut self.settings.ffmpeg_path,
+            "ffmpeg_path",
+            "ffmpeg.exe",
+            "ffmpeg",
+            EXE_EXT,
+            pal,
+            &self.dialogs,
+            &self.rt,
+            &self.egui_ctx,
+            lang,
+        );
+        self.track_tool_path(edit, d);
+        setting_hint(ui, s.empty_auto_hint, pal);
+        if let Some(p) = &ffmpeg_path {
+            path_line(ui, p, pal);
+        }
+
+        advanced_label(ui, s.js_runtime_label, pal);
+        let new_js = enum_combo(
+            ui,
+            "js_runtime",
+            self.settings.js_runtime,
+            &JsRuntimeChoice::all(),
+            |c| c.label(lang),
+        );
+        if let Some(c) = new_js {
+            self.settings.js_runtime = c;
+            d.changed = true;
+        }
+        if self.settings.js_runtime != JsRuntimeChoice::None {
+            setting_hint(ui, s.js_auto_hint, pal);
+            if let Some(p) = &js_path {
+                path_line(ui, p, pal);
+            }
+        }
     }
 
     /// Nhóm 7 — Giao diện: chế độ sáng/tối, cỡ chữ, hiệu ứng.
